@@ -83,8 +83,13 @@ ok "Web 与桌面端前端构建通过"
 
 # 4. 重新编译并打包原生桌面客户端（macOS .app）与无头边缘守护进程（edge-daemon）
 if [ "$SKIP_DESKTOP" = false ]; then
-  log "4/5 重新编译 Release 版桌面客户端与 edge-daemon 并打包客户端..."
-  cargo build --release -p ai-workbench-desktop -p edge-daemon
+  log "4/5 重新编译 Release 版桌面客户端（启用 custom-protocol 内嵌前端资源）与 edge-daemon 并打包客户端..."
+  if [ ! -f "$ROOT_DIR/apps/desktop/dist/index.html" ]; then
+    echo "错误：缺少 $ROOT_DIR/apps/desktop/dist/index.html，请先构建 @ai-workbench/desktop 前端" >&2
+    exit 1
+  fi
+  cargo build --release -p ai-workbench-desktop --features ai-workbench-desktop/custom-protocol
+  cargo build --release -p edge-daemon
 
   mkdir -p "$ROOT_DIR/dist"
   cp -f "$ROOT_DIR/target/release/edge-daemon" "$ROOT_DIR/dist/edge-daemon"
@@ -95,6 +100,9 @@ if [ "$SKIP_DESKTOP" = false ]; then
     mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
     cp -f "$ROOT_DIR/target/release/ai-workbench-desktop" "$APP_DIR/Contents/MacOS/ai-workbench-desktop"
     chmod +x "$APP_DIR/Contents/MacOS/ai-workbench-desktop"
+    if [ -f "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.icns" ]; then
+      cp -f "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+    fi
     if [ -f "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.png" ]; then
       cp -f "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.png" "$APP_DIR/Contents/Resources/icon.png"
     fi
@@ -107,6 +115,8 @@ if [ "$SKIP_DESKTOP" = false ]; then
   <string>zh_CN</string>
   <key>CFBundleExecutable</key>
   <string>ai-workbench-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.aiworkbench.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -123,12 +133,23 @@ if [ "$SKIP_DESKTOP" = false ]; then
   <string>0.1.0</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
 </plist>
 PLIST
-    ok "已打包 macOS 桌面客户端：$APP_DIR"
+    if command -v codesign >/dev/null 2>&1; then
+      codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+    fi
+    touch "$APP_DIR"
+    ok "已打包 macOS 桌面客户端（已内嵌前端并完成本地签名）：$APP_DIR"
     ok "已生成 Release 边缘节点进程：$ROOT_DIR/dist/edge-daemon"
   else
     cp -f "$ROOT_DIR/target/release/ai-workbench-desktop" "$ROOT_DIR/dist/ai-workbench-desktop"

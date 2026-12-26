@@ -26,3 +26,6 @@ tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true }
 webrtc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

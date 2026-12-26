@@ -678,11 +678,21 @@ export interface ToolPolicyPreview {
   dry_run_disposition: string;
 }
 
+export interface RecalledMemoryRef {
+  id: string;
+  scope: string;
+  memory_type: string;
+  title: string;
+  final_score: number;
+  is_pinned: boolean;
+}
+
 export interface DebugRunAgentResponse {
   response_text: string;
   model_used: string;
   live_model_invoked: boolean;
   matched_skills: string[];
+  recalled_memories?: RecalledMemoryRef[];
   tool_policy_preview: ToolPolicyPreview[];
   dry_run_only: boolean;
   latency_ms: number;
@@ -1017,4 +1027,135 @@ export interface FeishuBotDebugProbeResult {
   long_connection: FeishuLongConnStatus;
   active_binding_present: boolean;
   detail: string;
+}
+
+// ============================================================================
+// Long-Term Memory (pgvector halfvec + CJK/BM25 RRF)
+// ============================================================================
+
+export type MemoryScope = "project" | "tenant" | "user";
+export type MemoryType = "episodic" | "semantic" | "procedural";
+export type MemoryModule = "test" | "requirements" | "ops" | "dev" | "general";
+export type MemoryStatus = "active" | "archived" | "superseded";
+
+export interface ActiveEmbeddingStatus {
+  live_enabled: boolean;
+  model_name: string;
+  embedding_space_id: string;
+  original_dimensions: number;
+  stored_dimensions: number;
+  provider_name: string | null;
+}
+
+export interface MemoryScopeCounts {
+  project: number;
+  tenant: number;
+  user: number;
+}
+
+export interface MemoryPermissions {
+  can_create_user: boolean;
+  can_create_project: boolean;
+  can_create_tenant: boolean;
+  can_manage_project_all: boolean;
+  can_manage_tenant_all: boolean;
+}
+
+export interface LongTermMemoryItem {
+  id: string;
+  tenant_id: string;
+  scope: MemoryScope;
+  scope_id: string;
+  module: MemoryModule;
+  memory_type: MemoryType;
+  title: string;
+  content: string;
+  tags: string[];
+  source_run_id: string | null;
+  source_run_type: string | null;
+  embedding_model: string;
+  embedding_space_id: string;
+  embedding_dimensions: number;
+  embedding_provider: string;
+  importance_score: number;
+  is_pinned: boolean;
+  status: MemoryStatus;
+  superseded_by: string | null;
+  access_count: number;
+  last_accessed_at: string;
+  created_by: string | null;
+  created_by_name: string | null;
+  created_at: string;
+  updated_at: string;
+  can_edit: boolean;
+  can_delete: boolean;
+  can_promote_to_project: boolean;
+}
+
+export interface CreateMemoryPayload {
+  scope: MemoryScope;
+  module: MemoryModule;
+  memory_type: MemoryType;
+  title: string;
+  content: string;
+  tags?: string[];
+  importance_score?: number;
+  is_pinned?: boolean;
+  dedup_on_conflict?: boolean;
+}
+
+export interface UpdateMemoryPayload {
+  title?: string;
+  content?: string;
+  module?: MemoryModule;
+  memory_type?: MemoryType;
+  tags?: string[];
+  importance_score?: number;
+  is_pinned?: boolean;
+  status?: MemoryStatus;
+}
+
+export interface CreateMemoryResult {
+  memory: LongTermMemoryItem;
+  dedup_action: "created" | "superseded";
+  superseded_memory_id: string | null;
+  dedup_similarity: number | null;
+  secret_redacted: boolean;
+}
+
+export interface ListMemoriesResponse {
+  items: LongTermMemoryItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  scope_counts: MemoryScopeCounts;
+  embedding_status: ActiveEmbeddingStatus;
+  permissions: MemoryPermissions;
+}
+
+export interface HybridScoreBreakdown {
+  vector_similarity: number | null;
+  lexical_score: number | null;
+  rrf_score: number;
+  time_decay: number;
+  final_score: number;
+  matched_via: string[];
+}
+
+export interface MemorySearchHit {
+  memory: LongTermMemoryItem;
+  scores: HybridScoreBreakdown;
+}
+
+export interface SearchMemoriesResponse {
+  query: string;
+  embedding_status: ActiveEmbeddingStatus;
+  hits: MemorySearchHit[];
+  injected_prompt_preview: string;
+}
+
+export interface ExtractFromRunResult {
+  run_id: string;
+  extracted_count: number;
+  results: CreateMemoryResult[];
 }

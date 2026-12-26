@@ -1,5 +1,10 @@
 export type {
   PlatformAdapter,
+  CloudConnectionBridge,
+  CloudEndpointProfile,
+  CloudEndpointsState,
+  CloudEndpointProbeResult,
+  UpsertCloudEndpointInput,
   LocalEdgeBridge,
   LocalDeviceSummary,
   TunnelRuntimeMetrics,

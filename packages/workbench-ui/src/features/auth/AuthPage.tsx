@@ -1,16 +1,24 @@
 import { useState, type FormEvent } from "react";
-import { ShieldCheck, MailCheck, KeyRound, LogIn } from "lucide-react";
+import { ShieldCheck, MailCheck, KeyRound, LogIn, Cloud, ArrowLeftRight } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
 import type { LoginResult } from "../../lib/types";
+import type { CloudEndpointProfile } from "../../platform/PlatformAdapter";
 
 interface AuthPageProps {
   api: WorkbenchApiClient;
   onAuthenticated: (result: LoginResult) => void;
+  activeCloudProfile?: CloudEndpointProfile | null;
+  onOpenCloudConfig?: () => void;
 }
 
 type AuthTab = "login" | "register" | "verify";
 
-export function AuthPage({ api, onAuthenticated }: AuthPageProps) {
+export function AuthPage({
+  api,
+  onAuthenticated,
+  activeCloudProfile,
+  onOpenCloudConfig,
+}: AuthPageProps) {
   const [tab, setTab] = useState<AuthTab>("login");
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -38,7 +46,11 @@ export function AuthPage({ api, onAuthenticated }: AuthPageProps) {
           setErrorMsg(err.message);
         }
       } else {
-        setErrorMsg("无法连接服务端，请确认本地后端服务已启动。");
+        setErrorMsg(
+          activeCloudProfile
+            ? `无法连接当前云端服务（${activeCloudProfile.api_base_url}），请检查服务状态或切换云端地址。`
+            : "无法连接服务端，请确认后端服务已启动。",
+        );
       }
     } finally {
       setLoading(false);
@@ -89,6 +101,30 @@ export function AuthPage({ api, onAuthenticated }: AuthPageProps) {
             <p className="text-xs text-slate-500">首期研发质量与自动化验证工作台</p>
           </div>
         </div>
+
+        {activeCloudProfile && onOpenCloudConfig && (
+          <div className="mt-4 flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+            <div className="min-w-0 flex items-center gap-2">
+              <Cloud className="w-4 h-4 text-blue-600 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-800 truncate">
+                  {activeCloudProfile.name}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 truncate">
+                  {activeCloudProfile.api_base_url}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenCloudConfig}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 shrink-0 transition"
+            >
+              <ArrowLeftRight className="w-3 h-3" />
+              切换云端
+            </button>
+          </div>
+        )}
 
         <div className="flex gap-1 bg-slate-100 p-1 rounded-lg my-5 text-sm" role="tablist">
           <button

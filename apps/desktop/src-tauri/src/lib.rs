@@ -1,5 +1,11 @@
+mod cloud_config;
+
 use std::path::PathBuf;
 
+use cloud_config::{
+    probe_cloud_endpoint, CloudConfigStore, CloudEndpointProbeResult, CloudEndpointProfile,
+    CloudEndpointsState, UpsertCloudEndpointPayload,
+};
 use edge_runtime::EdgeRuntime;
 use serde::Deserialize;
 use shared_protocol::{
@@ -9,20 +15,6 @@ use shared_protocol::{
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-
-fn default_tunnel_ws_url() -> String {
-    std::env::var("WORKBENCH_TUNNEL_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "ws://127.0.0.1:18081".to_string())
-}
-
-fn default_api_base_url() -> String {
-    std::env::var("WORKBENCH_API_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:18080".to_string())
-}
 
 #[derive(Debug, Deserialize)]
 pub struct SaveCredentialsPayload {
@@ -48,57 +40,183 @@ pub struct OwnerForceRevokePayload {
     pub reason: String,
 }
 
-#[tauri::command]
-fn edge_get_runtime_status(runtime: State<'_, EdgeRuntime>) -> TunnelRuntimeMetrics {
-    runtime.get_runtime_status()
+#[derive(Debug, Deserialize)]
+pub struct ProbeCloudEndpointPayload {
+    pub api_base_url: String,
+    #[serde(default)]
+    pub tunnel_ws_url: Option<String>,
+}
+
+fn apply_active_cloud_profile(rt: &EdgeRuntime, profile: &CloudEndpointProfile) {
+    rt.stop_embedded_tunnel();
+    rt.set_credential_namespace(&profile.id);
+    rt.set_gateway_endpoint(Some(profile.tunnel_ws_url.clone()));
+    if rt.get_edge_agent_token().ok().flatten().is_some() {
+        rt.start_embedded_tunnel(profile.tunnel_ws_url.clone(), profile.api_base_url.clone());
+    }
 }
 
 #[tauri::command]
-fn edge_get_access_token(runtime: State<'_, EdgeRuntime>) -> Result<Option<String>, String> {
-    runtime
-        .get_access_token()
-        .map_err(|_| "failed to read access token from os keychain".to_string())
+fn cloud_get_endpoints(cloud: State<'_, CloudConfigStore>) -> CloudEndpointsState {
+    cloud.state()
 }
 
 #[tauri::command]
-fn edge_get_edge_agent_token(runtime: State<'_, EdgeRuntime>) -> Result<Option<String>, String> {
-    runtime
-        .get_edge_agent_token()
-        .map_err(|_| "failed to read edge token from os keychain".to_string())
+async fn cloud_upsert_endpoint(
+    cloud: State<'_, CloudConfigStore>,
+    runtime: State<'_, EdgeRuntime>,
+    payload: UpsertCloudEndpointPayload,
+) -> Result<CloudEndpointsState, String> {
+    let (state, saved, active_changed) = cloud.upsert_profile(payload)?;
+    if active_changed {
+        let rt = runtime.inner().clone();
+        let active = cloud.active_profile();
+        tracing::info!(
+            profile_id = %active.id,
+            api_base_url = %active.api_base_url,
+            tunnel_ws_url = %active.tunnel_ws_url,
+            saved_id = %saved.id,
+            "switching active desktop cloud endpoint after upsert"
+        );
+        let _ = tokio::task::spawn_blocking(move || apply_active_cloud_profile(&rt, &active)).await;
+    }
+    Ok(state)
+}
+
+#[tauri::command]
+async fn cloud_select_endpoint(
+    cloud: State<'_, CloudConfigStore>,
+    runtime: State<'_, EdgeRuntime>,
+    profile_id: String,
+) -> Result<CloudEndpointsState, String> {
+    let (state, active) = cloud.select_profile(&profile_id)?;
+    let rt = runtime.inner().clone();
+    tracing::info!(
+        profile_id = %active.id,
+        api_base_url = %active.api_base_url,
+        tunnel_ws_url = %active.tunnel_ws_url,
+        "switched desktop active cloud endpoint"
+    );
+    let _ = tokio::task::spawn_blocking(move || apply_active_cloud_profile(&rt, &active)).await;
+    Ok(state)
+}
+
+#[tauri::command]
+async fn cloud_delete_endpoint(
+    cloud: State<'_, CloudConfigStore>,
+    runtime: State<'_, EdgeRuntime>,
+    profile_id: String,
+) -> Result<CloudEndpointsState, String> {
+    let (state, active_changed, active) = cloud.delete_profile(&profile_id)?;
+    let rt = runtime.inner().clone();
+    let deleted_id = profile_id;
+    let _ = tokio::task::spawn_blocking(move || {
+        rt.clear_namespace_credentials(&deleted_id);
+        if active_changed {
+            apply_active_cloud_profile(&rt, &active);
+        }
+    })
+    .await;
+    Ok(state)
+}
+
+#[tauri::command]
+async fn cloud_probe_endpoint(
+    payload: ProbeCloudEndpointPayload,
+) -> Result<CloudEndpointProbeResult, String> {
+    probe_cloud_endpoint(&payload.api_base_url, payload.tunnel_ws_url.as_deref()).await
+}
+
+#[tauri::command]
+async fn edge_get_runtime_status(
+    runtime: State<'_, EdgeRuntime>,
+) -> Result<TunnelRuntimeMetrics, String> {
+    let rt = runtime.inner().clone();
+    tokio::task::spawn_blocking(move || rt.get_runtime_status())
+        .await
+        .map_err(|_| "runtime status task panicked".to_string())
+}
+
+#[tauri::command]
+async fn edge_get_access_token(runtime: State<'_, EdgeRuntime>) -> Result<Option<String>, String> {
+    let rt = runtime.inner().clone();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || rt.get_access_token()),
+    )
+    .await
+    {
+        Ok(Ok(Ok(token))) => Ok(token),
+        Ok(Ok(Err(_))) => Err("failed to read access token from os keychain".to_string()),
+        Ok(Err(_)) => Ok(None),
+        Err(_) => {
+            tracing::warn!("timed out reading access token from os keychain; falling back to unauthenticated boot");
+            Ok(None)
+        }
+    }
+}
+
+#[tauri::command]
+async fn edge_get_edge_agent_token(
+    runtime: State<'_, EdgeRuntime>,
+) -> Result<Option<String>, String> {
+    let rt = runtime.inner().clone();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || rt.get_edge_agent_token()),
+    )
+    .await
+    {
+        Ok(Ok(Ok(token))) => Ok(token),
+        Ok(Ok(Err(_))) => Err("failed to read edge token from os keychain".to_string()),
+        Ok(Err(_)) => Ok(None),
+        Err(_) => {
+            tracing::warn!("timed out reading edge agent token from os keychain");
+            Ok(None)
+        }
+    }
 }
 
 #[tauri::command]
 async fn edge_save_credentials(
+    cloud: State<'_, CloudConfigStore>,
     runtime: State<'_, EdgeRuntime>,
     payload: SaveCredentialsPayload,
 ) -> Result<(), String> {
-    if payload.clear_access_token {
-        runtime
-            .set_access_token(None)
-            .map_err(|_| "failed to clear access token".to_string())?;
-    } else if let Some(ref tok) = payload.access_token {
-        runtime
-            .set_access_token(Some(tok))
-            .map_err(|_| "failed to store access token".to_string())?;
-    }
+    let rt = runtime.inner().clone();
+    let active = cloud.active_profile();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if payload.clear_access_token {
+            rt.set_access_token(None)
+                .map_err(|_| "failed to clear access token".to_string())?;
+        } else if let Some(ref tok) = payload.access_token {
+            rt.set_access_token(Some(tok))
+                .map_err(|_| "failed to store access token".to_string())?;
+        }
 
-    if payload.clear_edge_agent_token {
-        runtime.stop_embedded_tunnel();
-        runtime
-            .set_edge_agent_token(None)
-            .map_err(|_| "failed to clear edge token".to_string())?;
-    } else if let Some(ref tok) = payload.edge_agent_token {
-        runtime
-            .set_edge_agent_token(Some(tok))
-            .map_err(|_| "failed to store edge token".to_string())?;
-        runtime.start_embedded_tunnel(default_tunnel_ws_url(), default_api_base_url());
-    }
-    Ok(())
+        if payload.clear_edge_agent_token {
+            rt.stop_embedded_tunnel();
+            rt.set_edge_agent_token(None)
+                .map_err(|_| "failed to clear edge token".to_string())?;
+        } else if let Some(ref tok) = payload.edge_agent_token {
+            rt.set_edge_agent_token(Some(tok))
+                .map_err(|_| "failed to store edge token".to_string())?;
+            rt.start_embedded_tunnel(active.tunnel_ws_url.clone(), active.api_base_url.clone());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "credential task panicked".to_string())?
 }
 
 #[tauri::command]
-fn edge_list_local_devices(runtime: State<'_, EdgeRuntime>) -> Vec<LocalDeviceSummary> {
-    runtime.list_local_devices()
+async fn edge_list_local_devices(
+    runtime: State<'_, EdgeRuntime>,
+) -> Result<Vec<LocalDeviceSummary>, String> {
+    let rt = runtime.inner().clone();
+    tokio::task::spawn_blocking(move || rt.list_local_devices())
+        .await
+        .map_err(|_| "device discovery task panicked".to_string())
 }
 
 #[tauri::command]
@@ -160,8 +278,13 @@ async fn edge_pick_and_authorize_code_dir(
 }
 
 #[tauri::command]
-fn edge_run_env_doctor(runtime: State<'_, EdgeRuntime>) -> Vec<DependencyHealthItem> {
-    runtime.run_env_doctor()
+async fn edge_run_env_doctor(
+    runtime: State<'_, EdgeRuntime>,
+) -> Result<Vec<DependencyHealthItem>, String> {
+    let rt = runtime.inner().clone();
+    tokio::task::spawn_blocking(move || rt.run_env_doctor())
+        .await
+        .map_err(|_| "env doctor task panicked".to_string())
 }
 
 #[tauri::command]
@@ -170,9 +293,16 @@ fn edge_set_sleep_inhibitor(runtime: State<'_, EdgeRuntime>, enabled: bool) -> b
 }
 
 #[tauri::command]
-fn edge_open_external_url(app: AppHandle, url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
-        return Err("only https:// or localhost URLs may be opened externally".to_string());
+fn edge_open_external_url(
+    app: AppHandle,
+    cloud: State<'_, CloudConfigStore>,
+    url: String,
+) -> Result<(), String> {
+    if !cloud.is_allowed_external_url(&url) {
+        return Err(
+            "only https://, localhost, or the active configured cloud origin may be opened externally"
+                .to_string(),
+        );
     }
     app.opener()
         .open_url(url, None::<&str>)
@@ -189,6 +319,12 @@ pub fn run() {
         )
         .try_init();
     edge_runtime::init_tls_crypto_provider();
+    let embedded_assets = !tauri::is_dev();
+    if !embedded_assets && !cfg!(debug_assertions) {
+        tracing::warn!(
+            "ai-workbench-desktop compiled in release mode without `custom-protocol` feature; webview will attempt to load devUrl instead of embedded dist assets"
+        );
+    }
     let use_ephemeral_store = std::env::var("WORKBENCH_EDGE_TOKEN")
         .ok()
         .map(|v| !v.trim().is_empty())
@@ -204,21 +340,47 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(runtime)
-        .setup(|app| {
+        .setup(move |app| {
+            let config_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("ai-workbench-desktop"));
+            let cloud_store = CloudConfigStore::load_from_dir(&config_dir);
+            let active = cloud_store.active_profile();
+            tracing::info!(
+                embedded_assets,
+                active_profile_id = %active.id,
+                api_base_url = %active.api_base_url,
+                tunnel_ws_url = %active.tunnel_ws_url,
+                "starting AI Workbench desktop runtime"
+            );
+            app.manage(cloud_store);
+
             let rt = app.state::<EdgeRuntime>().inner().clone();
+            rt.set_credential_namespace(&active.id);
+            rt.set_gateway_endpoint(Some(active.tunnel_ws_url.clone()));
+
             tauri::async_runtime::spawn(async move {
-                if let Ok(env_tok) = std::env::var("WORKBENCH_EDGE_TOKEN") {
-                    if !env_tok.trim().is_empty() {
-                        let _ = rt.set_edge_agent_token(Some(env_tok.trim()));
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(env_tok) = std::env::var("WORKBENCH_EDGE_TOKEN") {
+                        if !env_tok.trim().is_empty() {
+                            let _ = rt.set_edge_agent_token(Some(env_tok.trim()));
+                        }
                     }
-                }
-                if rt.get_edge_agent_token().ok().flatten().is_some() {
-                    rt.start_embedded_tunnel(default_tunnel_ws_url(), default_api_base_url());
-                }
+                    if rt.get_edge_agent_token().ok().flatten().is_some() {
+                        rt.start_embedded_tunnel(active.tunnel_ws_url, active.api_base_url);
+                    }
+                })
+                .await;
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            cloud_get_endpoints,
+            cloud_upsert_endpoint,
+            cloud_select_endpoint,
+            cloud_delete_endpoint,
+            cloud_probe_endpoint,
             edge_get_runtime_status,
             edge_get_access_token,
             edge_get_edge_agent_token,

@@ -18,8 +18,11 @@ import {
   Sparkles,
   BookOpen,
   Plug,
+  Brain,
   Settings,
   Search,
+  Cloud,
+  ArrowLeftRight,
 } from "lucide-react";
 import { ApiClientError, WorkbenchApiClient } from "../lib/apiClient";
 import type {
@@ -28,8 +31,10 @@ import type {
   MyPermissions,
   ProjectSummary,
 } from "../lib/types";
+import type { CloudEndpointsState } from "../platform/PlatformAdapter";
 import { usePlatformAdapter } from "../platform/PlatformContext";
 import { AuthPage } from "../features/auth/AuthPage";
+import { CloudEndpointModal } from "../features/cloud-connection/CloudEndpointModal";
 import { RequirementsFeature } from "../features/requirements/RequirementsFeature";
 import { TestRunsFeature } from "../features/test-runs/TestRunsFeature";
 import { DeliveryFeature } from "../features/delivery/DeliveryFeature";
@@ -41,6 +46,7 @@ import { EdgeNodesFeature } from "../features/devices/EdgeNodesFeature";
 import { AgentsFeature } from "../features/ai-hub/AgentsFeature";
 import { SkillsFeature } from "../features/ai-hub/SkillsFeature";
 import { McpServersFeature } from "../features/ai-hub/McpServersFeature";
+import { MemoriesFeature } from "../features/memories/MemoriesFeature";
 import { OverviewFeature } from "../features/workspace/OverviewFeature";
 import { InboxFeature } from "../features/workspace/InboxFeature";
 import { SystemSettingsFeature } from "../features/workspace/SystemSettingsFeature";
@@ -54,6 +60,7 @@ type NavSection =
   | "agents"
   | "skills"
   | "mcp-servers"
+  | "memories"
   | "model-management"
   | "devices"
   | "edge-nodes"
@@ -95,6 +102,41 @@ export function WorkbenchApp() {
   const [inviteFeedback, setInviteFeedback] = useState<string | null>(null);
   const [showInviteModal, setShowInviteModal] = useState(false);
 
+  // 桌面端云端连接地址管理与环境切换状态
+  const [cloudState, setCloudState] = useState<CloudEndpointsState | null>(null);
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [cloudEpoch, setCloudEpoch] = useState(0);
+
+  const activeCloudProfile = useMemo(() => {
+    if (!cloudState) {
+      return null;
+    }
+    return (
+      cloudState.profiles.find((p) => p.id === cloudState.active_profile_id) ??
+      cloudState.profiles[0] ??
+      null
+    );
+  }, [cloudState]);
+
+  const handleCloudStateChanged = useCallback(
+    (next: CloudEndpointsState, switchedActive: boolean) => {
+      setCloudState(next);
+      if (switchedActive) {
+        // 切换云端地址时立即清理当前内存态会话、租户、项目与权限上下文，再由新环境命名空间重新校验登录态
+        setAccount(null);
+        setSelectedTenantId(null);
+        setProjects([]);
+        setSelectedProjectId(null);
+        setPermissions(null);
+        setInboxCount(0);
+        setPaletteOpen(false);
+        setBooting(true);
+        setCloudEpoch((n) => n + 1);
+      }
+    },
+    [],
+  );
+
   // 会话刷新彻底失效时自动返回登录页，避免页面停留在 401 死态
   useEffect(() => {
     api.setOnSessionExpired(() => {
@@ -103,40 +145,56 @@ export function WorkbenchApp() {
     return () => api.setOnSessionExpired(null);
   }, [api]);
 
-  // 启动时恢复会话：桌面端优先使用 OS 钥匙串凭据，Web 端使用 HttpOnly Cookie 静默刷新（严禁 localStorage）
+  // 启动或切换云端地址时恢复会话：先同步桌面端已持久化的云端地址，再按当前环境命名空间校验登录态（严禁 localStorage）
   useEffect(() => {
     let active = true;
     void (async () => {
-      if (adapter.runtimeType === "desktop") {
-        const existingToken = await adapter.auth.getAccessToken();
-        if (existingToken) {
+      try {
+        if (adapter.cloudConnection) {
           try {
-            const me = await api.getMe();
+            const endpoints = await adapter.cloudConnection.getEndpoints();
             if (active) {
-              setAccount(me);
-              setSelectedTenantId(me.tenants[0]?.tenant_id ?? null);
-              setBooting(false);
-              return;
+              setCloudState(endpoints);
             }
           } catch {
-            await adapter.auth.setAccessToken(null);
+            // 读取云端配置失败时保留默认本地地址
           }
         }
+        if (adapter.runtimeType === "desktop") {
+          const existingToken = await adapter.auth.getAccessToken();
+          if (existingToken) {
+            try {
+              const me = await api.getMe();
+              if (active) {
+                setAccount(me);
+                setSelectedTenantId(me.tenants[0]?.tenant_id ?? null);
+                return;
+              }
+            } catch {
+              await adapter.auth.setAccessToken(null);
+            }
+          }
+        }
+        const refreshed = await api.tryRefresh();
+        if (!active) {
+          return;
+        }
+        if (refreshed) {
+          setAccount({ user: refreshed.user, tenants: refreshed.tenants });
+          setSelectedTenantId(refreshed.tenants[0]?.tenant_id ?? null);
+        }
+      } catch {
+        // 网络不可达或凭据库异常时直接降级展示登录页，严禁卡死在白屏/加载态
+      } finally {
+        if (active) {
+          setBooting(false);
+        }
       }
-      const refreshed = await api.tryRefresh();
-      if (!active) {
-        return;
-      }
-      if (refreshed) {
-        setAccount({ user: refreshed.user, tenants: refreshed.tenants });
-        setSelectedTenantId(refreshed.tenants[0]?.tenant_id ?? null);
-      }
-      setBooting(false);
     })();
     return () => {
       active = false;
     };
-  }, [adapter, api]);
+  }, [adapter, api, cloudEpoch]);
 
   // 租户变化时重新拉取当前用户实际有成员资格的项目清单，清空旧项目上下文
   useEffect(() => {
@@ -289,7 +347,20 @@ export function WorkbenchApp() {
           group: "AI 能力",
           keywords: "mcp tool server 工具 策略",
         },
+        {
+          section: "memories",
+          label: "长期记忆库",
+          group: "AI 能力",
+          keywords: "memory long term vector bm25 rrf 记忆 经验 规范",
+        },
       );
+    } else if (selectedTenantId) {
+      items.push({
+        section: "memories",
+        label: "长期记忆库",
+        group: "AI 能力",
+        keywords: "memory long term vector bm25 rrf 记忆 经验 规范",
+      });
     }
     if (isTenantAdmin) {
       items.push({
@@ -434,7 +505,26 @@ export function WorkbenchApp() {
   }
 
   if (!account) {
-    return <AuthPage api={api} onAuthenticated={handleAuthenticated} />;
+    return (
+      <>
+        <AuthPage
+          key={cloudEpoch}
+          api={api}
+          onAuthenticated={handleAuthenticated}
+          activeCloudProfile={activeCloudProfile}
+          onOpenCloudConfig={adapter.cloudConnection ? () => setCloudModalOpen(true) : undefined}
+        />
+        {adapter.cloudConnection && (
+          <CloudEndpointModal
+            open={cloudModalOpen}
+            bridge={adapter.cloudConnection}
+            state={cloudState}
+            onClose={() => setCloudModalOpen(false)}
+            onStateChanged={handleCloudStateChanged}
+          />
+        )}
+      </>
+    );
   }
 
   function navBtnClass(target: NavSection): string {
@@ -463,6 +553,31 @@ export function WorkbenchApp() {
               </div>
             </div>
           </div>
+
+          {adapter.cloudConnection && activeCloudProfile && (
+            <button
+              type="button"
+              onClick={() => setCloudModalOpen(true)}
+              aria-label="配置和切换云端连接地址"
+              className="w-full flex items-center justify-between gap-2 rounded-lg border border-blue-200/80 bg-blue-50/50 px-2.5 py-2 text-left hover:bg-blue-50 transition"
+            >
+              <div className="min-w-0 flex items-center gap-2">
+                <Cloud className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-800 truncate">
+                    {activeCloudProfile.name}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500 truncate">
+                    {activeCloudProfile.api_base_url}
+                  </div>
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 shrink-0">
+                <ArrowLeftRight className="w-3 h-3" />
+                切换
+              </span>
+            </button>
+          )}
 
           {selectedTenantId && (
             <button
@@ -603,7 +718,7 @@ export function WorkbenchApp() {
           </button>
 
           {/* AI 能力 */}
-          {selectedTenantId && (activeProject || isTenantAdmin) && (
+          {selectedTenantId && (
             <>
               <div className="pt-3 px-2 py-1 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 AI 能力
@@ -642,6 +757,16 @@ export function WorkbenchApp() {
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                onClick={() => setSection("memories")}
+                className={navBtnClass("memories")}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <Brain className="w-4 h-4" />
+                  长期记忆库
+                </span>
+              </button>
               {isTenantAdmin && (
                 <button
                   type="button"
@@ -768,6 +893,16 @@ export function WorkbenchApp() {
       </aside>
 
       {/* Cmd/Ctrl+K 命令面板（仅列出当前用户有权访问的模块） */}
+      {adapter.cloudConnection && (
+        <CloudEndpointModal
+          open={cloudModalOpen}
+          bridge={adapter.cloudConnection}
+          state={cloudState}
+          onClose={() => setCloudModalOpen(false)}
+          onStateChanged={handleCloudStateChanged}
+        />
+      )}
+
       {paletteOpen && (
         <div
           role="dialog"
@@ -910,6 +1045,13 @@ export function WorkbenchApp() {
           </div>
         ) : section === "model-management" && selectedTenantId && isTenantAdmin ? (
           <ModelManagementFeature api={api} tenantId={selectedTenantId} projects={projects} />
+        ) : section === "memories" && selectedTenantId ? (
+          <MemoriesFeature
+            api={api}
+            tenantId={selectedTenantId}
+            projectId={activeProject?.id ?? null}
+            projectName={activeProject?.name ?? null}
+          />
         ) : section === "feishu-bot" && selectedTenantId ? (
           <PersonalFeishuBotFeature
             api={api}

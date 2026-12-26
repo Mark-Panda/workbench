@@ -36,6 +36,7 @@ use crate::modules::edge::leases::DeviceLeaseService;
 use crate::modules::edge::service::EdgeAgentService;
 use crate::modules::feishu_bot::service::PersonalFeishuBotService;
 use crate::modules::identity::service::IdentityService;
+use crate::modules::memories::service::MemoryService;
 use crate::modules::models::service::ModelManagementService;
 use crate::modules::requirements::connectors::{
     CloudDraftAgent, FeishuBaseClient, FeishuDocxClient, StubCloudDraftAgent, StubFeishuBaseClient,
@@ -66,6 +67,7 @@ pub struct AppState {
     pub device_agent: DeviceAgentService,
     pub feishu_bot: PersonalFeishuBotService,
     pub models: ModelManagementService,
+    pub memories: MemoryService,
     pub ai_hub: AiHubService,
     pub workspace: WorkspaceSummaryService,
     pub test_runs: TestRunService,
@@ -198,6 +200,8 @@ impl AppState {
             ),
             _ => Arc::new(DeterministicStubDevicePlanner),
         };
+        let memories =
+            MemoryService::new(pool.clone(), config.clone(), authz.clone(), clock.clone());
         let device_agent = DeviceAgentService::new(
             pool.clone(),
             config.clone(),
@@ -206,7 +210,8 @@ impl AppState {
             leases.clone(),
             clock.clone(),
             device_planner,
-        );
+        )
+        .with_memories(memories.clone());
         let feishu_bot = PersonalFeishuBotService::new(
             pool.clone(),
             config.clone(),
@@ -215,7 +220,8 @@ impl AppState {
         );
         let models =
             ModelManagementService::new(pool.clone(), config.clone(), authz.clone(), clock.clone());
-        let ai_hub = AiHubService::new(pool.clone(), config.clone(), authz.clone(), clock.clone());
+        let ai_hub = AiHubService::new(pool.clone(), config.clone(), authz.clone(), clock.clone())
+            .with_memories(memories.clone());
         let workspace = WorkspaceSummaryService::new(pool.clone(), authz.clone());
         let test_runs = TestRunService::new(
             pool.clone(),
@@ -241,6 +247,7 @@ impl AppState {
             device_agent,
             feishu_bot,
             models,
+            memories,
             ai_hub,
             workspace,
             test_runs,
@@ -271,6 +278,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .merge(modules::device_agent::http::routes())
         .merge(modules::feishu_bot::http::routes())
         .merge(modules::models::http::routes())
+        .merge(modules::memories::http::routes())
         .merge(modules::ai_hub::http::routes())
         .merge(modules::workspace::http::routes())
         .merge(modules::test_runs::http::routes());

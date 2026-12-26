@@ -10,6 +10,8 @@ import type {
   BotPreferences,
   CandidateDetail,
   CreateDeviceTestCasePayload,
+  CreateMemoryPayload,
+  CreateMemoryResult,
   CreateTestCredentialPayload,
   DebugRunAgentResponse,
   DeviceAgentMode,
@@ -22,6 +24,7 @@ import type {
   DeviceTestCaseItem,
   DiscoverProviderModelsResult,
   EdgeAgentSummary,
+  ExtractFromRunResult,
   FeishuBotDebugProbeResult,
   FeishuConnectionSummary,
   FeishuLongConnStatus,
@@ -29,6 +32,7 @@ import type {
   InvitationSummaryItem,
   IssueEdgeTokenResult,
   LeaseWithTicket,
+  ListMemoriesResponse,
   LiveMatrix,
   LlmCheckResult,
   LlmModelSummary,
@@ -36,8 +40,13 @@ import type {
   LlmRouteEntry,
   LlmRoutingConfig,
   LoginResult,
+  LongTermMemoryItem,
   McpProbeResult,
   McpServerItem,
+  MemoryModule,
+  MemoryScope,
+  MemoryStatus,
+  MemoryType,
   ModelCapability,
   MyPermissions,
   MyRunItem,
@@ -55,6 +64,7 @@ import type {
   ReviewedCaseListItem,
   RunListResponse,
   RunReport,
+  SearchMemoriesResponse,
   SkillItem,
   StartBatchDeviceAgentRunPayload,
   SyncOperation,
@@ -62,6 +72,7 @@ import type {
   TestCredentialItem,
   TestPoolDevice,
   UnifiedInbox,
+  UpdateMemoryPayload,
   UpsertAgentPayload,
   UpsertMcpServerPayload,
   UpsertSkillPayload,
@@ -1617,6 +1628,145 @@ export class WorkbenchApiClient {
       {
         method: "POST",
         headers: { "X-Tenant-Id": tenantId },
+      },
+    );
+    return data;
+  }
+
+  // --- Long-Term Memories (pgvector halfvec + BM25 RRF) ---
+  async listMemories(
+    tenantId: string,
+    projectId: string | null,
+    params: {
+      scope?: MemoryScope | "all";
+      memory_type?: MemoryType | "all";
+      module?: MemoryModule | "all";
+      status?: MemoryStatus | "all";
+      q?: string;
+      page?: number;
+      page_size?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<ListMemoriesResponse> {
+    const qs = new URLSearchParams();
+    if (params.scope) qs.set("scope", params.scope);
+    if (params.memory_type) qs.set("memory_type", params.memory_type);
+    if (params.module) qs.set("module", params.module);
+    if (params.status) qs.set("status", params.status);
+    if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+    if (params.page) qs.set("page", String(params.page));
+    if (params.page_size) qs.set("page_size", String(params.page_size));
+    const headers: Record<string, string> = { "X-Tenant-Id": tenantId };
+    if (projectId) headers["X-Project-Id"] = projectId;
+    const { data } = await this.request<ListMemoriesResponse>(
+      `/api/v1/hub/memories?${qs.toString()}`,
+      { headers, signal },
+    );
+    return data;
+  }
+
+  async createMemory(
+    tenantId: string,
+    projectId: string | null,
+    payload: CreateMemoryPayload,
+  ): Promise<CreateMemoryResult> {
+    const headers: Record<string, string> = { "X-Tenant-Id": tenantId };
+    if (projectId) headers["X-Project-Id"] = projectId;
+    const { data } = await this.request<CreateMemoryResult>("/api/v1/hub/memories", {
+      method: "POST",
+      headers,
+      body: payload,
+    });
+    return data;
+  }
+
+  async searchMemories(
+    tenantId: string,
+    projectId: string | null,
+    params: {
+      q: string;
+      scope?: MemoryScope | "all";
+      module?: MemoryModule | "all";
+      memory_type?: MemoryType | "all";
+      limit?: number;
+      record_access?: boolean;
+    },
+  ): Promise<SearchMemoriesResponse> {
+    const qs = new URLSearchParams({ q: params.q });
+    if (params.scope) qs.set("scope", params.scope);
+    if (params.module) qs.set("module", params.module);
+    if (params.memory_type) qs.set("memory_type", params.memory_type);
+    if (params.limit) qs.set("limit", String(params.limit));
+    if (params.record_access) qs.set("record_access", "true");
+    const headers: Record<string, string> = { "X-Tenant-Id": tenantId };
+    if (projectId) headers["X-Project-Id"] = projectId;
+    const { data } = await this.request<SearchMemoriesResponse>(
+      `/api/v1/hub/memories/search?${qs.toString()}`,
+      { headers },
+    );
+    return data;
+  }
+
+  async updateMemory(
+    tenantId: string,
+    projectId: string | null,
+    memId: string,
+    payload: UpdateMemoryPayload,
+  ): Promise<LongTermMemoryItem> {
+    const headers: Record<string, string> = { "X-Tenant-Id": tenantId };
+    if (projectId) headers["X-Project-Id"] = projectId;
+    const { data } = await this.request<LongTermMemoryItem>(
+      `/api/v1/hub/memories/${encodeURIComponent(memId)}`,
+      {
+        method: "PATCH",
+        headers,
+        body: payload,
+      },
+    );
+    return data;
+  }
+
+  async deleteMemory(
+    tenantId: string,
+    projectId: string | null,
+    memId: string,
+  ): Promise<void> {
+    const headers: Record<string, string> = { "X-Tenant-Id": tenantId };
+    if (projectId) headers["X-Project-Id"] = projectId;
+    await this.request<{ deleted: boolean }>(
+      `/api/v1/hub/memories/${encodeURIComponent(memId)}`,
+      {
+        method: "DELETE",
+        headers,
+      },
+    );
+  }
+
+  async promoteMemoryToProject(
+    projectId: string,
+    memId: string,
+  ): Promise<CreateMemoryResult> {
+    const { data } = await this.request<CreateMemoryResult>(
+      `/api/v1/hub/memories/${encodeURIComponent(memId)}/promote`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+      },
+    );
+    return data;
+  }
+
+  async extractMemoriesFromRun(
+    projectId: string,
+    runId: string,
+    scope: MemoryScope = "user",
+  ): Promise<ExtractFromRunResult> {
+    const { data } = await this.request<ExtractFromRunResult>(
+      "/api/v1/hub/memories/extract-from-run",
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: { run_id: runId, scope },
       },
     );
     return data;

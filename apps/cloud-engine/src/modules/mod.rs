@@ -6,6 +6,7 @@ pub mod device_agent;
 pub mod edge;
 pub mod feishu_bot;
 pub mod identity;
+pub mod memories;
 pub mod models;
 pub mod requirements;
 pub mod test_runs;

@@ -1,12 +1,32 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use tracing::warn;
+use tracing::{debug, warn};
 
 const KEYRING_SERVICE: &str = "com.ai-workbench.desktop";
 const ACCESS_TOKEN_ACCOUNT: &str = "session_access_token";
 const EDGE_AGENT_TOKEN_ACCOUNT: &str = "edge_agent_token";
+
+/// 在 macOS 上禁用 Keychain 阻塞式交互弹窗（SecurityAgent），防止本地重编译/重新签名导致 CDHash 变更时
+/// `SecKeychainFindGenericPassword` 在主线程或启动链路无限挂起并引发桌面端白屏。
+#[cfg(target_os = "macos")]
+fn with_non_interactive_keychain<T>(f: impl FnOnce() -> T) -> T {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _no_ui = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().ok();
+    f()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_non_interactive_keychain<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
 
 /// 桌面端凭据安全存储（macOS Keychain / Windows Credential Manager / Linux Secret Service）。
 /// 严禁明文落盘，严禁向日志输出任何凭据值。
@@ -61,13 +81,21 @@ impl CredentialStore for OsKeychainStore {
         {
             return Ok(Some(cached));
         }
-        match keyring::Entry::new(KEYRING_SERVICE, account) {
+        with_non_interactive_keychain(|| match keyring::Entry::new(KEYRING_SERVICE, account) {
             Ok(entry) => match entry.get_password() {
                 Ok(secret) if !secret.is_empty() => Ok(Some(secret)),
-                _ => Ok(None),
+                Ok(_) => Ok(None),
+                Err(err) => {
+                    debug!(
+                        account,
+                        error = %err,
+                        "os keychain entry unavailable without interactive prompt; treating as empty"
+                    );
+                    Ok(None)
+                }
             },
             Err(_) => Ok(None),
-        }
+        })
     }
 
     fn set_secret(&self, account: &str, value: Option<&str>) -> Result<()> {
@@ -78,20 +106,43 @@ impl CredentialStore for OsKeychainStore {
         match value.map(str::trim).filter(|v| !v.is_empty()) {
             Some(secret) => {
                 mem.insert(account.to_string(), secret.to_string());
-                if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, account) {
-                    if entry.set_password(secret).is_err() {
-                        warn!(
-                            account,
-                            "os keychain write unavailable; keeping credential strictly in process memory"
-                        );
+                with_non_interactive_keychain(|| {
+                    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, account) {
+                        if entry.set_password(secret).is_err() {
+                            #[cfg(target_os = "macos")]
+                            {
+                                // 本地重编/重签后旧 Keychain 条目 ACL 不再信任新 CDHash，通过 SecItemDelete 清理旧项后重建
+                                let _ = security_framework::passwords::delete_generic_password(
+                                    KEYRING_SERVICE,
+                                    account,
+                                );
+                                if entry.set_password(secret).is_ok() {
+                                    return;
+                                }
+                            }
+                            warn!(
+                                account,
+                                "os keychain write unavailable; keeping credential strictly in process memory"
+                            );
+                        }
                     }
-                }
+                });
             }
             None => {
                 mem.remove(account);
-                if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, account) {
-                    let _ = entry.delete_credential();
-                }
+                with_non_interactive_keychain(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = security_framework::passwords::delete_generic_password(
+                            KEYRING_SERVICE,
+                            account,
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, account) {
+                        let _ = entry.delete_credential();
+                    }
+                });
             }
         }
         Ok(())

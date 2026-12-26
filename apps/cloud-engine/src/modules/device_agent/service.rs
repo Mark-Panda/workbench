@@ -30,6 +30,7 @@ use crate::modules::device_agent::domain::{
 use crate::modules::device_agent::planner::{DeviceAgentPlanner, PlannerContext};
 use crate::modules::edge::leases::{AcquireLeaseRequest, DeviceLeaseService};
 use crate::modules::identity::domain::{sha256_hex, ActorContext};
+use crate::modules::memories::service::MemoryService;
 use crate::modules::tunnel::{
     InternalEdgeControlReceiptDto, InternalEdgeObservationDto, InternalSkydiveFrameDto,
 };
@@ -50,6 +51,7 @@ struct BoundAgentProfile {
     agent_name: Option<String>,
     system_prompt: Option<String>,
     skills_context: Option<String>,
+    long_term_memory_context: Option<String>,
     temperature: Option<f32>,
     test_case_id: Option<String>,
     test_case_title: Option<String>,
@@ -66,6 +68,7 @@ pub struct DeviceAgentService {
     leases: DeviceLeaseService,
     clock: Arc<dyn Clock>,
     planner: Arc<dyn DeviceAgentPlanner>,
+    memories: Option<MemoryService>,
     cipher: SecretCipher,
     http: reqwest::Client,
     active_cancels: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
@@ -96,10 +99,16 @@ impl DeviceAgentService {
             leases,
             clock,
             planner,
+            memories: None,
             cipher,
             http,
             active_cancels: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn with_memories(mut self, memories: MemoryService) -> Self {
+        self.memories = Some(memories);
+        self
     }
 
     /// 列出当前用户有权使用的项目加密测试账号凭据（永不返回明文密码）。
@@ -1244,9 +1253,53 @@ impl DeviceAgentService {
         lease: crate::modules::edge::leases::DeviceLeaseDto,
         platform: String,
         edge_ref: Option<String>,
-        bound: BoundAgentProfile,
+        mut bound: BoundAgentProfile,
         cancel_rx: watch::Receiver<bool>,
     ) {
+        // 运行启动前执行一次严格授权的长期记忆混合召回（保持 KV Cache 前缀稳定），并记录召回记忆 ID
+        let mut recalled_memory_ids: Vec<String> = Vec::new();
+        if let Some(ref mem_svc) = self.memories {
+            let recall_query = match bound.test_case_title.as_deref() {
+                Some(tc) if !tc.trim().is_empty() => format!("{tc}\n{}", req.goal),
+                _ => req.goal.clone(),
+            };
+            let (ids, _summaries, prompt_block) = mem_svc
+                .recall_for_agent_prompt(
+                    &tenant_id,
+                    &project_id,
+                    &owner_user_id,
+                    None,
+                    &recall_query,
+                    5,
+                )
+                .await;
+            if !prompt_block.is_empty() {
+                bound.long_term_memory_context = Some(prompt_block);
+                recalled_memory_ids = ids;
+                let mem_ids_json = json!(recalled_memory_ids);
+                let mem_scope = TenantScope::with_project(tenant_id.clone(), project_id.clone());
+                let tid_m = tenant_id.clone();
+                let pid_m = project_id.clone();
+                let rid_m = run_id.clone();
+                let _ = run_in_tenant_tx(&self.pool, &mem_scope, move |tx| {
+                    Box::pin(async move {
+                        sqlx::query(
+                            "UPDATE device_agent_runs SET recalled_memory_ids = $4
+                             WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                        )
+                        .bind(&tid_m)
+                        .bind(&pid_m)
+                        .bind(&rid_m)
+                        .bind(&mem_ids_json)
+                        .execute(&mut **tx)
+                        .await?;
+                        Ok(())
+                    })
+                })
+                .await;
+            }
+        }
+
         let mut active_stream_id: Option<String> = None;
         let mut frames_observed: i32 = 0;
         let mut frames_skipped_static: i32 = 0;
@@ -1310,7 +1363,7 @@ impl DeviceAgentService {
         let tid = tenant_id.clone();
         let pid = project_id.clone();
         let rid = run_id.clone();
-        let uid = owner_user_id;
+        let uid = owner_user_id.clone();
         let st_db = final_status.clone();
         let ver_db = verdict.clone();
 
@@ -1363,10 +1416,32 @@ impl DeviceAgentService {
             run_id = %run_id,
             mode = req.mode.as_str(),
             status = %final_status,
+            recalled_memories = recalled_memory_ids.len(),
             frames_observed,
             frames_skipped_static,
             "cloud device agent run finished"
         );
+
+        // 4. 异步提炼高价值经验写入操作者个人长期记忆（仅在正常通过或失败复盘时触发，绝不阻断主运行收尾）
+        if matches!(final_status.as_str(), "passed" | "failed" | "circuit_broken") {
+            if let Some(ref mem_svc) = self.memories {
+                let transcript = format!(
+                    "任务目标：{}\n测试平台：{}\n执行模式：{}\n最终状态：{}\n结论：{}",
+                    req.goal,
+                    platform,
+                    req.mode.as_str(),
+                    final_status,
+                    verdict
+                );
+                mem_svc.spawn_async_extract_from_run(
+                    tenant_id,
+                    project_id,
+                    owner_user_id,
+                    run_id,
+                    transcript,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1446,6 +1521,7 @@ impl DeviceAgentService {
                 agent_skills_context: bound.skills_context.clone(),
                 agent_temperature: bound.temperature,
                 test_case_title: bound.test_case_title.clone(),
+                long_term_memory_context: bound.long_term_memory_context.clone(),
             };
             let decision = self.planner.plan_next_step(&ctx).await?;
 
@@ -1721,6 +1797,7 @@ impl DeviceAgentService {
                 agent_skills_context: bound.skills_context.clone(),
                 agent_temperature: bound.temperature,
                 test_case_title: bound.test_case_title.clone(),
+                long_term_memory_context: bound.long_term_memory_context.clone(),
             };
             let decision = self.planner.plan_next_step(&ctx).await?;
 

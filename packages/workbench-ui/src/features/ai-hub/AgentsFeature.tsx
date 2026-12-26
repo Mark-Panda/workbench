@@ -653,6 +653,30 @@ export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
                   {debugResult.response_text}
                 </div>
 
+                {debugResult.recalled_memories && debugResult.recalled_memories.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-slate-600">
+                      已自动召回长期记忆（&lt;long_term_memory&gt;）
+                    </div>
+                    <div className="space-y-1">
+                      {debugResult.recalled_memories.map((m) => (
+                        <div
+                          key={m.id}
+                          className="flex items-center justify-between gap-2 rounded border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 text-[11px]"
+                        >
+                          <span className="text-indigo-900 truncate">
+                            {m.is_pinned ? "[置顶] " : ""}
+                            {m.title}
+                          </span>
+                          <span className="shrink-0 font-mono text-indigo-700">
+                            {m.scope} · {m.final_score.toFixed(2)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {debugResult.matched_skills.length > 0 && (
                   <div className="space-y-1">
                     <div className="text-[11px] font-medium text-slate-600">已挂载 SKILL 规范</div>

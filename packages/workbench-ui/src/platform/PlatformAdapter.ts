@@ -62,6 +62,44 @@ export interface EdgeRevokeResult {
   reason: string;
 }
 
+export interface CloudEndpointProfile {
+  id: string;
+  name: string;
+  api_base_url: string;
+  tunnel_ws_url: string;
+  is_builtin: boolean;
+}
+
+export interface CloudEndpointsState {
+  active_profile_id: string;
+  profiles: CloudEndpointProfile[];
+}
+
+export interface CloudEndpointProbeResult {
+  reachable: boolean;
+  api_status: number | null;
+  latency_ms: number;
+  message: string;
+  normalized_api_url: string;
+  normalized_tunnel_url: string;
+}
+
+export interface UpsertCloudEndpointInput {
+  id?: string;
+  name: string;
+  api_base_url: string;
+  tunnel_ws_url?: string;
+  activate?: boolean;
+}
+
+export interface CloudConnectionBridge {
+  getEndpoints(): Promise<CloudEndpointsState>;
+  upsertEndpoint(payload: UpsertCloudEndpointInput): Promise<CloudEndpointsState>;
+  selectEndpoint(profileId: string): Promise<CloudEndpointsState>;
+  deleteEndpoint(profileId: string): Promise<CloudEndpointsState>;
+  probeEndpoint(apiBaseUrl: string, tunnelWsUrl?: string): Promise<CloudEndpointProbeResult>;
+}
+
 export interface LocalEdgeBridge {
   getRuntimeStatus(): Promise<TunnelRuntimeMetrics>;
   listLocalDevices(): Promise<LocalDeviceSummary[]>;
@@ -94,5 +132,6 @@ export interface PlatformAdapter {
     notify(opts: { title: string; body: string; urgent?: boolean }): Promise<void>;
     openExternalUrl?(url: string): Promise<void>;
   };
+  cloudConnection?: CloudConnectionBridge;
   localEdge?: LocalEdgeBridge;
 }

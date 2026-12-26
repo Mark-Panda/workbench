@@ -15,6 +15,7 @@ use crate::infra::db::{run_in_tenant_tx, TenantScope};
 use crate::modules::audit::{append_audit_log, NewAuditEntry};
 use crate::modules::authz::service::AuthzService;
 use crate::modules::identity::domain::ActorContext;
+use crate::modules::memories::service::MemoryService;
 use crate::modules::models::domain::RouteEntry;
 
 const VALID_AGENT_CATEGORIES: &[&str] = &["test", "ops", "dev", "prd", "general"];
@@ -123,11 +124,22 @@ pub struct ToolPolicyPreviewDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RecalledMemoryRefDto {
+    pub id: String,
+    pub scope: String,
+    pub memory_type: String,
+    pub title: String,
+    pub final_score: f32,
+    pub is_pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DebugRunAgentResponseDto {
     pub response_text: String,
     pub model_used: String,
     pub live_model_invoked: bool,
     pub matched_skills: Vec<String>,
+    pub recalled_memories: Vec<RecalledMemoryRefDto>,
     pub tool_policy_preview: Vec<ToolPolicyPreviewDto>,
     pub dry_run_only: bool,
     pub latency_ms: i64,
@@ -218,6 +230,7 @@ pub struct AiHubService {
     config: AppConfig,
     authz: AuthzService,
     clock: Arc<dyn Clock>,
+    memories: Option<MemoryService>,
     cipher: SecretCipher,
     http: reqwest::Client,
 }
@@ -240,9 +253,15 @@ impl AiHubService {
             config,
             authz,
             clock,
+            memories: None,
             cipher,
             http,
         }
+    }
+
+    pub fn with_memories(mut self, memories: MemoryService) -> Self {
+        self.memories = Some(memories);
+        self
     }
 
     // =========================================================================
@@ -1020,6 +1039,34 @@ impl AiHubService {
         })
         .await?;
 
+        // 事务外执行严格授权的长期记忆混合召回（注入 <long_term_memory> 锚定区块）
+        let (recalled_memories, memory_prompt_block) = if let Some(ref mem_svc) = self.memories {
+            let (_ids, summaries, block) = mem_svc
+                .recall_for_agent_prompt(
+                    &authz.tenant_id,
+                    &authz.project_id,
+                    &user.user_id,
+                    None,
+                    &user_msg,
+                    5,
+                )
+                .await;
+            let refs = summaries
+                .into_iter()
+                .map(|s| RecalledMemoryRefDto {
+                    id: s.id,
+                    scope: s.scope,
+                    memory_type: s.memory_type,
+                    title: s.title,
+                    final_score: s.final_score,
+                    is_pinned: s.is_pinned,
+                })
+                .collect::<Vec<_>>();
+            (refs, block)
+        } else {
+            (Vec::new(), String::new())
+        };
+
         // 事务外调用云端模型（优先用模型目录解析出的租户模型，其次用环境实时配置，无实时配置时走安全确定性预演）
         let call_spec: Option<(String, Option<String>, String, String)> = match ctx.upstream_target
         {
@@ -1056,9 +1103,14 @@ impl AiHubService {
             } else {
                 ctx.matched_skills.join("、")
             };
+            let memory_section = if memory_prompt_block.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n{memory_prompt_block}")
+            };
             let sys = format!(
-                    "{}\n\n[Studio 试跑边界] 当前为 Dry-Run 调试预演，严禁声称已执行真实写操作或生产发布。已挂载技能：{}。请用简明中文回答。",
-                    ctx.system_prompt, skills_ctx
+                    "{}{}\n\n[Studio 试跑边界] 当前为 Dry-Run 调试预演，严禁声称已执行真实写操作或生产发布。已挂载技能：{}。请用简明中文回答。",
+                    ctx.system_prompt, memory_section, skills_ctx
                 );
             let mut req_builder = self.http.post(&url).json(&json!({
                 "model": upstream_model,
@@ -1107,6 +1159,7 @@ impl AiHubService {
             model_used,
             live_model_invoked: live_invoked,
             matched_skills: ctx.matched_skills,
+            recalled_memories,
             tool_policy_preview: ctx.tool_preview,
             dry_run_only: true,
             latency_ms: started.elapsed().as_millis() as i64,
