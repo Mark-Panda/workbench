@@ -1,0 +1,7 @@
+---
+description: 持久化任务、云边协议、模型、设备与飞书或 CI 集成
+globs: "crates/edge-runtime/**, crates/shared-protocol/**, crates/mcp-*/**, mcp-servers/**, apps/desktop/src-tauri/**, apps/edge-daemon/**, **/*.proto, **/integrations/**, **/workflow/**, **/workflows/**"
+alwaysApply: false
+---
+
+修改前读取项目根 `engineering-rules/runtime-integrations.md`。副作用以持久化账本、当前权限及执行代为准，不因重连或接管重复执行。

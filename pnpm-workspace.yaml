@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "mcp-servers/*"
+
+allowBuilds:
+  esbuild: true
+  "@tailwindcss/oxide": true

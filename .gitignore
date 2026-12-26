@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/target
+**/*.rs.bk
+
+# Node / pnpm / frontend & desktop bundles
+node_modules/
+**/node_modules/
+/dist
+**/dist/
+*.app/
+*.dmg
+
+# Local secrets & environment
+.env
+.env.local
+.env.*.local
+
+# OS / Editor / Logs
+.DS_Store
+*.swp
+*.swo
+*.log
+
+# Local temporary test outputs
+/tmp

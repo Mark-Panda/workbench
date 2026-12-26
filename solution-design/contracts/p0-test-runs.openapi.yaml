@@ -1,0 +1,349 @@
+openapi: 3.1.0
+info:
+  title: AI Workbench P0 Web 测试运行契约
+  version: 3.13.0
+  description: |
+    首期测试运行、实时进度、控制和证据的机器可读契约。其他业务见 03 专册。
+    x-permission 表示所需服务端动作，另须判断成员资格、资源、环境和主体类型。
+    不可发现资源统一返回 404；可发现但缺少操作权返回 403。
+servers:
+  - url: /api/v1
+security:
+  - userSession: []
+paths:
+  /test/runs:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+    post:
+      operationId: createTestRun
+      x-permission: test.run
+      security:
+        - userSession: []
+        - ciKey: []
+      description: |
+        用户发起默认私有；CI 必须绑定授权候选及允许共享的项目策略，不接受客户端传入归属或权限。
+        只有冻结快照与工作流同事务落盘后才返回 202。复核实际环境和制品，不信任目标 URL 或客户端摘要。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateRun'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listTestRuns
+      x-permission: test.read
+      description: 先按授权集合过滤，再排序和分页。游标绑定调用者、项目及授权版本。
+      parameters:
+        - {name: cursor, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 25}}
+      responses:
+        '200':
+          description: 可见运行列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Success'}
+                  - properties:
+                      data:
+                        type: object
+                        required: [items, next_cursor]
+                        properties:
+                          items: {type: array, items: {$ref: '#/components/schemas/Run'}}
+                          next_cursor: {type: [string, 'null']}
+        default: {$ref: '#/components/responses/Error'}
+  /test/runs/{run_id}/live-matrix:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/RunId'
+    get:
+      operationId: getTestRunProgress
+      x-permission: test.read
+      responses:
+        '200':
+          description: 同一读取版本的运行、订阅起点与当前活动步骤。暂不返回原始截图或媒体直连 URL。
+          headers:
+            ETag: {$ref: '#/components/headers/ControlVersion'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Success'}
+                  - properties:
+                      data:
+                        type: object
+                        required: [run, stream_cursor, active_steps]
+                        properties:
+                          run: {$ref: '#/components/schemas/Run'}
+                          stream_cursor: {type: string, minLength: 1}
+                          active_steps: {type: array, items: {$ref: '#/components/schemas/ActiveStep'}}
+        default: {$ref: '#/components/responses/Error'}
+  /test/runs/{run_id}/progress-stream:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/RunId'
+    get:
+      operationId: streamTestRunProgress
+      x-permission: test.read
+      description: |
+        客户端使用支持 Authorization 请求头的 SSE 读取器，不在 URL 中传令牌。
+        首次带快照 cursor，重连续传用 Last-Event-ID；两者同时存在以请求头为准。
+        P0 progress 帧携带完整最新进度投影和活动步骤，不是计数增量。收到旧版本忽略；
+        出现缺号、resync_required 或版本不可确认时重新读取快照。撤权立即关闭或拒绝续订。
+      parameters:
+        - {name: cursor, in: query, schema: {type: string}}
+        - {name: Last-Event-ID, in: header, schema: {type: string}}
+      responses:
+        '200':
+          description: SSE 事件文本；event 为 progress 或 resync_required，进度帧带 id。
+          content:
+            text/event-stream:
+              schema: {type: string}
+              x-event-data-schemas:
+                progress: {$ref: '#/components/schemas/ProgressEvent'}
+                resync_required: {$ref: '#/components/schemas/ResyncEvent'}
+              example: |
+                id: cursor-example
+                event: resync_required
+                data: {"reason":"cursor_expired"}
+        default: {$ref: '#/components/responses/Error'}
+  /test/runs/{run_id}/pause:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/RunId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+    post:
+      operationId: pauseTestRun
+      x-permission: test.run.pause
+      description: 只对 queued 或 running 接受；停止新动作，在途未核实则等待核对。
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /test/runs/{run_id}/resume:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/RunId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+    post:
+      operationId: resumeTestRun
+      x-permission: test.run.resume
+      description: 只对仍有效的 paused_manual 接受；不改变已冻结输入、期限或预算。
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /test/runs/{run_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/RunId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+    post:
+      operationId: cancelTestRun
+      x-permission: test.run.cancel
+      description: 受理停止意图，不保证外部动作已回滚。不允许取消已成功完成的任务。
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /test/runs/{run_id}/report:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/RunId'
+    get:
+      operationId: getTestRunReport
+      x-permission: test.read
+      description: 报告可读不等于能读取附件。发现证据另需 test.evidence.read；不能返回被排除证据的数量或地址。
+      responses:
+        '200':
+          description: 运行摘要及可发现的证据资源
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Success'}
+                  - properties:
+                      data:
+                        type: object
+                        required: [run, evidence]
+                        properties:
+                          run: {$ref: '#/components/schemas/Run'}
+                          evidence:
+                            type: array
+                            items:
+                              type: object
+                              required: [artifact_id, content_type]
+                              properties:
+                                artifact_id: {type: string}
+                                content_type: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /artifacts/{artifact_id}/content:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - {name: artifact_id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: downloadEvidence
+      x-permission: test.evidence.download
+      description: 同时要求父运行的 test.read 和证据的 test.evidence.read；通过资源 ID 读取，不能指定存储地址。续传重新授权。
+      parameters:
+        - {name: Range, in: header, schema: {type: string}}
+      responses:
+        '200':
+          description: 已授权文件，返回真实媒体类型
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        '206':
+          description: 已授权指定范围
+          headers:
+            Content-Range: {required: true, schema: {type: string}}
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    userSession: {type: http, scheme: bearer}
+    ciKey: {type: apiKey, in: header, name: X-API-Key}
+  parameters:
+    Project:
+      name: X-Project-Id
+      in: header
+      required: true
+      schema: {type: string, minLength: 1}
+      description: 仅用于选择项目，不产生授权。
+    RunId: {name: run_id, in: path, required: true, schema: {type: string}}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 128}
+      description: |
+        按主体、租户、项目、操作和目标隔离，至少保留至任务终态后 24 小时。
+        授权检查优先；同键同负载返回原受理，不重新执行，不同负载冲突。
+        已接受的控制重试不因原 If-Match 随原操作变化而误拒绝；新请求必须匹配当前值。
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: {type: string}
+      description: 从实时快照读取的强 ETag。缺失 428，过期 412。
+  headers:
+    ControlVersion:
+      required: true
+      schema: {type: string}
+      description: 不透明的运行控制版本，普通进度更新不改变它。客户端不要自行构造。
+  responses:
+    Accepted:
+      description: 运行或控制请求已持久化受理；实际状态跟随最新快照
+      headers:
+        ETag: {$ref: '#/components/headers/ControlVersion'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Success'}
+              - properties:
+                  data:
+                    type: object
+                    required: [test_run_id, status]
+                    properties:
+                      test_run_id: {type: string}
+                      status: {$ref: '#/components/schemas/RunStatus'}
+    Error:
+      description: |
+        401 AUTH_REQUIRED / AUTH_TOKEN_EXPIRED；403 RBAC_PERMISSION_DENIED；
+        404 RESOURCE_NOT_FOUND；409 RUN_STATE_CONFLICT / IDEMPOTENCY_CONFLICT / CANDIDATE_MISMATCH；
+        412 RUN_CONTROL_STALE；416 INVALID_RANGE；422 INVALID_RUN_INPUT；
+        428 PRECONDITION_REQUIRED；429 TENANT_QUOTA_EXCEEDED；503 SERVICE_UNAVAILABLE。
+        信封不披露隐藏资源、原始凭据或内部异常。
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Success:
+      type: object
+      required: [code, message, request_id, data]
+      properties:
+        code: {const: OK}
+        message: {type: string}
+        request_id: {type: string}
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        request_id: {type: string}
+    CreateRun:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 200}
+        suite_id: {type: string, minLength: 1}
+        case_ids: {type: array, minItems: 1, uniqueItems: true, items: {type: string, minLength: 1}}
+        release_candidate_id: {type: string, minLength: 1}
+        environment_version: {type: string, minLength: 1}
+        max_duration_seconds: {type: integer, minimum: 60, maximum: 28800, default: 7200}
+      oneOf:
+        - required: [release_candidate_id]
+        - required: [suite_id, environment_version]
+        - required: [case_ids, environment_version]
+      dependentSchemas:
+        release_candidate_id:
+          not:
+            anyOf:
+              - required: [environment_version]
+              - required: [suite_id]
+              - required: [case_ids]
+    RunStatus:
+      type: string
+      enum: [queued, running, pausing, paused_manual, paused_waiting_device, paused_waiting_model, waiting_user, waiting_reconcile, stopping, completed, failed, cancelled, timed_out]
+    Run:
+      type: object
+      required: [test_run_id, name, status, visibility_scope, deadline_at, projection_version, observed_at, allowed_actions, counts, cleanup_pending]
+      properties:
+        test_run_id: {type: string}
+        name: {type: string}
+        status: {$ref: '#/components/schemas/RunStatus'}
+        visibility_scope: {enum: [private, project]}
+        deadline_at: {type: [string, 'null'], format: date-time, description: 旧任务没有该字段事实时返回 null}
+        projection_version: {type: integer, minimum: 1}
+        observed_at: {type: string, format: date-time}
+        reason_code: {type: string, description: 等待、停止或失败的业务原因；没有原因时省略}
+        cleanup_pending: {type: boolean}
+        counts:
+          type: object
+          required: [total, passed, failed, completed, unknown]
+          properties:
+            total: {type: integer, minimum: 0}
+            passed: {type: integer, minimum: 0}
+            failed: {type: integer, minimum: 0}
+            completed: {type: integer, minimum: 0, description: 仅含已有测试结论的执行项}
+            unknown: {type: integer, minimum: 0}
+        allowed_actions:
+          type: array
+          uniqueItems: true
+          items: {enum: [test.run.pause, test.run.resume, test.run.cancel]}
+    ActiveStep:
+      type: object
+      required: [execution_id, case_id, current_step, total_steps]
+      properties:
+        execution_id: {type: string}
+        case_id: {type: string}
+        current_step: {type: integer, minimum: 1}
+        total_steps: {type: integer, minimum: 1}
+    ProgressEvent:
+      type: object
+      required: [run, active_steps]
+      properties:
+        run: {$ref: '#/components/schemas/Run'}
+        active_steps: {type: array, items: {$ref: '#/components/schemas/ActiveStep'}}
+    ResyncEvent:
+      type: object
+      required: [reason]
+      properties:
+        reason: {enum: [cursor_expired, stream_gap, projection_rebuilt]}

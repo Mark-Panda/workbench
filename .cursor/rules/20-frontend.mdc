@@ -1,0 +1,7 @@
+---
+description: React、TypeScript、共享 UI、Web 和 Tauri 平台适配
+globs: "**/*.ts, **/*.tsx, **/*.css, apps/web/**, apps/desktop/src/**, packages/workbench-ui/**"
+alwaysApply: false
+---
+
+修改前读取项目根 `engineering-rules/frontend.md`。平台能力经 `PlatformAdapter`；权限和实时进度以服务端返回为准。

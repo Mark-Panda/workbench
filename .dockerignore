@@ -1,0 +1,11 @@
+.git
+.env
+target/
+**/target/
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+solution-design/
+*.log
+.DS_Store

@@ -1,0 +1,7 @@
+---
+description: Rust 后端、Tokio 异步、Cargo 与服务分层
+globs: "**/*.rs, **/Cargo.toml, **/Cargo.lock"
+alwaysApply: false
+---
+
+修改前读取项目根 `engineering-rules/rust-backend.md`。协议入口不直接持久化；业务用例在应用层编排；领域层不依赖框架和外部 SDK。

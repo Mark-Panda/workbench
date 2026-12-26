@@ -1,0 +1,34 @@
+{
+  "note": "合成测试事实；运行期 ID 由真实接口生成，actor 和资源别名仅供测试引用。",
+  "tenants": ["pilot", "other"],
+  "projects": [{"key": "web-pilot", "tenant": "pilot"}, {"key": "sibling", "tenant": "pilot"}, {"key": "outside", "tenant": "other"}],
+  "actors": [
+    {"key": "a", "project": "web-pilot", "role": "qa"},
+    {"key": "b", "project": "web-pilot", "role": "qa"},
+    {"key": "sibling_qa", "project": "sibling", "role": "qa"},
+    {"key": "outside_qa", "project": "outside", "role": "qa"},
+    {"key": "admin_only", "tenant": "pilot", "tenant_role": "admin"},
+    {"key": "email_only", "email_verified": true},
+    {"key": "ci", "project": "web-pilot", "identity_type": "ci"}
+  ],
+  "baseline": {"source_kind": "docx", "revision": "rev-1", "acceptance_ids": ["AC-SMOKE-TITLE", "AC-SMOKE-HEALTH"]},
+  "cases": [
+    {"record_id": "rec_fixture_title", "revision": 1, "acceptance_id": "AC-SMOKE-TITLE", "assertion": "title_equals:Workbench Pilot"},
+    {"record_id": "rec_fixture_health", "revision": 1, "acceptance_id": "AC-SMOKE-HEALTH", "assertion": "visible_text:healthy"}
+  ],
+  "runs": [
+    {"key": "a_private", "owner": "a", "visibility_scope": "private"},
+    {"key": "b_private", "owner": "b", "visibility_scope": "private"},
+    {"key": "ci_shared", "owner": "ci", "visibility_scope": "project", "frozen_item_count": 2}
+  ],
+  "visible_runs": {
+    "a": ["a_private", "ci_shared"], "b": ["b_private", "ci_shared"],
+    "sibling_qa": [], "outside_qa": [], "admin_only": [], "email_only": []
+  },
+  "candidate": {
+    "commit": "commit_fixture_same",
+    "environment_version": "test-v1",
+    "artifact_a": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "artifact_b": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}

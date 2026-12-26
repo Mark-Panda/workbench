@@ -1,0 +1,7 @@
+---
+description: PostgreSQL、数据迁移、用户级授权和资源可见性
+globs: "**/*.sql, **/migrations/**, **/auth/**, **/authz/**, **/repositories/**"
+alwaysApply: false
+---
+
+修改前读取项目根 `engineering-rules/data-authorization.md`。RLS 是租户围栏；用户级访问由服务端查询和写前校验落实。

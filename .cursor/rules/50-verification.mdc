@@ -1,0 +1,7 @@
+---
+description: 回归测试、发布证据、CI 和交付验证
+globs: "**/tests/**, **/*.test.ts, **/*.test.tsx, **/*.spec.ts, **/*.spec.tsx, .github/workflows/**, .gitlab-ci.yml"
+alwaysApply: false
+---
+
+修改前读取项目根 `engineering-rules/verification.md`。覆盖相关负面场景，只报告实际执行的检查和已核实的结果。
