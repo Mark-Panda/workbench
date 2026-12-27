@@ -16,10 +16,15 @@ use crate::infra::db::{run_in_tenant_tx, TenantScope};
 use crate::modules::audit::{append_audit_log, NewAuditEntry};
 use crate::modules::authz::service::AuthzService;
 use crate::modules::identity::domain::ActorContext;
+use crate::modules::models::adk_probe::{probe_native_text, probe_realtime};
 use crate::modules::models::domain::{
     default_empty_routes, format_version_etag, is_valid_capability, parse_version_etag,
     required_capability_for_profile, validate_provider_base_url, RouteEntry, VALID_PROFILES,
 };
+
+#[path = "benchmark.rs"]
+mod benchmark;
+pub use benchmark::ModelBenchmarkResult;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveredModelItemDto {
@@ -52,10 +57,16 @@ pub struct ProbeOutcome {
 
 #[async_trait]
 pub trait UpstreamModelProber: Send + Sync {
-    async fn probe_provider(&self, base_url: &str, api_key: Option<&str>) -> ProbeOutcome;
+    async fn probe_provider(
+        &self,
+        provider: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> ProbeOutcome;
 
     async fn probe_model(
         &self,
+        provider: &str,
         base_url: &str,
         api_key: Option<&str>,
         upstream_model_id: &str,
@@ -74,29 +85,57 @@ impl Default for HttpModelProber {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build model prober http client");
         Self { http }
     }
 }
 
+fn provider_list_request(
+    http: &reqwest::Client,
+    provider: &str,
+    base: &str,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let url = match provider {
+        "ollama" => format!("{base}/api/tags"),
+        "openrouter" if base == "https://openrouter.ai" => format!("{base}/api/v1/models"),
+        "google_gemini" | "gemini" if !base.ends_with("/v1") && !base.ends_with("/v1beta") => {
+            format!("{base}/v1beta/models")
+        }
+        _ if base.ends_with("/v1") || base.ends_with("/v1beta") => format!("{base}/models"),
+        _ => format!("{base}/v1/models"),
+    };
+    let req = http.get(url);
+    match (provider, api_key.filter(|key| !key.is_empty())) {
+        ("anthropic", Some(key)) => req
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01"),
+        ("google_gemini" | "gemini", Some(key)) => req.header("x-goog-api-key", key),
+        (_, Some(key)) => req.bearer_auth(key),
+        _ => req,
+    }
+}
+
 #[async_trait]
 impl UpstreamModelProber for HttpModelProber {
-    async fn probe_provider(&self, base_url: &str, api_key: Option<&str>) -> ProbeOutcome {
+    async fn probe_provider(
+        &self,
+        provider: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> ProbeOutcome {
         let started = Instant::now();
         let base = base_url.trim_end_matches('/');
-        let models_url = if base.ends_with("/v1") {
-            format!("{base}/models")
-        } else {
-            format!("{base}/v1/models")
-        };
-
-        let mut req = self.http.get(&models_url);
-        if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
-
-        match req.send().await {
+        let native_list = matches!(
+            provider,
+            "anthropic" | "google_gemini" | "gemini" | "ollama"
+        );
+        match provider_list_request(&self.http, provider, base, api_key)
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let latency_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
                 let code = resp.status().as_u16();
@@ -108,7 +147,7 @@ impl UpstreamModelProber for HttpModelProber {
                     };
                 }
                 // 部分 OpenAI 兼容网关不开放 GET /v1/models（返回 404/405），改用无业务数据合成 ping
-                if code == 404 || code == 405 {
+                if !native_list && (code == 404 || code == 405) {
                     return self
                         .probe_chat_synthetic(
                             base,
@@ -134,6 +173,7 @@ impl UpstreamModelProber for HttpModelProber {
 
     async fn probe_model(
         &self,
+        provider: &str,
         base_url: &str,
         api_key: Option<&str>,
         upstream_model_id: &str,
@@ -141,6 +181,14 @@ impl UpstreamModelProber for HttpModelProber {
     ) -> ProbeOutcome {
         let started = Instant::now();
         let base = base_url.trim_end_matches('/');
+        if capabilities.iter().any(|c| c == "realtime") {
+            let result = probe_realtime(provider, base, api_key, upstream_model_id).await;
+            return ProbeOutcome {
+                ok: result.is_ok(),
+                reason_code: result.err().map(str::to_string),
+                latency_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+            };
+        }
         if capabilities.iter().any(|c| c == "embedding")
             && !capabilities.iter().any(|c| c == "chat" || c == "code")
         {
@@ -181,6 +229,17 @@ impl UpstreamModelProber for HttpModelProber {
             };
         }
 
+        if matches!(
+            provider,
+            "anthropic" | "google_gemini" | "gemini" | "ollama" | "deepseek" | "openrouter"
+        ) {
+            let result = probe_native_text(provider, base, api_key, upstream_model_id).await;
+            return ProbeOutcome {
+                ok: result.is_ok(),
+                reason_code: result.err().map(str::to_string),
+                latency_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+            };
+        }
         self.probe_chat_synthetic(base, api_key, upstream_model_id, started)
             .await
     }
@@ -778,6 +837,7 @@ impl ModelManagementService {
 
         #[derive(sqlx::FromRow)]
         struct ProviderProbeTarget {
+            provider_type: String,
             base_url: String,
             api_key_encrypted: Option<String>,
             revoked_at: Option<DateTime<Utc>>,
@@ -790,7 +850,7 @@ impl ModelManagementService {
             move |tx| {
                 Box::pin(async move {
                     let row: Option<ProviderProbeTarget> = sqlx::query_as(
-                        "SELECT base_url, api_key_encrypted, revoked_at, config_version
+                        "SELECT provider_type, base_url, api_key_encrypted, revoked_at, config_version
                          FROM llm_provider_configs
                          WHERE tenant_id = $1 AND id = $2",
                     )
@@ -804,6 +864,7 @@ impl ModelManagementService {
         })
         .await?;
         let ProviderProbeTarget {
+            provider_type,
             base_url,
             api_key_encrypted: key_enc,
             revoked_at,
@@ -822,7 +883,7 @@ impl ModelManagementService {
                 None => None,
             };
             self.prober
-                .probe_provider(&base_url, decrypted.as_deref())
+                .probe_provider(&provider_type, &base_url, decrypted.as_deref())
                 .await
         };
 
@@ -905,6 +966,7 @@ impl ModelManagementService {
         #[derive(sqlx::FromRow)]
         struct ProviderDiscoverTarget {
             name: String,
+            provider_type: String,
             base_url: String,
             api_key_encrypted: Option<String>,
             revoked_at: Option<DateTime<Utc>>,
@@ -917,7 +979,7 @@ impl ModelManagementService {
                 move |tx| {
                     Box::pin(async move {
                         let row: Option<ProviderDiscoverTarget> = sqlx::query_as(
-                            "SELECT name, base_url, api_key_encrypted, revoked_at
+                            "SELECT name, provider_type, base_url, api_key_encrypted, revoked_at
                              FROM llm_provider_configs
                              WHERE tenant_id = $1 AND id = $2",
                         )
@@ -957,22 +1019,14 @@ impl ModelManagementService {
 
         let started = Instant::now();
         let base = target.base_url.trim_end_matches('/');
-        let models_url = if base.ends_with("/v1") {
-            format!("{base}/models")
-        } else {
-            format!("{base}/v1/models")
-        };
-
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| AppError::ServiceUnavailable("failed to build http client".to_string()))?;
 
-        let mut req = http.get(&models_url);
-        if let Some(key) = decrypted.as_deref().filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
+        let req = provider_list_request(&http, &target.provider_type, base, decrypted.as_deref());
         let resp = req.send().await.map_err(|_| {
             AppError::ServiceUnavailable("无法连接供应商模型列表接口（网络错误或超时）".to_string())
         })?;
@@ -989,10 +1043,15 @@ impl ModelManagementService {
         struct UpstreamModelList {
             #[serde(default)]
             data: Vec<UpstreamModelRaw>,
+            #[serde(default)]
+            models: Vec<UpstreamModelRaw>,
         }
         #[derive(Deserialize)]
         struct UpstreamModelRaw {
+            #[serde(default)]
             id: String,
+            #[serde(default)]
+            name: String,
             #[serde(default)]
             owned_by: Option<String>,
             #[serde(default)]
@@ -1003,19 +1062,33 @@ impl ModelManagementService {
             AppError::ServiceUnavailable("供应商返回的模型列表不是合法 JSON".to_string())
         })?;
 
+        let is_gemini = matches!(target.provider_type.as_str(), "google_gemini" | "gemini");
         let mut items: Vec<DiscoveredModelItemDto> = parsed
             .data
             .into_iter()
-            .filter(|m| !m.id.trim().is_empty())
-            .map(|m| {
-                let id = m.id.trim().to_string();
+            .chain(parsed.models)
+            .filter_map(|m| {
+                let id = if m.id.trim().is_empty() {
+                    m.name.trim()
+                } else {
+                    m.id.trim()
+                };
+                let id = if is_gemini {
+                    id.strip_prefix("models/").unwrap_or(id)
+                } else {
+                    id
+                };
+                if id.is_empty() {
+                    return None;
+                }
+                let id = id.to_string();
                 let already_added = existing_ids.contains(&id);
-                classify_discovered_model(
+                Some(classify_discovered_model(
                     id,
                     m.owned_by,
                     m.supported_endpoint_types,
                     already_added,
-                )
+                ))
             })
             .collect();
 
@@ -1053,25 +1126,26 @@ impl ModelManagementService {
         }
 
         let scope = TenantScope::tenant_only(tid.clone());
-        let (base_url, cur_ver): (String, i64) = run_in_tenant_tx(&self.pool, &scope, {
-            let tid = tid.clone();
-            let pid = provider_id.to_string();
-            move |tx| {
-                Box::pin(async move {
-                    let row: Option<(String, i64)> = sqlx::query_as(
-                        "SELECT base_url, config_version
+        let (provider_type, base_url, cur_ver): (String, String, i64) =
+            run_in_tenant_tx(&self.pool, &scope, {
+                let tid = tid.clone();
+                let pid = provider_id.to_string();
+                move |tx| {
+                    Box::pin(async move {
+                        let row: Option<(String, String, i64)> = sqlx::query_as(
+                            "SELECT provider_type, base_url, config_version
                          FROM llm_provider_configs
                          WHERE tenant_id = $1 AND id = $2",
-                    )
-                    .bind(&tid)
-                    .bind(&pid)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-                    row.ok_or(AppError::NotFound)
-                })
-            }
-        })
-        .await?;
+                        )
+                        .bind(&tid)
+                        .bind(&pid)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                        row.ok_or(AppError::NotFound)
+                    })
+                }
+            })
+            .await?;
         if cur_ver != expected_ver {
             return Err(AppError::ModelConfigStale);
         }
@@ -1079,7 +1153,7 @@ impl ModelManagementService {
         // 事务外先验证新凭证连通性；失败立即返回错误，旧凭证原封不动
         let probe = self
             .prober
-            .probe_provider(&base_url, Some(new_secret))
+            .probe_provider(&provider_type, &base_url, Some(new_secret))
             .await;
         if !probe.ok {
             return Err(AppError::ModelNotVerified(format!(
@@ -1572,6 +1646,7 @@ impl ModelManagementService {
 
         #[derive(sqlx::FromRow)]
         struct ModelProbeRow {
+            provider_type: String,
             upstream_model_id: String,
             capabilities: Value,
             config_version: i64,
@@ -1587,7 +1662,7 @@ impl ModelManagementService {
             move |tx| {
                 Box::pin(async move {
                     let row: Option<ModelProbeRow> = sqlx::query_as(
-                        "SELECT m.upstream_model_id, m.capabilities, m.config_version,
+                        "SELECT p.provider_type, m.upstream_model_id, m.capabilities, m.config_version,
                                 p.base_url, p.api_key_encrypted, p.enabled AS provider_enabled, p.revoked_at
                          FROM llm_models m
                          JOIN llm_provider_configs p
@@ -1618,6 +1693,7 @@ impl ModelManagementService {
             };
             self.prober
                 .probe_model(
+                    &target.provider_type,
                     &target.base_url,
                     decrypted.as_deref(),
                     &target.upstream_model_id,

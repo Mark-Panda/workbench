@@ -242,6 +242,19 @@ impl EdgeRuntime {
         self.credentials.get_secret(&key)
     }
 
+    /// Fetch both credentials using the same immutable cloud profile as the request URL.
+    pub fn coding_cli_registration_credentials(
+        &self,
+        profile_id: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        Ok((
+            self.credentials
+                .get_secret(&scoped_credential_key(profile_id, ACCESS_TOKEN_KEY))?,
+            self.credentials
+                .get_secret(&scoped_credential_key(profile_id, EDGE_AGENT_TOKEN_KEY))?,
+        ))
+    }
+
     pub fn set_edge_agent_token(&self, token: Option<&str>) -> Result<()> {
         let key = self.current_scoped_key(EDGE_AGENT_TOKEN_KEY);
         self.credentials.set_secret(&key, token)
@@ -357,7 +370,10 @@ mod tests {
         assert_eq!(rt.get_edge_agent_token().unwrap(), None);
 
         rt.set_access_token(Some("staging_jwt")).unwrap();
-        assert_eq!(rt.get_access_token().unwrap().as_deref(), Some("staging_jwt"));
+        assert_eq!(
+            rt.get_access_token().unwrap().as_deref(),
+            Some("staging_jwt")
+        );
 
         rt.set_credential_namespace("local-docker");
         assert_eq!(rt.get_access_token().unwrap().as_deref(), Some("local_jwt"));

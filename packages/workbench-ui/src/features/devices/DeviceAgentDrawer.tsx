@@ -619,17 +619,21 @@ export function DeviceAgentDrawer({
                   </span>
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeClass(
-                      activeRun.status === "completed"
+                      activeRun.acceptance_outcome === "passed"
                         ? "emerald"
                         : activeRun.status === "running"
                           ? "blue"
-                          : "rose",
+                          : activeRun.acceptance_outcome === "failed" ? "rose" : "amber",
                     )}`}
                   >
                     {activeRun.status === "running" && <Loader2 className="w-3 h-3 animate-spin" />}
-                    {activeRun.status === "completed" && <CheckCircle2 className="w-3 h-3" />}
-                    {activeRun.status === "failed" && <AlertTriangle className="w-3 h-3" />}
-                    {activeRun.status}
+                    {activeRun.acceptance_outcome === "passed" && <CheckCircle2 className="w-3 h-3" />}
+                    {activeRun.acceptance_outcome === "failed" && <AlertTriangle className="w-3 h-3" />}
+                    {activeRun.status === "needs_reconciliation" ? "动作结果待核对"
+                      : activeRun.status === "running" ? "运行中"
+                      : activeRun.status === "cancelled" ? "已取消"
+                      : activeRun.acceptance_outcome === "passed" ? "验收通过"
+                      : activeRun.acceptance_outcome === "failed" ? "验收未通过" : "验收未判定"}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500">
@@ -645,8 +649,8 @@ export function DeviceAgentDrawer({
               </div>
 
               {activeRun.verdict && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                  结论：{activeRun.verdict}
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900">
+                  执行摘要：{activeRun.verdict}
                 </div>
               )}
 

@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+local-script-sandbox = []
+
 [dependencies]
 shared-protocol = { path = "../../crates/shared-protocol" }
 
+adk-rust = { workspace = true }
+adk-sandbox = { version = "3.1", default-features = false, features = ["wasm"] }
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }
 argon2 = { workspace = true }
@@ -29,6 +34,7 @@ jsonwebtoken = { workspace = true }
 rand = { workspace = true }
 redis = { workspace = true }
 reqwest = { workspace = true }
+rmcp = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -45,8 +51,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 ulid = { workspace = true }
 uuid = { workspace = true }
+wasmparser = "0.254"
+wasmprinter = "0.254"
 
 [dev-dependencies]
 edge-runtime = { path = "../../crates/edge-runtime" }
 reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
+wat = "1"

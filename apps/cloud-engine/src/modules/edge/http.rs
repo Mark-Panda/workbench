@@ -1,11 +1,11 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{ETAG, IF_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use shared_protocol::ApiSuccess;
+use shared_protocol::{ApiSuccess, CodingCliCandidate};
 
 use crate::error::AppError;
 use crate::modules::edge::devices::{
@@ -39,6 +39,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/edge/agents", get(list_agents))
         .route("/edge/tokens", post(issue_token))
+        .route(
+            "/edge/coding-cli-inventory",
+            put(replace_coding_cli_inventory).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/edge/agents/{agent_id}", delete(revoke_agent))
         .route("/edge/inventory/snapshot", post(ingest_snapshot))
         .route("/edge/inventory/delta", post(ingest_delta))
@@ -66,6 +70,25 @@ pub fn routes() -> Router<AppState> {
             "/test/devices/{id}/viewport-ticket",
             post(issue_viewport_ticket),
         )
+}
+
+async fn replace_coding_cli_inventory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(candidates): Json<Vec<CodingCliCandidate>>,
+) -> Result<StatusCode, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let tenant = require_tenant_header(&headers)?;
+    let token = headers
+        .get("x-edge-token")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or(AppError::AuthRequired)?;
+    state
+        .edge_agents
+        .replace_coding_cli_inventory(&actor, &tenant, token, candidates)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn authenticate_actor(
@@ -199,11 +222,7 @@ async fn scan_active_devices(
 
     let dev_list = state.devices.list_devices(&actor, &project_id).await?;
     let discoveries = state.devices.list_discoveries(&actor, &tenant_id).await?;
-    let online_registered_devices = dev_list
-        .items
-        .iter()
-        .filter(|d| d.effective_online)
-        .count();
+    let online_registered_devices = dev_list.items.iter().filter(|d| d.effective_online).count();
     let pending_discoveries = discoveries.len();
 
     let message = if online_agents == 0 {

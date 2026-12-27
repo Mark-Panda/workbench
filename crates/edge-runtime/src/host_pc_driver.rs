@@ -74,10 +74,20 @@ pub fn extract_site_domain(raw: &str) -> Option<String> {
     if n >= 3
         && matches!(
             (parts[n - 2], parts[n - 1]),
-            ("com", "cn") | ("net", "cn") | ("org", "cn") | ("gov", "cn") | ("co", "jp") | ("co", "uk")
+            ("com", "cn")
+                | ("net", "cn")
+                | ("org", "cn")
+                | ("gov", "cn")
+                | ("co", "jp")
+                | ("co", "uk")
         )
     {
-        Some(format!("{}.{}.{}", parts[n - 3], parts[n - 2], parts[n - 1]))
+        Some(format!(
+            "{}.{}.{}",
+            parts[n - 3],
+            parts[n - 2],
+            parts[n - 1]
+        ))
     } else {
         Some(format!("{}.{}", parts[n - 2], parts[n - 1]))
     }
@@ -398,13 +408,18 @@ pub fn execute_local_browser_control(command: &ViewportControlAction) -> (bool, 
                         macos_ffi::post_right_click(x1, y1);
                         return (
                             true,
-                            format!("[本机浏览器] 已在 {} 窗口右键点击 ({:.0}, {:.0})", win.owner, x1, y1),
+                            format!(
+                                "[本机浏览器] 已在 {} 窗口右键点击 ({:.0}, {:.0})",
+                                win.owner, x1, y1
+                            ),
                             false,
                         );
                     }
                     "swipe" | "drag" => {
-                        let x2 = win.x + (to_x.unwrap_or(*from_x).clamp(0.0, 1.0) as f64) * win.width;
-                        let y2 = win.y + (to_y.unwrap_or(*from_y).clamp(0.0, 1.0) as f64) * win.height;
+                        let x2 =
+                            win.x + (to_x.unwrap_or(*from_x).clamp(0.0, 1.0) as f64) * win.width;
+                        let y2 =
+                            win.y + (to_y.unwrap_or(*from_y).clamp(0.0, 1.0) as f64) * win.height;
                         macos_ffi::post_left_drag(x1, y1, x2, y2);
                         return (
                             true,
@@ -419,7 +434,10 @@ pub fn execute_local_browser_control(command: &ViewportControlAction) -> (bool, 
                         macos_ffi::post_left_click(x1, y1);
                         return (
                             true,
-                            format!("[本机浏览器] 已在 {} 窗口点击 ({:.0}, {:.0})", win.owner, x1, y1),
+                            format!(
+                                "[本机浏览器] 已在 {} 窗口点击 ({:.0}, {:.0})",
+                                win.owner, x1, y1
+                            ),
                             false,
                         );
                     }
@@ -663,13 +681,21 @@ pub fn execute_host_pc_control(command: &ViewportControlAction) -> (bool, String
                     if *clear_first {
                         format!(
                             "[宿主机 macOS] 已清空旧词并{}输入 {} 字符",
-                            if pasted { "通过安全粘贴" } else { "通过 CGEvent" },
+                            if pasted {
+                                "通过安全粘贴"
+                            } else {
+                                "通过 CGEvent"
+                            },
                             text.chars().count()
                         )
                     } else {
                         format!(
                             "[宿主机 macOS] 已{}输入 {} 字符",
-                            if pasted { "通过安全粘贴" } else { "通过 CGEvent" },
+                            if pasted {
+                                "通过安全粘贴"
+                            } else {
+                                "通过 CGEvent"
+                            },
                             text.chars().count()
                         )
                     },
@@ -761,7 +787,10 @@ pub fn execute_host_pc_hygiene(
             let cleaned = cleanup_spawned_child_tabs();
             if cleaned > 0 {
                 done.push("host_extra_test_tabs_closed");
-                info!(cleaned, "closed extra target=_blank child tabs on host browser hygiene");
+                info!(
+                    cleaned,
+                    "closed extra target=_blank child tabs on host browser hygiene"
+                );
             }
         }
     }
@@ -838,7 +867,10 @@ fn cleanup_spawned_child_tabs() -> usize {
 }
 
 #[cfg(target_os = "macos")]
-fn execute_macos_single_tab_navigate(raw_url: &str, reuse_single_tab: bool) -> (bool, String, bool) {
+fn execute_macos_single_tab_navigate(
+    raw_url: &str,
+    reuse_single_tab: bool,
+) -> (bool, String, bool) {
     let url = match validate_http_url(raw_url) {
         Ok(u) => u,
         Err(err) => return (false, format!("[宿主机 macOS] {err}"), false),
@@ -1149,6 +1181,16 @@ pub fn capture_host_pc_pruned_ui_tree() -> Vec<PrunedUiNode> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn capture_host_pc_privacy_tree() -> Option<((u32, u32), Vec<PrunedUiNode>)> {
+    if !macos_ffi::accessibility_is_trusted() {
+        return None;
+    }
+    let dimensions = macos_ffi::privacy_capture_display_dimensions()?;
+    let nodes = macos_ffi::capture_pruned_ax_tree_for_dimensions(dimensions);
+    Some((dimensions, nodes))
+}
+
+#[cfg(target_os = "macos")]
 mod macos_ffi {
     use std::collections::VecDeque;
     use std::ffi::{c_char, c_void, CStr};
@@ -1199,14 +1241,13 @@ mod macos_ffi {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGGetActiveDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
         fn CGDisplayPixelsWide(display: u32) -> usize;
         fn CGDisplayPixelsHigh(display: u32) -> usize;
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut c_void;
-        fn CGRectMakeWithDictionaryRepresentation(
-            dict: *const c_void,
-            rect: *mut CGRect,
-        ) -> bool;
+        fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -1258,11 +1299,7 @@ mod macos_ffi {
         fn CFDictionaryGetTypeID() -> usize;
         fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
         fn CFNumberGetTypeID() -> usize;
-        fn CFNumberGetValue(
-            number: *const c_void,
-            the_type: i32,
-            value_ptr: *mut c_void,
-        ) -> bool;
+        fn CFNumberGetValue(number: *const c_void, the_type: i32, value_ptr: *mut c_void) -> bool;
         fn CFURLGetTypeID() -> usize;
         fn CFURLGetString(an_url: *const c_void) -> *const c_void;
         fn CFStringCreateWithBytes(
@@ -1466,7 +1503,9 @@ mod macos_ffi {
         if !front_out.status.success() {
             return None;
         }
-        let asn = String::from_utf8_lossy(&front_out.stdout).trim().to_string();
+        let asn = String::from_utf8_lossy(&front_out.stdout)
+            .trim()
+            .to_string();
         if asn.is_empty() {
             return None;
         }
@@ -1617,7 +1656,12 @@ mod macos_ffi {
             // 跳过标签栏、书签栏与工具栏等浏览器外壳，直达页面容器
             if matches!(
                 role.as_str(),
-                "AXGroup" | "AXSplitGroup" | "AXScrollArea" | "AXSheet" | "AXLayoutArea" | "AXUnknown"
+                "AXGroup"
+                    | "AXSplitGroup"
+                    | "AXScrollArea"
+                    | "AXSheet"
+                    | "AXLayoutArea"
+                    | "AXUnknown"
             ) {
                 for child in ax_children(el.0) {
                     if visited + queue.len() < 260 {
@@ -1768,7 +1812,12 @@ mod macos_ffi {
     }
 
     pub fn capture_pruned_ax_tree() -> Vec<PrunedUiNode> {
-        let (disp_w, disp_h) = main_display_logical_size();
+        capture_pruned_ax_tree_for_dimensions(main_display_logical_size())
+    }
+
+    pub fn capture_pruned_ax_tree_for_dimensions(
+        (disp_w, disp_h): (u32, u32),
+    ) -> Vec<PrunedUiNode> {
         let sw = disp_w.max(1) as f64;
         let sh = disp_h.max(1) as f64;
 
@@ -1807,7 +1856,8 @@ mod macos_ffi {
 
         // 若当前前台为浏览器/WebView，优先直达 AXWebArea 采集可见网页输入框与链接（最多 68 个），
         // 再补充浏览器外壳关键控件（如地址栏，最多 12 个），避免被数十个标签页和书签耗尽节点配额。
-        if let Some(web_area) = find_web_area(root_win.0, Instant::now() + Duration::from_millis(200))
+        if let Some(web_area) =
+            find_web_area(root_win.0, Instant::now() + Duration::from_millis(200))
         {
             collect_ax_subtree(
                 web_area,
@@ -1971,6 +2021,20 @@ mod macos_ffi {
                 (1440, 900)
             }
         }
+    }
+
+    pub fn privacy_capture_display_dimensions() -> Option<(u32, u32)> {
+        // screencapture -D 1 and global AX positions can only be paired here
+        // when there is one active display at the origin.
+        let mut count = 0;
+        let status = unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) };
+        if status != 0 || count != 1 {
+            return None;
+        }
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let (width, height) = (bounds.size.width as u32, bounds.size.height as u32);
+        (bounds.origin.x == 0.0 && bounds.origin.y == 0.0 && width > 0 && height > 0)
+            .then_some((width, height))
     }
 
     pub fn screen_capture_preflight() -> bool {
@@ -2143,13 +2207,16 @@ Pages occupied by compressor:            50000.\n";
             extract_site_domain("www.bilibili.com/video/BV1cPU5zHE5p").as_deref(),
             Some("bilibili.com")
         );
-        assert_eq!(
-            extract_site_domain("chrome://newtab"),
-            None
-        );
+        assert_eq!(extract_site_domain("chrome://newtab"), None);
         assert!(is_blank_or_newtab("chrome://newtab/"));
-        assert!(tab_title_matches_site("哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", "bilibili.com"));
-        assert!(!tab_title_matches_site("GitHub · Dashboard", "bilibili.com"));
+        assert!(tab_title_matches_site(
+            "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili",
+            "bilibili.com"
+        ));
+        assert!(!tab_title_matches_site(
+            "GitHub · Dashboard",
+            "bilibili.com"
+        ));
     }
 
     #[test]

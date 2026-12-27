@@ -13,7 +13,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
-import { badgeClass, formatDateTime } from "../../lib/labels";
+import { badgeClass, codingCliNames, formatDateTime } from "../../lib/labels";
 import type {
   DeviceDiscoveryItem,
   EdgeAgentSummary,
@@ -451,6 +451,11 @@ export function EdgeNodesFeature({
                       节点 ID：<code className="font-mono">{agent.id}</code> · 系统：{agent.os_type} ·
                       版本：{agent.app_version} · 最近心跳：{formatDateTime(agent.last_seen_at)}
                     </div>
+                    {!!agent.coding_cli_inventory?.length && (
+                      <p className="text-xs text-slate-600">
+                        已登记的 Agent CLI：{agent.coding_cli_inventory.map((cli) => codingCliNames[cli.kind]).join("、")}（未验证 ACP 连接）
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">

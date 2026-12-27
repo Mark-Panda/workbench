@@ -1,4 +1,11 @@
-import type { RunStatus } from "./types";
+import type { CodingCliKind, RunStatus } from "./types";
+
+export const codingCliNames: Record<CodingCliKind, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  gemini_cli: "Gemini CLI",
+  open_code: "OpenCode",
+};
 
 export function formatRunStatus(status: RunStatus): {
   label: string;

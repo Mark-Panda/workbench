@@ -19,6 +19,7 @@ import type {
   TunnelRuntimeMetrics,
 } from "../../platform/PlatformAdapter";
 import { usePlatformAdapter } from "../../platform/PlatformContext";
+import { CodingCliInventory } from "./CodingCliInventory";
 
 interface LocalEdgeFeatureProps {
   api: WorkbenchApiClient;
@@ -267,6 +268,17 @@ export function LocalEdgeFeature({ api, tenantId, projectId }: LocalEdgeFeatureP
         >
           {errorMsg}
         </div>
+      )}
+
+      {metrics && (
+        <CodingCliInventory
+          key={`${tenantId}:${adapter.apiBaseUrl}`}
+          edge={edge}
+          tenantId={tenantId}
+          paired={metrics.edge_agent_paired}
+          nodes={cloudAgents}
+          reload={loadAll}
+        />
       )}
 
       {loading && !metrics ? (

@@ -29,6 +29,8 @@ x-cloud-env: &cloud-env
   LLM_URL: ${LLM_URL:-}
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_MODEL: ${LLM_MODEL:-}
+  WORKBENCH_PRD_MULTI_AGENT: ${WORKBENCH_PRD_MULTI_AGENT:-false}
+  WORKBENCH_ADK_OTLP_ENDPOINT: ${WORKBENCH_ADK_OTLP_ENDPOINT:-}
   RUST_LOG: ${RUST_LOG:-cloud_engine=info,tower_http=info}
 
 services:

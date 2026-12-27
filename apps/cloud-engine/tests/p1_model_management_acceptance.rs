@@ -53,15 +53,29 @@ async fn spawn_mock_openai_upstream(
         )
         .route(
             "/v1/chat/completions",
-            post(move |headers: HeaderMap, Json(_body): Json<Value>| async move {
+            post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
                 if !check_auth(&headers) {
                     return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key"})));
                 }
+                let messages = body["messages"].to_string();
+                let answer = if messages.contains("DEMO42") {
+                    "DEMO42"
+                } else if messages.contains("7 3 2") {
+                    "2 3 7"
+                } else if messages.contains("X is a box") {
+                    "NO" // Distinguish an incorrect answer from a transport failure.
+                } else {
+                    "{\"ok\": true}"
+                };
                 (
                     StatusCode::OK,
                     Json(json!({
+                        "id": "chatcmpl-mock",
+                        "object": "chat.completion",
+                        "created": 1,
                         "model": "mock-chat-v1",
-                        "choices": [{"message": {"role": "assistant", "content": "{\"ok\": true}"}}]
+                        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": answer}}],
+                        "usage": {"prompt_tokens": 15, "completion_tokens": 3, "total_tokens": 18}
                     })),
                 )
             }),
@@ -340,6 +354,70 @@ async fn p1_model_management_lifecycle_routing_and_isolation() {
         .collect();
     assert!(sibling_ids.contains(&mdl_a_id.as_str()));
     assert!(!sibling_ids.contains(&mdl_c_id.as_str()));
+
+    // Benchmark authorization depends on both governance role and current project membership.
+    let token_maintainer = login_bearer(&client, &base, LocalScenarioIds::EMAIL_MAINTAINER).await;
+    let benchmark_url = format!("{base}/api/v1/governance/llm-models/{mdl_c_id}/benchmark");
+    let benchmark_request = |method, token: &str, project| {
+        client
+            .request(method, &benchmark_url)
+            .bearer_auth(token)
+            .header("X-Tenant-Id", LocalScenarioIds::TENANT_PILOT)
+            .header("X-Project-Id", project)
+    };
+    let before = benchmark_request(
+        reqwest::Method::GET,
+        &token_maintainer,
+        LocalScenarioIds::PROJECT_WEB_PILOT,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
+    assert!(before.json::<Value>().await.unwrap()["data"].is_null());
+
+    for (token, project) in [
+        (&token_admin, LocalScenarioIds::PROJECT_WEB_PILOT),
+        (&token_a, LocalScenarioIds::PROJECT_WEB_PILOT),
+        (&token_maintainer, LocalScenarioIds::PROJECT_OUTSIDE),
+    ] {
+        let denied = benchmark_request(reqwest::Method::POST, token, project)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            denied.status(),
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+        ));
+    }
+
+    let benchmark = benchmark_request(
+        reqwest::Method::POST,
+        &token_maintainer,
+        LocalScenarioIds::PROJECT_WEB_PILOT,
+    )
+    .send()
+    .await
+    .unwrap();
+    let status = benchmark.status();
+    let body: Value = benchmark.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["passed_cases"], 2, "{body}");
+    assert_eq!(body["data"]["cases"][2]["reason_code"], "ANSWER_MISMATCH");
+    assert_eq!(body["data"]["cases"][0]["total_tokens"], 18);
+    assert!(!body.to_string().contains("DEMO42"));
+    let latest: Value = benchmark_request(
+        reqwest::Method::GET,
+        &token_maintainer,
+        LocalScenarioIds::PROJECT_WEB_PILOT,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(latest["data"], body["data"]);
 
     // 4. 默认路由校验：同主备拒绝、项目限定模型拒绝、不兼容能力拒绝
     let cur_rt: Value = client

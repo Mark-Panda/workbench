@@ -6,6 +6,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use shared_protocol::RunStatus;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 use cloud_engine::config::AppConfig;
@@ -14,6 +16,7 @@ use cloud_engine::infra::events::EventBus;
 use cloud_engine::infra::mail::InMemoryMailDelivery;
 use cloud_engine::infra::seed::run_idempotent_dev_seed;
 use cloud_engine::infra::storage::ObjectStorage;
+use cloud_engine::modules::agent_ops::reconciliation::mark_expired_agent_runs;
 use cloud_engine::modules::requirements::feishu_live::FeishuAuthClient;
 use cloud_engine::modules::requirements::llm_live::LiveCloudDraftAgent;
 use cloud_engine::modules::test_runs::executor::PlaywrightWebExecutor;
@@ -67,14 +70,48 @@ async fn main() -> Result<()> {
     // 使用 ring provider 避免 slim 容器引入 cmake/nasm 依赖，确保 tokio-tungstenite TLS 握手稳定
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("cloud_engine=info,tower_http=info")),
+    let cli = Cli::parse();
+    use adk_rust::telemetry::config::{set_capture_content, CaptureContent};
+    use adk_rust::telemetry::{build_otlp_layer, shutdown_telemetry};
+    set_capture_content(CaptureContent::NoContent);
+    let endpoint = std::env::var("WORKBENCH_ADK_OTLP_ENDPOINT")
+        .ok()
+        .filter(|url| !url.trim().is_empty());
+    let otlp = match (&cli.command, endpoint) {
+        (Command::Serve { role }, Some(endpoint)) => {
+            let service = match role {
+                ServiceRole::ApiOrchestrator => "workbench-api-orchestrator",
+                ServiceRole::AsyncWorker => "workbench-async-worker",
+                ServiceRole::TunnelGateway => "workbench-tunnel-gateway",
+            };
+            let layer = build_otlp_layer(service, &endpoint)
+                .map_err(|_| anyhow::anyhow!("无法初始化 ADK OTLP 导出器"))?;
+            Some(layer.with_filter(filter_fn(|metadata| {
+                metadata.is_span()
+                    && metadata.target().starts_with("adk_telemetry::")
+                    && matches!(
+                        metadata.name(),
+                        "agent.run" | "gen_ai.generate" | "tool.execute"
+                    )
+            })))
+        }
+        _ => None,
+    };
+    tracing_subscriber::registry()
+        .with(otlp)
+        .with(
+            tracing_subscriber::fmt::layer().with_filter(
+                EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new("cloud_engine=info,tower_http=info")),
+            ),
         )
         .init();
+    let result = run(cli).await;
+    shutdown_telemetry();
+    result
+}
 
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<()> {
     let config = AppConfig::from_env()?;
 
     match cli.command {
@@ -241,6 +278,15 @@ async fn main() -> Result<()> {
                     _ = shutdown_signal() => {
                         info!(role = "async-worker", worker_id = %worker_id, "graceful shutdown requested");
                     }
+                    _ = async {
+                        let mut reconcile = tokio::time::interval(Duration::from_secs(15));
+                        loop {
+                            reconcile.tick().await;
+                            if let Err(error) = mark_expired_agent_runs(&state.pool, &pilot_tenant, &pilot_project).await {
+                                warn!(%error, "Agent run reconciliation sweep failed");
+                            }
+                        }
+                    } => {}
                     _ = async {
                         loop {
                             interval.tick().await;

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
 import { badgeClass, formatDateTime } from "../../lib/labels";
+import { ModelBenchmarkPanel } from "./ModelBenchmarkPanel";
 import type {
   DiscoveredModelItem,
   LlmModelSummary,
@@ -49,17 +50,20 @@ const PROFILE_META: Record<
 interface ModelManagementFeatureProps {
   api: WorkbenchApiClient;
   tenantId: string;
+  projectId: string | null;
   projects: ProjectSummary[];
 }
 
 export function ModelManagementFeature({
   api,
   tenantId,
+  projectId,
   projects,
 }: ModelManagementFeatureProps) {
   const [tab, setTab] = useState<ModelTab>("catalog");
   const [providers, setProviders] = useState<LlmProviderSummary[]>([]);
   const [models, setModels] = useState<LlmModelSummary[]>([]);
+  const [benchmarkId, setBenchmarkId] = useState<string | null>(null);
   const [routing, setRouting] = useState<LlmRoutingConfig | null>(null);
   const [draftRoutes, setDraftRoutes] = useState<LlmRouteEntry[]>([]);
 
@@ -97,6 +101,10 @@ export function ModelManagementFeature({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const benchmarkModel = models.find((model) =>
+    model.id === benchmarkId && projectId && model.enabled && model.is_verified_current &&
+    (model.scope === "tenant" || model.project_ids.includes(projectId)),
+  );
 
   const loadAll = useCallback(
     async (signal?: AbortSignal) => {
@@ -540,6 +548,13 @@ export function ModelManagementFeature({
         </div>
       ) : tab === "catalog" ? (
         <div className="space-y-4">
+          {projectId && benchmarkModel && (
+            <ModelBenchmarkPanel
+              key={`${tenantId}:${projectId}:${benchmarkModel.id}`}
+              api={api} tenantId={tenantId} projectId={projectId} model={benchmarkModel}
+              onClose={() => setBenchmarkId(null)}
+            />
+          )}
           {showAddModel && (
             <form
               onSubmit={handleCreateModel}
@@ -902,6 +917,12 @@ export function ModelManagementFeature({
                           >
                             能力探测
                           </button>
+                          {projectId && m.enabled && m.is_verified_current && m.capabilities.includes("chat") &&
+                            (m.scope === "tenant" || m.project_ids.includes(projectId)) && (
+                              <button type="button" className="rounded border px-2.5 py-1" onClick={() => setBenchmarkId(m.id)}>
+                                基准评测
+                              </button>
+                          )}
                           <button
                             type="button"
                             disabled={busy}
@@ -973,6 +994,9 @@ export function ModelManagementFeature({
                     <option value="openai_compatible">OpenAI 兼容网关</option>
                     <option value="anthropic">Anthropic</option>
                     <option value="google_gemini">Google Gemini</option>
+                    <option value="deepseek">DeepSeek 原生</option>
+                    <option value="openrouter">OpenRouter 原生</option>
+                    <option value="ollama">Ollama 原生</option>
                     <option value="vllm_private">企业云私有 vLLM</option>
                   </select>
                 </div>

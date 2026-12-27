@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,6 +24,7 @@ use crate::modules::feishu_bot::ws_longconn::{probe_ws_endpoint, FeishuLongConnS
 use crate::modules::identity::domain::{
     generate_random_token, sha256_hex, verify_password, ActorContext,
 };
+use crate::modules::memories::domain::redact_memory_secrets;
 use crate::modules::requirements::feishu_live::FeishuAuthClient;
 
 const STEP_UP_PURPOSE_FEISHU_BIND: &str = "personal_feishu_bind";
@@ -225,6 +227,31 @@ pub struct FeishuBotDebugProbeDto {
     pub detail: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct FeishuApprovalDecisionSummary {
+    pub approval_status: String,
+    pub run_status: String,
+    pub approved_count: usize,
+    pub required_approvals: i32,
+    pub reply_message: String,
+}
+
+#[async_trait]
+pub trait AgentApprovalDecisionHandler: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_from_feishu_card(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        run_id: &str,
+        approval_id: &str,
+        approver_user_id: &str,
+        decision: &str,
+        expected_arguments_hash: &str,
+        note: &str,
+    ) -> Result<FeishuApprovalDecisionSummary, AppError>;
+}
+
 #[derive(Clone)]
 pub struct PersonalFeishuBotService {
     pool: PgPool,
@@ -233,6 +260,7 @@ pub struct PersonalFeishuBotService {
     clock: Arc<dyn Clock>,
     cipher: SecretCipher,
     long_conn_status: Arc<RwLock<FeishuLongConnStatusDto>>,
+    approval_handler: Arc<OnceLock<Arc<dyn AgentApprovalDecisionHandler>>>,
 }
 
 impl PersonalFeishuBotService {
@@ -250,7 +278,12 @@ impl PersonalFeishuBotService {
             clock,
             cipher,
             long_conn_status: Arc::new(RwLock::new(FeishuLongConnStatusDto::default())),
+            approval_handler: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn set_approval_handler(&self, handler: Arc<dyn AgentApprovalDecisionHandler>) {
+        let _ = self.approval_handler.set(handler);
     }
 
     pub async fn get_long_connection_status(
@@ -636,15 +669,17 @@ impl PersonalFeishuBotService {
             }),
         };
 
-        // 若为私聊消息并产出回复文案，立即通过真实飞书 OpenAPI 回发私聊回复
+        // 若为私聊消息或交互卡片回调并产出回复文案，立即通过真实飞书 OpenAPI 回发私聊确认
         if let Ok(ref res) = dispatch {
             if let Some(ref reply) = res.reply_text {
-                if let Some(sender_open_id) = parsed
+                if let Some(target_open_id) = parsed
                     .pointer("/event/sender/sender_id/open_id")
+                    .or_else(|| parsed.pointer("/event/operator/open_id"))
+                    .or_else(|| parsed.pointer("/operator/open_id"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    match send_feishu_p2p_text(live_cfg, sender_open_id, reply).await {
+                    match send_feishu_p2p_text(live_cfg, target_open_id, reply).await {
                         Ok(msg_id) => {
                             info!(action = %res.action, msg_id = %msg_id, "sent real feishu private chat reply via long-connection");
                         }
@@ -2392,6 +2427,12 @@ impl PersonalFeishuBotService {
             .or_else(|| parsed.pointer("/action/value/choice_id"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let arguments_hash = parsed
+            .pointer("/event/action/value/arguments_hash")
+            .or_else(|| parsed.pointer("/action/value/arguments_hash"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
 
         if operator_open_id.is_empty() || action_id.is_empty() || choice_id.is_empty() {
             return Err(AppError::BadRequest(
@@ -2408,7 +2449,19 @@ impl PersonalFeishuBotService {
         let ch_id = choice_id.to_string();
         let evt_id = callback_event_id.to_string();
 
-        run_in_tenant_tx(&self.pool, &scope, move |tx| {
+        enum CardActionKindResult {
+            Completed(WebhookDispatchResultDto),
+            InvokeAgentApproval {
+                project_id: String,
+                run_id: String,
+                approval_id: String,
+                actor_user_id: String,
+                binding_id: String,
+                binding_version: i64,
+            },
+        }
+
+        let kind_result = run_in_tenant_tx(&self.pool, &scope, move |tx| {
             Box::pin(async move {
                 #[derive(sqlx::FromRow)]
                 struct ActionCheckRow {
@@ -2416,6 +2469,8 @@ impl PersonalFeishuBotService {
                     binding_version: i64,
                     actor_user_id: String,
                     intervention_id: Option<String>,
+                    target_ref: String,
+                    action_kind: String,
                     expected_version: i64,
                     outcome: String,
                     expires_at: DateTime<Utc>,
@@ -2427,7 +2482,7 @@ impl PersonalFeishuBotService {
 
                 let row: Option<ActionCheckRow> = sqlx::query_as(
                     "SELECT a.binding_id, a.binding_version, a.actor_user_id, a.intervention_id,
-                            a.expected_version, a.outcome, a.expires_at,
+                            a.target_ref, a.action_kind, a.expected_version, a.outcome, a.expires_at,
                             b.status AS cur_binding_status, b.binding_version AS cur_binding_version,
                             b.connection_id AS cur_connection_id, b.feishu_open_id AS cur_open_id
                      FROM personal_chatops_actions a
@@ -2461,7 +2516,7 @@ impl PersonalFeishuBotService {
                     return Err(AppError::ChatopsActionExpired);
                 }
 
-                // 实时复核成员仍在当前租户与目标项目内（角色移除后旧卡片立即失效）
+                // 实时复核成员仍在当前租户内（角色移除后旧卡片立即失效）
                 let member_alive: Option<(String,)> = sqlx::query_as(
                     "SELECT tm.user_id
                      FROM tenant_members tm
@@ -2478,6 +2533,46 @@ impl PersonalFeishuBotService {
                     ));
                 }
 
+                // 分支 A：Agent 高危/变更 MCP 工具审批卡片（单人审批 / 双人四眼审批）
+                if act.action_kind == "agent_tool_approval" {
+                    if act.outcome != "pending" {
+                        return Err(AppError::InterventionChanged(
+                            "该飞书审批卡片动作已被处理，请勿重复点击".to_string(),
+                        ));
+                    }
+                    if !matches!(ch_id.as_str(), "approve" | "reject") {
+                        return Err(AppError::BadRequest(
+                            "approval card choice_id must be 'approve' or 'reject'".to_string(),
+                        ));
+                    }
+                    let parts: Vec<&str> = act.target_ref.split(':').collect();
+                    if parts.len() != 4 || parts[0] != "agent_approval" {
+                        return Err(AppError::BadRequest(
+                            "invalid agent_approval target_ref".to_string(),
+                        ));
+                    }
+                    sqlx::query(
+                        "UPDATE personal_chatops_actions
+                         SET outcome = 'accepted', callback_event_id = COALESCE(callback_event_id, $3)
+                         WHERE tenant_id = $1 AND id = $2 AND outcome = 'pending'",
+                    )
+                    .bind(&tid)
+                    .bind(&aid)
+                    .bind(&evt_id)
+                    .execute(&mut **tx)
+                    .await?;
+
+                    return Ok(CardActionKindResult::InvokeAgentApproval {
+                        project_id: parts[1].to_string(),
+                        run_id: parts[2].to_string(),
+                        approval_id: parts[3].to_string(),
+                        actor_user_id: act.actor_user_id,
+                        binding_id: act.binding_id,
+                        binding_version: act.binding_version,
+                    });
+                }
+
+                // 分支 B：原有测试运行人工介入卡片（run_interventions）
                 let Some(intv_id) = act.intervention_id else {
                     return Err(AppError::BadRequest(
                         "chatops action missing intervention reference".to_string(),
@@ -2616,16 +2711,689 @@ impl PersonalFeishuBotService {
                 )
                 .await?;
 
-                Ok(WebhookDispatchResultDto {
+                Ok(CardActionKindResult::Completed(WebhookDispatchResultDto {
                     accepted: true,
                     deduplicated: false,
                     action: "card_intervention_resolved".to_string(),
                     reply_text: Some(format!("已通过个人飞书机器人处理待办（选项：{ch_id}）。")),
                     challenge: None,
-                })
+                }))
             })
         })
-        .await
+        .await?;
+
+        match kind_result {
+            CardActionKindResult::Completed(dto) => Ok(dto),
+            CardActionKindResult::InvokeAgentApproval {
+                project_id,
+                run_id,
+                approval_id,
+                actor_user_id,
+                binding_id,
+                binding_version,
+            } => {
+                let Some(handler) = self.approval_handler.get().cloned() else {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "agent approval handler not registered"
+                    )));
+                };
+                let note = format!(
+                    "通过个人飞书机器人交互卡片审批（binding={binding_id} v{binding_version}）"
+                );
+                let decision_res = handler
+                    .decide_from_feishu_card(
+                        tenant_id,
+                        &project_id,
+                        &run_id,
+                        &approval_id,
+                        &actor_user_id,
+                        choice_id,
+                        &arguments_hash,
+                        &note,
+                    )
+                    .await;
+
+                let final_outcome = if decision_res.is_ok() {
+                    "applied"
+                } else {
+                    "rejected"
+                };
+                let scope_fin = TenantScope::tenant_only(tenant_id.to_string());
+                let tid_fin = tenant_id.to_string();
+                let aid_fin = action_id.to_string();
+                let _ = run_in_tenant_tx(&self.pool, &scope_fin, move |tx| {
+                    Box::pin(async move {
+                        sqlx::query(
+                            "UPDATE personal_chatops_actions
+                             SET outcome = $3
+                             WHERE tenant_id = $1 AND id = $2",
+                        )
+                        .bind(&tid_fin)
+                        .bind(&aid_fin)
+                        .bind(final_outcome)
+                        .execute(&mut **tx)
+                        .await?;
+                        Ok(())
+                    })
+                })
+                .await;
+
+                match decision_res {
+                    Ok(summary) => Ok(WebhookDispatchResultDto {
+                        accepted: true,
+                        deduplicated: false,
+                        action: format!("card_agent_approval_{}", summary.approval_status),
+                        reply_text: Some(summary.reply_message),
+                        challenge: None,
+                    }),
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    /// `device_agent`（真机/PC 自动化实测）完成后自动推送测试报告总结到操作者个人飞书交互卡片。
+    /// - 严格校验成员仍在当前租户与项目内，且绑定处于 active；
+    /// - 遵守个人通知偏好（`test_reports` 开关）；
+    /// - 短事务写入 `personal_bot_outbox` 后在事务外调用飞书 OpenAPI，绝不阻塞或影响主任务状态。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn notify_device_agent_run_finished(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        owner_user_id: &str,
+        run_id: &str,
+        report_title: &str,
+        acceptance_outcome: &str,
+        verdict: &str,
+        mode: &str,
+        device_label: &str,
+        executor_label: &str,
+        total_steps: usize,
+        passed_steps: usize,
+        failed_steps: usize,
+        total_duration_ms: i64,
+        dossier_sha256: Option<&str>,
+    ) -> Value {
+        let scope = TenantScope::tenant_only(tenant_id.to_string());
+        let tid = tenant_id.to_string();
+        let pid = project_id.to_string();
+        let uid = owner_user_id.to_string();
+        let rid = run_id.to_string();
+        let now = self.clock.now();
+
+        #[derive(sqlx::FromRow)]
+        struct TargetBindingRow {
+            binding_id: String,
+            binding_version: i64,
+            feishu_open_id: Option<String>,
+            preferences: Value,
+            app_id: String,
+            app_secret_encrypted: Option<String>,
+        }
+
+        let target_res = run_in_tenant_tx(&self.pool, &scope, move |tx| {
+            Box::pin(async move {
+                let row: Option<TargetBindingRow> = sqlx::query_as(
+                    "SELECT b.id AS binding_id, b.binding_version, b.feishu_open_id,
+                            b.preferences, c.app_id, c.app_secret_encrypted
+                     FROM personal_feishu_bots b
+                     JOIN personal_feishu_connections c
+                       ON c.workspace_tenant_id = b.tenant_id AND c.id = b.connection_id AND c.status = 'active'
+                     JOIN tenant_members tm
+                       ON tm.tenant_id = b.tenant_id AND tm.user_id = b.user_id
+                     JOIN project_members pm
+                       ON pm.tenant_id = b.tenant_id AND pm.project_id = $3 AND pm.user_id = b.user_id
+                     JOIN users u ON u.id = b.user_id AND u.status = 'active'
+                     WHERE b.tenant_id = $1 AND b.user_id = $2 AND b.status = 'active'
+                     LIMIT 1",
+                )
+                .bind(&tid)
+                .bind(&uid)
+                .bind(&pid)
+                .fetch_optional(&mut **tx)
+                .await?;
+
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+
+                let prefs: BotPreferences =
+                    serde_json::from_value(row.preferences.clone()).unwrap_or_default();
+                if !prefs.test_reports {
+                    return Ok(Some((row, None, true)));
+                }
+
+                let outbox_id = format!("pbo_{}", ulid::Ulid::generate());
+                let event_key = format!("dar_finish:{rid}");
+                sqlx::query(
+                    "INSERT INTO personal_bot_outbox
+                        (id, tenant_id, binding_id, binding_version, event_key, notice_kind,
+                         run_id, device_run_id, state, attempts, next_attempt_at)
+                     VALUES ($1, $2, $3, $4, $5, 'device_agent_report', NULL, $6, 'sending', 1, $7)
+                     ON CONFLICT (tenant_id, binding_id, binding_version, event_key, notice_kind) DO NOTHING",
+                )
+                .bind(&outbox_id)
+                .bind(&tid)
+                .bind(&row.binding_id)
+                .bind(row.binding_version)
+                .bind(&event_key)
+                .bind(&rid)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?;
+
+                Ok(Some((row, Some(outbox_id), false)))
+            })
+        })
+        .await;
+
+        let Ok(Some((binding, outbox_id_opt, skipped_by_pref))) = target_res else {
+            return json!({
+                "state": "skipped",
+                "reason": "no_active_feishu_binding"
+            });
+        };
+        if skipped_by_pref {
+            return json!({
+                "state": "skipped",
+                "reason": "disabled_by_user_preference"
+            });
+        }
+        let Some(outbox_id) = outbox_id_opt else {
+            return json!({ "state": "skipped", "reason": "duplicate" });
+        };
+
+        let header_template = match acceptance_outcome {
+            "passed" => "green",
+            "failed" => "red",
+            _ => "grey",
+        };
+        let status_label = match acceptance_outcome {
+            "passed" => "验收通过",
+            "failed" => "验收未通过",
+            _ => "未判定，查看报告或核对动作结果",
+        };
+        let mode_label = if mode == "realtime_stream" {
+            "Skydive 实时流 + 混合控件树"
+        } else {
+            "图片 + 原生控件树"
+        };
+        let safe_verdict = redact_memory_secrets(verdict)
+            .0
+            .chars()
+            .take(360)
+            .collect::<String>();
+        let sha_short = dossier_sha256
+            .map(|s| s.chars().take(16).collect::<String>())
+            .unwrap_or_else(|| "已生成".to_string());
+        let duration_sec = format!("{:.1}s", (total_duration_ms as f64) / 1000.0);
+
+        let card_json = json!({
+            "config": { "wide_screen_mode": true },
+            "header": {
+                "template": header_template,
+                "title": {
+                    "tag": "plain_text",
+                    "content": format!("自动化实测报告 · {status_label}")
+                }
+            },
+            "elements": [
+                {
+                    "tag": "div",
+                    "fields": [
+                        {
+                            "is_short": true,
+                            "text": { "tag": "lark_md", "content": format!("**用例 / 任务**\n{report_title}") }
+                        },
+                        {
+                            "is_short": true,
+                            "text": { "tag": "lark_md", "content": format!("**执行人**\n{executor_label}") }
+                        },
+                        {
+                            "is_short": true,
+                            "text": { "tag": "lark_md", "content": format!("**目标设备**\n{device_label}") }
+                        },
+                        {
+                            "is_short": true,
+                            "text": { "tag": "lark_md", "content": format!("**执行模式**\n{mode_label}") }
+                        },
+                        {
+                            "is_short": true,
+                            "text": { "tag": "lark_md", "content": format!("**步数统计**\n共 {total_steps} 步（通过 {passed_steps} / 失败 {failed_steps}）") }
+                        },
+                        {
+                            "is_short": true,
+                            "text": { "tag": "lark_md", "content": format!("**耗时 / 档案摘要**\n{duration_sec} · `{sha_short}`") }
+                        }
+                    ]
+                },
+                { "tag": "hr" },
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": format!("**实测结论摘要**\n{safe_verdict}")
+                    }
+                },
+                {
+                    "tag": "note",
+                    "elements": [
+                        {
+                            "tag": "plain_text",
+                            "content": format!("Run ID: {run_id} · 含每步接口入参/出参、执行人及前后截图的完整档案已归档至工作台「测试运行与报告」")
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (state_final, msg_id_opt, err_code_opt) = self
+            .deliver_feishu_card_to_binding(
+                &binding.app_id,
+                binding.app_secret_encrypted.as_deref(),
+                binding.feishu_open_id.as_deref(),
+                &card_json,
+                "dar_card",
+            )
+            .await;
+
+        self.update_outbox_delivery(
+            tenant_id,
+            &outbox_id,
+            state_final,
+            msg_id_opt.as_deref(),
+            err_code_opt.as_deref(),
+        )
+        .await;
+
+        json!({
+            "state": state_final,
+            "binding_id": binding.binding_id,
+            "message_id": msg_id_opt,
+            "error_code": err_code_opt,
+            "dispatched_at": self.clock.now().to_rfc3339()
+        })
+    }
+
+    /// `agent_ops` 高危/变更 MCP 工具审批挂起时，向有权审批且已绑定个人飞书机器人的项目成员推送交互式审批卡片。
+    /// - `visibility_scope == 'private'` 时严格仅推送给 `owner_user_id`（绝不向其他项目成员泄露私有运行）；
+    /// - `visibility_scope == 'project'` 时推送给所有尚未签批的活跃项目成员；
+    /// - 每位接收人生成独立一次性 `personal_chatops_actions`（绑定 `binding_version`、`open_id` 与参数哈希 `arguments_hash`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn notify_agent_tool_approval_pending(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        run_id: &str,
+        approval_id: &str,
+        agent_name: &str,
+        owner_user_id: &str,
+        visibility_scope: &str,
+        mcp_server_name: &str,
+        tool_name: &str,
+        policy: &str,
+        required_approvals: i32,
+        approved_count: usize,
+        already_voted_user_ids: &[String],
+        arguments_json: &Value,
+        arguments_hash: &str,
+    ) -> Value {
+        let scope = TenantScope::tenant_only(tenant_id.to_string());
+        let tid = tenant_id.to_string();
+        let pid = project_id.to_string();
+        let rid = run_id.to_string();
+        let apid = approval_id.to_string();
+        let owner_uid = owner_user_id.to_string();
+        let is_private = visibility_scope == "private";
+        let voted = already_voted_user_ids.to_vec();
+        let now = self.clock.now();
+        let expires_at = now + Duration::minutes(30);
+        let target_ref = format!("agent_approval:{project_id}:{run_id}:{approval_id}");
+
+        #[derive(sqlx::FromRow)]
+        struct EligibleRecipientRow {
+            user_id: String,
+            binding_id: String,
+            binding_version: i64,
+            feishu_open_id: Option<String>,
+            preferences: Value,
+            app_id: String,
+            app_secret_encrypted: Option<String>,
+        }
+
+        struct PreparedDispatch {
+            user_id: String,
+            binding_id: String,
+            chatops_action_id: String,
+            outbox_id: String,
+            app_id: String,
+            app_secret_encrypted: Option<String>,
+            feishu_open_id: Option<String>,
+        }
+
+        let prepared_res: Result<Vec<PreparedDispatch>, AppError> =
+            run_in_tenant_tx(&self.pool, &scope, move |tx| {
+                Box::pin(async move {
+                    let rows: Vec<EligibleRecipientRow> = if is_private {
+                        sqlx::query_as(
+                            "SELECT b.user_id, b.id AS binding_id, b.binding_version, b.feishu_open_id,
+                                    b.preferences, c.app_id, c.app_secret_encrypted
+                             FROM personal_feishu_bots b
+                             JOIN personal_feishu_connections c
+                               ON c.workspace_tenant_id = b.tenant_id AND c.id = b.connection_id AND c.status = 'active'
+                             JOIN tenant_members tm
+                               ON tm.tenant_id = b.tenant_id AND tm.user_id = b.user_id
+                             JOIN project_members pm
+                               ON pm.tenant_id = b.tenant_id AND pm.project_id = $2 AND pm.user_id = b.user_id
+                             JOIN users u ON u.id = b.user_id AND u.status = 'active'
+                             WHERE b.tenant_id = $1 AND b.user_id = $3 AND b.status = 'active'",
+                        )
+                        .bind(&tid)
+                        .bind(&pid)
+                        .bind(&owner_uid)
+                        .fetch_all(&mut **tx)
+                        .await?
+                    } else {
+                        sqlx::query_as(
+                            "SELECT b.user_id, b.id AS binding_id, b.binding_version, b.feishu_open_id,
+                                    b.preferences, c.app_id, c.app_secret_encrypted
+                             FROM personal_feishu_bots b
+                             JOIN personal_feishu_connections c
+                               ON c.workspace_tenant_id = b.tenant_id AND c.id = b.connection_id AND c.status = 'active'
+                             JOIN tenant_members tm
+                               ON tm.tenant_id = b.tenant_id AND tm.user_id = b.user_id
+                             JOIN project_members pm
+                               ON pm.tenant_id = b.tenant_id AND pm.project_id = $2 AND pm.user_id = b.user_id
+                             JOIN users u ON u.id = b.user_id AND u.status = 'active'
+                             WHERE b.tenant_id = $1 AND b.status = 'active'",
+                        )
+                        .bind(&tid)
+                        .bind(&pid)
+                        .fetch_all(&mut **tx)
+                        .await?
+                    };
+
+                    let mut out = Vec::new();
+                    for r in rows {
+                        if voted.iter().any(|v| v == &r.user_id) {
+                            continue;
+                        }
+                        let prefs: BotPreferences =
+                            serde_json::from_value(r.preferences.clone()).unwrap_or_default();
+                        if !prefs.approvals {
+                            continue;
+                        }
+
+                        let outbox_id = format!("pbo_{}", ulid::Ulid::generate());
+                        let event_key = format!("agt_appr:{apid}:{}:v{approved_count}", r.user_id);
+                        let inserted = sqlx::query(
+                            "INSERT INTO personal_bot_outbox
+                                (id, tenant_id, binding_id, binding_version, event_key, notice_kind,
+                                 run_id, state, attempts, next_attempt_at)
+                             VALUES ($1, $2, $3, $4, $5, 'agent_tool_approval', $6, 'sending', 1, $7)
+                             ON CONFLICT (tenant_id, binding_id, binding_version, event_key, notice_kind) DO NOTHING",
+                        )
+                        .bind(&outbox_id)
+                        .bind(&tid)
+                        .bind(&r.binding_id)
+                        .bind(r.binding_version)
+                        .bind(&event_key)
+                        .bind(&rid)
+                        .bind(now)
+                        .execute(&mut **tx)
+                        .await?;
+                        if inserted.rows_affected() == 0 {
+                            continue;
+                        }
+
+                        let act_id = format!("act_{}", ulid::Ulid::generate());
+                        sqlx::query(
+                            "INSERT INTO personal_chatops_actions
+                                (id, tenant_id, binding_id, binding_version, actor_user_id,
+                                 intervention_id, target_ref, expected_version, action_kind,
+                                 outcome, expires_at)
+                             VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, 'agent_tool_approval', 'pending', $8)",
+                        )
+                        .bind(&act_id)
+                        .bind(&tid)
+                        .bind(&r.binding_id)
+                        .bind(r.binding_version)
+                        .bind(&r.user_id)
+                        .bind(&target_ref)
+                        .bind(approved_count as i64)
+                        .bind(expires_at)
+                        .execute(&mut **tx)
+                        .await?;
+
+                        out.push(PreparedDispatch {
+                            user_id: r.user_id,
+                            binding_id: r.binding_id,
+                            chatops_action_id: act_id,
+                            outbox_id,
+                            app_id: r.app_id,
+                            app_secret_encrypted: r.app_secret_encrypted,
+                            feishu_open_id: r.feishu_open_id,
+                        });
+                    }
+                    Ok(out)
+                })
+            })
+            .await;
+
+        let Ok(prepared) = prepared_res else {
+            return json!({ "dispatched_count": 0, "delivered_count": 0, "recipients": [] });
+        };
+
+        let is_four_eyes = policy == "critical_four_eyes" || required_approvals >= 2;
+        let header_title = if is_four_eyes {
+            format!("高危 MCP 工具四眼审批（{approved_count}/{required_approvals}）")
+        } else {
+            format!("变更 MCP 工具单人审批（{approved_count}/{required_approvals}）")
+        };
+        let safe_args = redact_memory_secrets(
+            &serde_json::to_string_pretty(arguments_json).unwrap_or_else(|_| "{}".to_string()),
+        )
+        .0
+        .chars()
+        .take(360)
+        .collect::<String>();
+        let hash_short: String = arguments_hash.chars().take(16).collect();
+        let private_hint = if is_four_eyes && is_private {
+            "\n> ⚠️ 当前运行为**仅本人私有**，四眼审批要求第 2 位项目成员复核；请在工作台将该运行切换为「项目共享」后自动通知第二位复核人。"
+        } else {
+            ""
+        };
+
+        let mut delivered_count = 0usize;
+        let mut recipient_records = Vec::new();
+        for item in &prepared {
+            let card_json = json!({
+                "config": { "wide_screen_mode": true },
+                "header": {
+                    "template": if is_four_eyes { "red" } else { "orange" },
+                    "title": {
+                        "tag": "plain_text",
+                        "content": header_title
+                    }
+                },
+                "elements": [
+                    {
+                        "tag": "div",
+                        "fields": [
+                            {
+                                "is_short": true,
+                                "text": { "tag": "lark_md", "content": format!("**Agent 智能体**\n{agent_name}") }
+                            },
+                            {
+                                "is_short": true,
+                                "text": { "tag": "lark_md", "content": format!("**受控 MCP 工具**\n`{mcp_server_name}.{tool_name}`") }
+                            },
+                            {
+                                "is_short": true,
+                                "text": { "tag": "lark_md", "content": format!("**安全策略**\n{}", if is_four_eyes { "高危需双人复核 (Four-Eyes)" } else { "变更需单人确认" }) }
+                            },
+                            {
+                                "is_short": true,
+                                "text": { "tag": "lark_md", "content": format!("**参数防篡改哈希**\n`sha256:{hash_short}`") }
+                            }
+                        ]
+                    },
+                    {
+                        "tag": "div",
+                        "text": {
+                            "tag": "lark_md",
+                            "content": format!("**调用入参（已脱敏）**\n```json\n{safe_args}\n```{private_hint}")
+                        }
+                    },
+                    { "tag": "hr" },
+                    {
+                        "tag": "action",
+                        "actions": [
+                            {
+                                "tag": "button",
+                                "type": "primary",
+                                "text": { "tag": "plain_text", "content": "同意执行" },
+                                "value": {
+                                    "action_id": item.chatops_action_id,
+                                    "choice_id": "approve",
+                                    "arguments_hash": arguments_hash
+                                }
+                            },
+                            {
+                                "tag": "button",
+                                "type": "danger",
+                                "text": { "tag": "plain_text", "content": "拒绝调用" },
+                                "value": {
+                                    "action_id": item.chatops_action_id,
+                                    "choice_id": "reject",
+                                    "arguments_hash": arguments_hash
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "tag": "note",
+                        "elements": [
+                            {
+                                "tag": "plain_text",
+                                "content": format!("Run ID: {run_id} · Approval ID: {approval_id} · 仅限本人点击，30 分钟内有效，参数变更旧审批自动失效")
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            let (state_final, msg_id_opt, err_code_opt) = self
+                .deliver_feishu_card_to_binding(
+                    &item.app_id,
+                    item.app_secret_encrypted.as_deref(),
+                    item.feishu_open_id.as_deref(),
+                    &card_json,
+                    "appr_card",
+                )
+                .await;
+
+            self.update_outbox_delivery(
+                tenant_id,
+                &item.outbox_id,
+                state_final,
+                msg_id_opt.as_deref(),
+                err_code_opt.as_deref(),
+            )
+            .await;
+
+            if state_final == "sent" {
+                delivered_count += 1;
+            }
+            recipient_records.push(json!({
+                "user_id": item.user_id,
+                "binding_id": item.binding_id,
+                "chatops_action_id": item.chatops_action_id,
+                "state": state_final,
+                "message_id": msg_id_opt,
+                "error_code": err_code_opt
+            }));
+        }
+
+        json!({
+            "dispatched_count": prepared.len(),
+            "delivered_count": delivered_count,
+            "recipients": recipient_records
+        })
+    }
+
+    async fn deliver_feishu_card_to_binding(
+        &self,
+        app_id: &str,
+        app_secret_encrypted: Option<&str>,
+        feishu_open_id: Option<&str>,
+        card_json: &Value,
+        stub_prefix: &str,
+    ) -> (&'static str, Option<String>, Option<String>) {
+        let Some(open_id) = feishu_open_id.filter(|s| !s.trim().is_empty()) else {
+            return ("skipped", None, Some("MISSING_OPEN_ID".to_string()));
+        };
+        let Some(enc) = app_secret_encrypted.filter(|s| !s.trim().is_empty()) else {
+            return ("failed", None, Some("MISSING_APP_SECRET".to_string()));
+        };
+        let Ok(app_secret) = self.cipher.decrypt(enc) else {
+            return ("failed", None, Some("SECRET_DECRYPT_FAILED".to_string()));
+        };
+        if self.config.feishu_connector_mode == crate::config::ConnectorMode::Stub
+            || app_id.starts_with("cli_stub")
+            || app_secret.starts_with("sec_stub")
+        {
+            return (
+                "sent",
+                Some(format!("{stub_prefix}_stub_{}", ulid::Ulid::generate())),
+                None,
+            );
+        }
+        let live_cfg = FeishuLiveConfig {
+            api_base: self.config.feishu_api_base.clone(),
+            app_id: app_id.to_string(),
+            app_secret,
+            mindnote_template_token: None,
+        };
+        match send_feishu_p2p_card(&live_cfg, open_id, card_json).await {
+            Ok(msg_id) => ("sent", Some(msg_id), None),
+            Err(code) => ("failed", None, Some(code)),
+        }
+    }
+
+    async fn update_outbox_delivery(
+        &self,
+        tenant_id: &str,
+        outbox_id: &str,
+        state: &str,
+        message_id: Option<&str>,
+        error_code: Option<&str>,
+    ) {
+        let scope = TenantScope::tenant_only(tenant_id.to_string());
+        let tid = tenant_id.to_string();
+        let oid = outbox_id.to_string();
+        let st = state.to_string();
+        let mid = message_id.map(str::to_string);
+        let err = error_code.map(str::to_string);
+        let _ = run_in_tenant_tx(&self.pool, &scope, move |tx| {
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE personal_bot_outbox
+                     SET state = $3, message_id = $4, last_error_code = $5
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(&tid)
+                .bind(&oid)
+                .bind(&st)
+                .bind(&mid)
+                .bind(&err)
+                .execute(&mut **tx)
+                .await?;
+                Ok(())
+            })
+        })
+        .await;
     }
 
     /// `GET /api/v1/runs/me`：按当前用户有权访问的项目与私有归属过滤本人任务（绝不暴露他人私有运行）。
@@ -3315,5 +4083,54 @@ async fn send_feishu_p2p_text(
         .pointer("/data/message_id")
         .and_then(Value::as_str)
         .unwrap_or("msg_ok")
+        .to_string())
+}
+
+async fn send_feishu_p2p_card(
+    cfg: &FeishuLiveConfig,
+    open_id: &str,
+    card_json: &Value,
+) -> Result<String, String> {
+    let auth = FeishuAuthClient::new(cfg).map_err(|_| "FEISHU_CLIENT_INIT_ERROR".to_string())?;
+    let token = auth
+        .tenant_access_token()
+        .await
+        .map_err(|_| "FEISHU_AUTH_FAILED".to_string())?;
+    let url = format!(
+        "{}/open-apis/im/v1/messages?receive_id_type=open_id",
+        auth.api_base()
+    );
+    let content = serde_json::to_string(card_json).unwrap_or_else(|_| "{}".to_string());
+    let resp = auth
+        .http()
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&json!({
+            "receive_id": open_id,
+            "msg_type": "interactive",
+            "content": content
+        }))
+        .send()
+        .await
+        .map_err(|_| "FEISHU_NETWORK_ERROR".to_string())?;
+
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| "FEISHU_INVALID_RESPONSE".to_string())?;
+    let code = body.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if !status.is_success() || code != 0 {
+        warn!(
+            http_status = status.as_u16(),
+            feishu_code = code,
+            "feishu interactive card send rejected"
+        );
+        return Err(format!("FEISHU_CARD_CODE_{code}"));
+    }
+    Ok(body
+        .pointer("/data/message_id")
+        .and_then(Value::as_str)
+        .unwrap_or("card_ok")
         .to_string())
 }

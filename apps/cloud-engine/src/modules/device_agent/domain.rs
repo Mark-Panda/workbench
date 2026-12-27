@@ -2,10 +2,11 @@ use std::collections::VecDeque;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use shared_protocol::PrunedUiNode;
 
 use crate::error::AppError;
+use crate::modules::memories::domain::redact_memory_secrets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +154,8 @@ fn default_private_scope() -> String {
 pub struct DeviceTestCaseDto {
     pub id: String,
     pub project_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prd_id: Option<String>,
     pub owner_user_id: Option<String>,
     pub visibility_scope: String,
     pub title: String,
@@ -187,6 +190,8 @@ pub struct DeviceAgentStepDto {
     pub thought: String,
     pub action_type: String,
     pub action_payload: Value,
+    pub input_payload: Value,
+    pub output_payload: Value,
     pub receipt_ok: bool,
     pub receipt_summary: String,
     pub dhash_hex: Option<String>,
@@ -211,6 +216,8 @@ pub struct DeviceAgentRunDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub prd_document_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub test_case_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_case_title: Option<String>,
@@ -218,12 +225,15 @@ pub struct DeviceAgentRunDto {
     pub goal: String,
     pub max_steps: i32,
     pub status: String,
+    pub acceptance_outcome: String,
     pub verdict: Option<String>,
     pub model_name: Option<String>,
     pub stream_frames_observed: i32,
     pub stream_frames_skipped_static: i32,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_summary: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<DeviceAgentStepDto>>,
 }
@@ -395,6 +405,273 @@ fn extract_json_object(s: &str) -> Option<&str> {
     }
 }
 
+/// 脱敏账号标识（用于多维度测试证明：证明本次用到的测试账号身份，但不暴露完整敏感信息或明文凭据）。
+pub fn mask_account_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "***".to_string();
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let chars: Vec<char> = local.chars().collect();
+        let masked_local = if chars.len() <= 2 {
+            format!("{}***", chars.first().copied().unwrap_or('*'))
+        } else {
+            format!(
+                "{}{}***{}",
+                chars[0],
+                chars[1],
+                chars.last().copied().unwrap_or('*')
+            )
+        };
+        return format!("{masked_local}@{domain}");
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 3 {
+        format!("{}***", chars[0])
+    } else if chars.len() <= 7 {
+        format!("{}{}***{}", chars[0], chars[1], chars[chars.len() - 1])
+    } else {
+        let head: String = chars.iter().take(3).collect();
+        let tail: String = chars.iter().skip(chars.len() - 3).collect();
+        format!("{head}****{tail}")
+    }
+}
+
+/// 提取文本中引用的加密凭据占位符 `{{CRED:<id>:<field>}}`（证明凭据代填发生，绝不记录明文）。
+pub fn extract_credential_placeholders(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut cursor = text;
+    while let Some(start) = cursor.find("{{CRED:") {
+        let rest = &cursor[start..];
+        if let Some(end) = rest.find("}}") {
+            let token = &rest[..end + 2];
+            if !found.iter().any(|x| x == token) {
+                found.push(token.to_string());
+            }
+            cursor = &rest[end + 2..];
+        } else {
+            break;
+        }
+    }
+    found
+}
+
+/// 构造结构化、脱敏后的自动化测试步骤「接口/动作入参」证明。
+pub fn build_step_input_payload(decision: &VlmAgentDecision, mode: DeviceAgentMode) -> Value {
+    let endpoint = match decision.action.as_str() {
+        "assert_done" | "assert_fail" => "cloud://device_agent/device_finish_test",
+        "wait" => "cloud://device_agent/wait_and_observe",
+        "navigate_url" => "POST /internal/v1/edge/control (navigate_url)",
+        _ => "POST /internal/v1/edge/control",
+    };
+
+    let mut params = serde_json::Map::new();
+    if let Some(ref r) = decision.ref_id {
+        params.insert("ref_id".to_string(), json!(r));
+    }
+    if let Some(x) = decision.x {
+        params.insert("x".to_string(), json!(x));
+    }
+    if let Some(y) = decision.y {
+        params.insert("y".to_string(), json!(y));
+    }
+    if let Some(tx) = decision.to_x {
+        params.insert("to_x".to_string(), json!(tx));
+    }
+    if let Some(ty) = decision.to_y {
+        params.insert("to_y".to_string(), json!(ty));
+    }
+    if let Some(ref url) = decision.url {
+        params.insert("url".to_string(), json!(redact_memory_secrets(url).0));
+    }
+    if let Some(ref key) = decision.key {
+        params.insert("key".to_string(), json!(key));
+    }
+    if let Some(ms) = decision.wait_ms {
+        params.insert("wait_ms".to_string(), json!(ms));
+    }
+    if let Some(cf) = decision.clear_first {
+        params.insert("clear_first".to_string(), json!(cf));
+    }
+    if let Some(sub) = decision.submit {
+        params.insert("submit".to_string(), json!(sub));
+    }
+    let mut cred_placeholders = Vec::new();
+    if let Some(ref text) = decision.text {
+        cred_placeholders = extract_credential_placeholders(text);
+        let (safe_text, _) = redact_memory_secrets(text);
+        params.insert("text".to_string(), json!(safe_text));
+    }
+    if let Some(ref verdict) = decision.verdict {
+        params.insert("verdict".to_string(), json!(redact_memory_secrets(verdict).0));
+    }
+
+    json!({
+        "interface": endpoint,
+        "action": decision.action,
+        "execution_mode": mode.as_str(),
+        "parameters": Value::Object(params),
+        "credential_placeholders": cred_placeholders,
+        "redaction_applied": true
+    })
+}
+
+/// 构造结构化、脱敏后的自动化测试步骤「接口/回执出参」证明。
+#[allow(clippy::too_many_arguments)]
+pub fn build_step_output_payload(
+    receipt_ok: bool,
+    receipt_summary: &str,
+    dhash_hex: Option<&str>,
+    changed_bits: i32,
+    ui_nodes_count: i32,
+    duration_ms: i32,
+    before_artifact_id: Option<&str>,
+    after_artifact_id: Option<&str>,
+) -> Value {
+    json!({
+        "ok": receipt_ok,
+        "status_code": if receipt_ok { "OK" } else { "EXECUTION_ERROR" },
+        "receipt_summary": redact_memory_secrets(receipt_summary).0,
+        "duration_ms": duration_ms,
+        "perception": {
+            "dhash_hex": dhash_hex,
+            "changed_bits": changed_bits,
+            "ui_nodes_count": ui_nodes_count
+        },
+        "artifacts": {
+            "before_screenshot_id": before_artifact_id,
+            "after_screenshot_id": after_artifact_id
+        },
+        "redaction_applied": true
+    })
+}
+
+/// 生成面向归档与验收评审的可读版 Markdown 自动化测试证明报告。
+pub fn render_evidence_markdown(run: &DeviceAgentRunDto) -> String {
+    let mut lines = Vec::new();
+    let title = run
+        .test_case_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("自动化实测任务");
+    lines.push(format!("# 自动化测试多维度证明报告 — {title}"));
+    lines.push(String::new());
+    lines.push("## 1. 基本信息与执行结果".to_string());
+    lines.push(format!("- **Run ID**: `{}`", run.id));
+    lines.push(format!("- **最终状态**: `{}`", run.status));
+    lines.push(format!("- **结构化验收结果**: `{}`", run.acceptance_outcome));
+    lines.push(format!(
+        "- **执行模式**: `{}`",
+        if run.mode == "realtime_stream" {
+            "Skydive 实时流 + 混合控件树 (realtime_stream)"
+        } else {
+            "图片 + 原生控件树 (turn_based)"
+        }
+    ));
+    if let Some(ref a) = run.agent_name {
+        lines.push(format!("- **驱动 Agent**: {a}"));
+    }
+    if let Some(ref m) = run.model_name {
+        lines.push(format!("- **推理模型**: `{m}`"));
+    }
+    lines.push(format!(
+        "- **起止时间**: {} ~ {}",
+        run.started_at.to_rfc3339(),
+        run.finished_at
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| "进行中".to_string())
+    ));
+    lines.push(format!(
+        "- **Agent 执行摘要**: {}",
+        run.verdict.as_deref().unwrap_or("无")
+    ));
+    lines.push(format!("- **业务目标**: {}", run.goal));
+    lines.push(String::new());
+
+    lines.push("## 2. 执行主体、测试账号与环境证明".to_string());
+    if let Some(ref ev) = run.evidence_summary {
+        if let Some(exec) = ev.get("executor") {
+            lines.push(format!(
+                "- **工作台执行人**: {} (`{}` / `{}`)",
+                exec.get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("未知"),
+                exec.get("email").and_then(Value::as_str).unwrap_or("-"),
+                exec.get("user_id").and_then(Value::as_str).unwrap_or(&run.owner_user_id)
+            ));
+        }
+        if let Some(dev) = ev.get("target_device") {
+            lines.push(format!(
+                "- **目标设备**: {}（平台: `{}` · 型号: `{}` · 设备 ID: `{}` · 边缘节点: `{}`）",
+                dev.get("device_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&run.device_id),
+                dev.get("platform").and_then(Value::as_str).unwrap_or("-"),
+                dev.get("model").and_then(Value::as_str).unwrap_or("-"),
+                run.device_id,
+                dev.get("edge_hostname")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&run.edge_agent_id)
+            ));
+        }
+        if let Some(creds) = ev.get("used_credentials").and_then(Value::as_array) {
+            if creds.is_empty() {
+                lines.push("- **被测系统账号**: 本次未挂载加密测试账号凭据".to_string());
+            } else {
+                lines.push("- **被测系统账号（云端密文代填，密码未落盘）**:".to_string());
+                for c in creds {
+                    lines.push(format!(
+                        "  - `{}`（标签: {} · 目标域: {} · 脱敏账号: `{}`）",
+                        c.get("credential_id").and_then(Value::as_str).unwrap_or("-"),
+                        c.get("label").and_then(Value::as_str).unwrap_or("-"),
+                        c.get("target_scope").and_then(Value::as_str).unwrap_or("-"),
+                        c.get("username_masked")
+                            .and_then(Value::as_str)
+                            .unwrap_or("***")
+                    ));
+                }
+            }
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("## 3. 逐步骤接口入参、出参与截图证据明细".to_string());
+    if let Some(ref steps) = run.steps {
+        for s in steps {
+            lines.push(format!(
+                "### 步骤 #{} · `{}` · {}（{} ms）",
+                s.step_index,
+                s.action_type,
+                if s.receipt_ok { "成功" } else { "失败/异常" },
+                s.duration_ms
+            ));
+            lines.push(format!("- **业务推理**: {}", s.thought));
+            lines.push(format!("- **执行回执**: {}", s.receipt_summary));
+            lines.push(format!(
+                "- **截图证明 ID**: 执行前=`{}` · 执行后=`{}`",
+                s.before_artifact_id.as_deref().unwrap_or("无"),
+                s.after_artifact_id.as_deref().unwrap_or("无")
+            ));
+            lines.push("- **接口入参（已脱敏）**:".to_string());
+            lines.push("```json".to_string());
+            lines.push(
+                serde_json::to_string_pretty(&s.input_payload).unwrap_or_else(|_| "{}".to_string()),
+            );
+            lines.push("```".to_string());
+            lines.push("- **接口出参（已脱敏）**:".to_string());
+            lines.push("```json".to_string());
+            lines.push(
+                serde_json::to_string_pretty(&s.output_payload)
+                    .unwrap_or_else(|_| "{}".to_string()),
+            );
+            lines.push("```".to_string());
+            lines.push(String::new());
+        }
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +701,39 @@ mod tests {
         assert_eq!(guard.record_and_check(&dec), BudgetCheck::Allow);
         assert_eq!(guard.record_and_check(&dec), BudgetCheck::WarnRepeat);
         assert_eq!(guard.record_and_check(&dec), BudgetCheck::CircuitBreak);
+    }
+
+    #[test]
+    fn masks_accounts_and_redacts_step_io_while_preserving_placeholders() {
+        assert_eq!(
+            mask_account_identifier("qa_admin@pilot.local"),
+            "qa***n@pilot.local"
+        );
+        assert_eq!(mask_account_identifier("13812345678"), "138****678");
+
+        let dec = VlmAgentDecision {
+            thought: "填入账号".to_string(),
+            action: "input_text".to_string(),
+            ref_id: Some("e4".to_string()),
+            x: None,
+            y: None,
+            to_x: None,
+            to_y: None,
+            text: Some("{{CRED:cred_01:username}} Bearer sk-secret1234567890abcdef".to_string()),
+            submit: Some(true),
+            clear_first: Some(true),
+            key: None,
+            url: None,
+            wait_ms: None,
+            verdict: None,
+        };
+        let input = build_step_input_payload(&dec, DeviceAgentMode::TurnBased);
+        assert_eq!(
+            input["credential_placeholders"],
+            json!(["{{CRED:cred_01:username}}"])
+        );
+        let text_out = input["parameters"]["text"].as_str().unwrap_or("");
+        assert!(text_out.contains("{{CRED:cred_01:username}}"));
+        assert!(!text_out.contains("sk-secret1234567890abcdef"));
     }
 }

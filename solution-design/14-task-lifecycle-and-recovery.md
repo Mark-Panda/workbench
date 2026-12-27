@@ -43,3 +43,5 @@
 - [生命周期增量 SQL](./contracts/p0-workflow-lifecycle.sql)在 [05 DDL](./05-database-ddl-storage-and-deployment.md) 及其 `lease_epoch` 增量之后执行。现存任务保留旧时间策略，不默认填造截止或更改归属；应用只给新任务写 `lifecycle_policy_version = 1` 和显式时间。切换旧任务需先排空或在已确认检查点迁移，无法核对继续待人工处理。
 - [P0 OpenAPI](./contracts/p0-test-runs.openapi.yaml)覆盖测试创建、查询、进度/SSE、控制、报告和证据路径。配套的身份、飞书、修订、候选和部署接口继续遵守 [03 API 专册](./03-backend-services-and-api-spec.md)，各工作项实现时补机器契约与测试，不能把 Markdown 的角色简写当成授权。
 - 自动化验收用可控时钟和真正持久化的状态验证：排队超时、暂停时到期、取消与完成竞争、收尾超时仍隔离资源、重复请求、旧执行代、晚回执、分钟级测试预算，以及用户撤权后订阅/报告停止可见。真实 72～168 小时验收另测连续性、实际成本、积压量和证据保留。
+
+> AgentOps 与真机/PC Agent 目前使用各自的执行截止和外部动作记录，过期或丢回执时进入 `needs_reconciliation`，不自动重放。两类运行尚未整体迁入本册的 `durable_workflows`，Worker 当前只为试点项目收敛过期状态。实际接入边界见 [ADK 接入与验收](./15-adk-integration-status.md#验收结论与中断对账)。

@@ -18,10 +18,13 @@ use tracing::{debug, info, warn};
 use crate::discovery::{
     find_adb_binary, find_ffmpeg_binary, find_hdc_binary, find_scrcpy_server_jar,
 };
+#[cfg(target_os = "macos")]
+use crate::host_pc_driver::capture_host_pc_privacy_tree;
 use crate::host_pc_driver::{
     capture_host_pc_pruned_ui_tree, capture_local_browser_jpeg, probe_host_pc,
 };
 use crate::mobile_driver::{capture_hdc_jpeg, PhysicalTarget};
+use crate::privacy_gate::{redact_capture_pixels, scrub_ui_tree, visual_privacy_enabled};
 
 const MAX_PRUNED_UI_NODES: usize = 80;
 
@@ -51,6 +54,13 @@ pub fn transcode_for_vlm_and_dhash(
     max_width: u32,
 ) -> Option<(Vec<u8>, u32, u32, u64)> {
     let img = image::load_from_memory(raw_bytes).ok()?;
+    encode_observation_image(img, max_width)
+}
+
+fn encode_observation_image(
+    img: image::DynamicImage,
+    max_width: u32,
+) -> Option<(Vec<u8>, u32, u32, u64)> {
     let dhash = compute_dhash_from_image(&img);
     let (orig_w, orig_h) = img.dimensions();
     let target_max = max_width.clamp(320, 1920);
@@ -82,7 +92,13 @@ pub fn capture_observation(
     max_width: u32,
 ) -> EdgeToCloudPacket {
     if mode.eq_ignore_ascii_case("ui_tree_only") {
-        return capture_ui_tree_only_observation(request_id, device_id, target);
+        let mut packet = capture_ui_tree_only_observation(request_id, device_id, target);
+        if visual_privacy_enabled() {
+            if let EdgeToCloudPacket::ObservationResult { ui_tree, .. } = &mut packet {
+                scrub_ui_tree(ui_tree);
+            }
+        }
+        return packet;
     }
     capture_turn_based_observation(request_id, device_id, target, include_ui_tree, max_width)
 }
@@ -102,9 +118,13 @@ pub fn capture_turn_based_observation(
         Some(PhysicalTarget::Hdc { serial }) => {
             capture_hdc_observation(request_id, device_id, &serial, include_ui_tree, max_width)
         }
-        Some(PhysicalTarget::HostPc { platform }) => {
-            capture_host_pc_observation(request_id, device_id, &platform, include_ui_tree, max_width)
-        }
+        Some(PhysicalTarget::HostPc { platform }) => capture_host_pc_observation(
+            request_id,
+            device_id,
+            &platform,
+            include_ui_tree,
+            max_width,
+        ),
         Some(PhysicalTarget::LocalBrowser { browser_name }) => capture_local_browser_observation(
             request_id,
             device_id,
@@ -209,9 +229,7 @@ fn capture_ui_tree_only_observation(
                         .ok()
                         .filter(|o| o.status.success())
                         .and_then(|o| {
-                            crate::mobile_driver::parse_wm_size(&String::from_utf8_lossy(
-                                &o.stdout,
-                            ))
+                            crate::mobile_driver::parse_wm_size(&String::from_utf8_lossy(&o.stdout))
                         })
                 })
                 .unwrap_or((1080, 2400));
@@ -327,15 +345,26 @@ fn capture_adb_observation(
     let (orig_w, orig_h) =
         crate::mobile_driver::parse_png_dimensions(&raw_png).unwrap_or((1080, 2400));
 
-    let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_png, max_width) {
-        Some(v) => v,
-        None => (raw_png, orig_w, orig_h, 0),
-    };
-
-    let ui_tree = if include_ui_tree {
+    let privacy = visual_privacy_enabled();
+    let ui_tree = if include_ui_tree || privacy {
         capture_adb_pruned_ui_tree(&adb_bin, serial, orig_w, orig_h)
     } else {
         Vec::new()
+    };
+    if privacy {
+        return protected_observation(
+            request_id,
+            device_id,
+            &raw_png,
+            (orig_w, orig_h),
+            ui_tree,
+            include_ui_tree,
+            max_width,
+        );
+    }
+    let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_png, max_width) {
+        Some(v) => v,
+        None => (raw_png, orig_w, orig_h, 0),
     };
 
     debug!(
@@ -397,14 +426,26 @@ fn capture_hdc_observation(
             error: Some("hdc snapshot_display capture failed".to_string()),
         };
     };
-    let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_jpeg, max_width) {
-        Some(v) => v,
-        None => (raw_jpeg, orig_w, orig_h, 0),
-    };
-    let ui_tree = if include_ui_tree {
+    let privacy = visual_privacy_enabled();
+    let ui_tree = if include_ui_tree || privacy {
         capture_hdc_pruned_ui_tree(&hdc_bin, serial, orig_w, orig_h)
     } else {
         Vec::new()
+    };
+    if privacy {
+        return protected_observation(
+            request_id,
+            device_id,
+            &raw_jpeg,
+            (orig_w, orig_h),
+            ui_tree,
+            include_ui_tree,
+            max_width,
+        );
+    }
+    let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_jpeg, max_width) {
+        Some(v) => v,
+        None => (raw_jpeg, orig_w, orig_h, 0),
     };
     debug!(
         serial = %serial,
@@ -562,6 +603,13 @@ fn capture_local_browser_observation(
     include_ui_tree: bool,
     max_width: u32,
 ) -> EdgeToCloudPacket {
+    if visual_privacy_enabled() {
+        return privacy_blocked_observation(
+            request_id,
+            device_id,
+            "visual privacy: cropped browser captures do not have matching control coordinates",
+        );
+    }
     if let Some((raw_jpeg, orig_w, orig_h, _label)) = capture_local_browser_jpeg() {
         let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_jpeg, max_width) {
             Some(v) => v,
@@ -592,7 +640,13 @@ fn capture_local_browser_observation(
             error: None,
         };
     }
-    capture_host_pc_observation(request_id, device_id, browser_name, include_ui_tree, max_width)
+    capture_host_pc_observation(
+        request_id,
+        device_id,
+        browser_name,
+        include_ui_tree,
+        max_width,
+    )
 }
 
 fn capture_host_pc_observation(
@@ -605,7 +659,8 @@ fn capture_host_pc_observation(
     let probe = probe_host_pc();
     #[cfg(target_os = "macos")]
     if probe.screen_recording_granted {
-        let tmp_path = std::env::temp_dir().join(format!("wb-obs-host-{}.png", ulid::Ulid::generate()));
+        let tmp_path =
+            std::env::temp_dir().join(format!("wb-obs-host-{}.png", ulid::Ulid::generate()));
         let ok = Command::new("/usr/sbin/screencapture")
             .args(["-x", "-D", "1", "-t", "png"])
             .arg(&tmp_path)
@@ -615,6 +670,24 @@ fn capture_host_pc_observation(
         if ok {
             if let Ok(raw_png) = std::fs::read(&tmp_path) {
                 let _ = std::fs::remove_file(&tmp_path);
+                if visual_privacy_enabled() {
+                    let Some((dimensions, tree)) = capture_host_pc_privacy_tree() else {
+                        return privacy_blocked_observation(
+                            request_id,
+                            device_id,
+                            "visual privacy: no single-display AX coordinate space",
+                        );
+                    };
+                    return protected_observation(
+                        request_id,
+                        device_id,
+                        &raw_png,
+                        dimensions,
+                        tree,
+                        include_ui_tree,
+                        max_width,
+                    );
+                }
                 if let Some((jpeg_bytes, w, h, dhash)) =
                     transcode_for_vlm_and_dhash(&raw_png, max_width)
                 {
@@ -662,6 +735,69 @@ fn capture_host_pc_observation(
         error: Some(format!(
             "host PC ({platform}) screen capture permission unavailable"
         )),
+    }
+}
+
+fn privacy_blocked_observation(
+    request_id: &str,
+    device_id: &str,
+    reason: &str,
+) -> EdgeToCloudPacket {
+    EdgeToCloudPacket::ObservationResult {
+        request_id: request_id.to_string(),
+        device_id: device_id.to_string(),
+        ok: false,
+        width: 0,
+        height: 0,
+        mime_type: "image/jpeg".to_string(),
+        image_b64: String::new(),
+        dhash_hex: String::new(),
+        ui_tree: Vec::new(),
+        error: Some(reason.to_string()),
+    }
+}
+
+fn protected_observation(
+    request_id: &str,
+    device_id: &str,
+    bytes: &[u8],
+    tree_dimensions: (u32, u32),
+    mut ui_tree: Vec<PrunedUiNode>,
+    include_ui_tree: bool,
+    max_width: u32,
+) -> EdgeToCloudPacket {
+    let Ok(img) = image::load_from_memory(bytes) else {
+        return privacy_blocked_observation(request_id, device_id, "visual privacy: invalid image");
+    };
+    let mut rgb = img.into_rgb8();
+    if let Err(reason) = redact_capture_pixels(&mut rgb, tree_dimensions, &ui_tree) {
+        return privacy_blocked_observation(request_id, device_id, reason);
+    }
+    let Some((bytes, width, height, dhash)) =
+        encode_observation_image(image::DynamicImage::ImageRgb8(rgb), max_width)
+    else {
+        return privacy_blocked_observation(
+            request_id,
+            device_id,
+            "visual privacy: encoding failed",
+        );
+    };
+    if include_ui_tree {
+        scrub_ui_tree(&mut ui_tree);
+    } else {
+        ui_tree.clear();
+    }
+    EdgeToCloudPacket::ObservationResult {
+        request_id: request_id.to_string(),
+        device_id: device_id.to_string(),
+        ok: true,
+        width,
+        height,
+        mime_type: "image/jpeg".to_string(),
+        image_b64: STANDARD.encode(bytes),
+        dhash_hex: format!("{dhash:016x}"),
+        ui_tree,
+        error: None,
     }
 }
 

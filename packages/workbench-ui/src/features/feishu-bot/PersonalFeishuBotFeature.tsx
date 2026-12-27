@@ -177,9 +177,18 @@ export function PersonalFeishuBotFeature({
     setBusy(true);
     setErrorMsg(null);
     try {
+      const currentVal =
+        key === "test_reports" || key === "approvals"
+          ? (binding.preferences[key] ?? true)
+          : Boolean(binding.preferences[key]);
       const updatedPrefs: BotPreferences = {
-        ...binding.preferences,
-        [key]: !binding.preferences[key],
+        blocked: binding.preferences.blocked,
+        failed: binding.preferences.failed,
+        completed: binding.preferences.completed,
+        milestones: binding.preferences.milestones,
+        test_reports: binding.preferences.test_reports ?? true,
+        approvals: binding.preferences.approvals ?? true,
+        [key]: !currentVal,
       };
       await api.updateFeishuBotPreferences(tenantId, binding.etag, updatedPrefs);
       setNotice("已更新个人机器人通知偏好（在途卡片绑定版本保持有效）。");
@@ -525,12 +534,14 @@ export function PersonalFeishuBotFeature({
 
                   <div className="space-y-2">
                     <div className="text-xs font-medium text-slate-700">私聊通知偏好</div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                       {(
                         [
+                          ["test_reports", "真机 / PC 实测报告总结自动推送"],
+                          ["approvals", "高危 MCP 工具单人 / 四眼审批交互卡片"],
                           ["blocked", "任务阻塞需人工介入（即时）"],
                           ["failed", "执行失败通知"],
-                          ["completed", "任务完成通知"],
+                          ["completed", "Web 回归任务完成通知"],
                           ["milestones", "长时阶段里程碑"],
                         ] as const
                       ).map(([key, label]) => (
@@ -541,7 +552,11 @@ export function PersonalFeishuBotFeature({
                           <input
                             type="checkbox"
                             disabled={busy}
-                            checked={binding.preferences[key]}
+                            checked={
+                              key === "test_reports" || key === "approvals"
+                                ? (binding.preferences[key] ?? true)
+                                : Boolean(binding.preferences[key])
+                            }
                             onChange={() => void handleTogglePreference(key)}
                           />
                           <span>{label}</span>

@@ -14,7 +14,12 @@ import {
 } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
 import { badgeClass, formatDateTime } from "../../lib/labels";
-import type { McpProbeResult, McpServerItem, ToolSafetyPolicy } from "../../lib/types";
+import type {
+  McpDiscoveredTool,
+  McpProbeResult,
+  McpServerItem,
+  ToolSafetyPolicy,
+} from "../../lib/types";
 
 interface McpServersFeatureProps {
   api: WorkbenchApiClient;
@@ -35,6 +40,21 @@ const POLICY_OPTIONS: Array<{
 interface PolicyRow {
   tool: string;
   policy: ToolSafetyPolicy;
+  description?: string;
+  suggested?: ToolSafetyPolicy;
+  discovered?: boolean;
+}
+
+function normalizeSafetyPolicy(raw: string | undefined): ToolSafetyPolicy {
+  if (
+    raw === "read_only" ||
+    raw === "mutating_single" ||
+    raw === "critical_four_eyes" ||
+    raw === "blocked"
+  ) {
+    return raw;
+  }
+  return "mutating_single";
 }
 
 export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
@@ -51,9 +71,13 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
   const [visibilityScope, setVisibilityScope] = useState<"private" | "project">("private");
   const [credential, setCredential] = useState("");
   const [enabled, setEnabled] = useState(true);
-  const [policyRows, setPolicyRows] = useState<PolicyRow[]>([
-    { tool: "query_logs", policy: "read_only" },
-  ]);
+  const [policyRows, setPolicyRows] = useState<PolicyRow[]>([]);
+  const [discoveringTools, setDiscoveringTools] = useState(false);
+  const [discoveredTools, setDiscoveredTools] = useState<McpDiscoveredTool[]>([]);
+  const [discoverNotice, setDiscoverNotice] = useState<{
+    kind: "ok" | "err";
+    text: string;
+  } | null>(null);
   const [showJsonImport, setShowJsonImport] = useState(false);
   const [rawJsonInput, setRawJsonInput] = useState("");
   const [probingId, setProbingId] = useState<string | null>(null);
@@ -91,6 +115,96 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
     return () => controller.abort();
   }, [loadServers]);
 
+  function mergeDiscoveredToolsIntoRows(
+    tools: McpDiscoveredTool[],
+    baseRows?: PolicyRow[],
+  ) {
+    setDiscoveredTools(tools);
+    setPolicyRows((prev) => {
+      const source = baseRows ?? prev;
+      const existingMap = new Map<string, PolicyRow>();
+      for (const r of source) {
+        const key = r.tool.trim();
+        if (key) {
+          existingMap.set(key, r);
+        }
+      }
+      const merged: PolicyRow[] = [];
+      const seen = new Set<string>();
+      for (const t of tools) {
+        const nameKey = t.name.trim();
+        if (!nameKey || seen.has(nameKey)) continue;
+        seen.add(nameKey);
+        const suggested = normalizeSafetyPolicy(t.suggested_policy);
+        const existing = existingMap.get(nameKey);
+        merged.push({
+          tool: nameKey,
+          policy: existing ? existing.policy : suggested,
+          description: t.description,
+          suggested,
+          discovered: true,
+        });
+      }
+      for (const [k, r] of existingMap.entries()) {
+        if (!seen.has(k)) {
+          merged.push(r);
+        }
+      }
+      return merged.length > 0 ? merged : [{ tool: "", policy: "mutating_single" }];
+    });
+  }
+
+  async function handleDiscoverTools(override?: {
+    serverId?: string | null;
+    transport?: string;
+    endpointUrl?: string;
+    credential?: string;
+    baseRows?: PolicyRow[];
+  }) {
+    const targetTransport = override?.transport ?? transport;
+    const targetUrl = (override?.endpointUrl ?? endpointUrl).trim();
+    const targetCred = override?.credential !== undefined ? override.credential : credential;
+    const targetServerId = override?.serverId !== undefined ? override.serverId : editingId;
+
+    if (!targetUrl || targetUrl === "https://" || targetUrl === "http://") {
+      setDiscoverNotice({
+        kind: "err",
+        text: "请先填写有效的 MCP 服务端点 URL 后再自动拉取工具方法。",
+      });
+      return;
+    }
+
+    setDiscoveringTools(true);
+    setDiscoverNotice(null);
+    try {
+      const res = await api.discoverMcpTools(projectId, {
+        server_id: targetServerId,
+        transport: targetTransport,
+        endpoint_url: targetUrl,
+        credential: targetCred,
+      });
+      if (res.ok) {
+        mergeDiscoveredToolsIntoRows(res.tools, override?.baseRows);
+        setDiscoverNotice({
+          kind: "ok",
+          text:
+            res.tools.length > 0
+              ? `已自动拉取 ${res.tools.length} 个 MCP 工具方法并填入策略矩阵（已按方法名智能预设建议分级，您可直接下拉调整）。`
+              : `${res.message}（服务端当前未暴露任何工具方法）`,
+        });
+      } else {
+        setDiscoverNotice({ kind: "err", text: `自动拉取失败：${res.message}` });
+      }
+    } catch (err) {
+      setDiscoverNotice({
+        kind: "err",
+        text: err instanceof ApiClientError ? err.message : "自动拉取 MCP 工具列表失败",
+      });
+    } finally {
+      setDiscoveringTools(false);
+    }
+  }
+
   function openNew() {
     setEditingId(null);
     setName("");
@@ -99,11 +213,13 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
     setVisibilityScope("private");
     setCredential("");
     setEnabled(true);
-    setPolicyRows([{ tool: "query_status", policy: "read_only" }]);
+    setDiscoveredTools([]);
+    setDiscoverNotice(null);
+    setPolicyRows([]);
     setEditorOpen(true);
   }
 
-  function openEdit(srv: McpServerItem) {
+  function openEdit(srv: McpServerItem, preloadedTools?: McpDiscoveredTool[]) {
     setEditingId(srv.id);
     setName(srv.name);
     setTransport(srv.transport);
@@ -111,12 +227,30 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
     setVisibilityScope(srv.visibility_scope === "project" ? "project" : "private");
     setCredential("");
     setEnabled(srv.enabled);
+    setDiscoverNotice(null);
     const rows: PolicyRow[] = Object.entries(srv.tool_policies).map(([tool, pol]) => ({
       tool,
-      policy: (POLICY_OPTIONS.some((o) => o.value === pol) ? pol : "read_only") as ToolSafetyPolicy,
+      policy: (POLICY_OPTIONS.some((o) => o.value === pol) ? pol : "mutating_single") as ToolSafetyPolicy,
     }));
-    setPolicyRows(rows.length > 0 ? rows : [{ tool: "", policy: "read_only" }]);
+    setPolicyRows(rows);
     setEditorOpen(true);
+
+    if (preloadedTools && preloadedTools.length > 0) {
+      mergeDiscoveredToolsIntoRows(preloadedTools, rows);
+      setDiscoverNotice({
+        kind: "ok",
+        text: `已将探测发现的 ${preloadedTools.length} 个工具方法同步到策略矩阵，请逐项确认安全分级后保存。`,
+      });
+    } else if (srv.transport === "streamable_http" && srv.endpoint_url.startsWith("http")) {
+      setDiscoveredTools([]);
+      void handleDiscoverTools({
+        serverId: srv.id,
+        transport: srv.transport,
+        endpointUrl: srv.endpoint_url,
+        credential: "",
+        baseRows: rows,
+      });
+    }
   }
 
   async function handleSave(e: FormEvent) {
@@ -207,6 +341,7 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
     setTransport("streamable_http");
     setEndpointUrl(entry.url.trim());
 
+    let parsedCred = "";
     const headersObj =
       entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)
         ? (entry.headers as Record<string, unknown>)
@@ -215,8 +350,8 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
       const authKey = Object.keys(headersObj).find((k) => k.toLowerCase() === "authorization");
       const rawAuth = authKey ? headersObj[authKey] : undefined;
       if (typeof rawAuth === "string" && rawAuth.trim()) {
-        const stripped = rawAuth.trim().replace(/^Bearer\s+/i, "");
-        setCredential(stripped);
+        parsedCred = rawAuth.trim().replace(/^Bearer\s+/i, "");
+        setCredential(parsedCred);
       }
     }
 
@@ -224,7 +359,13 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
     setRawJsonInput("");
     setFeedback({
       kind: "ok",
-      text: `已从 JSON 解析填充 MCP 配置${parsedName ? `「${parsedName}」` : ""}（凭据已填入密文输入框），点击「保存配置」即可生效。`,
+      text: `已从 JSON 解析填充 MCP 配置${parsedName ? `「${parsedName}」` : ""}，正在自动拉取服务端工具方法清单...`,
+    });
+    void handleDiscoverTools({
+      serverId: editingId,
+      transport: "streamable_http",
+      endpointUrl: entry.url.trim(),
+      credential: parsedCred,
     });
   }
 
@@ -423,61 +564,181 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
 
           {/* 逐工具安全分级矩阵 */}
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-800 flex items-center gap-1.5">
-                <Shield className="w-3.5 h-3.5 text-blue-600" />
-                工具安全策略分级矩阵
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setPolicyRows((rows) => [...rows, { tool: "", policy: "read_only" }])
-                }
-                className="text-xs text-blue-700 hover:underline"
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-800 flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5 text-blue-600" />
+                  工具安全策略分级矩阵
+                </span>
+                {discoveredTools.length > 0 && (
+                  <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                    已自动拉取 {discoveredTools.length} 个方法
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={discoveringTools || transport !== "streamable_http"}
+                  onClick={() => void handleDiscoverTools()}
+                  className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${discoveringTools ? "animate-spin" : ""}`} />
+                  {discoveringTools ? "正在拉取工具..." : "自动拉取工具方法"}
+                </button>
+                {policyRows.length > 1 && (
+                  <div className="flex items-center gap-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPolicyRows((rows) => rows.map((r) => ({ ...r, policy: "read_only" })))
+                      }
+                      className="rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-100"
+                    >
+                      全设只读
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPolicyRows((rows) =>
+                          rows.map((r) => ({ ...r, policy: "mutating_single" })),
+                        )
+                      }
+                      className="rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-100"
+                    >
+                      全设单人确认
+                    </button>
+                    {discoveredTools.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPolicyRows((rows) =>
+                            rows.map((r) => ({
+                              ...r,
+                              policy: r.suggested ?? r.policy,
+                            })),
+                          )
+                        }
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-100"
+                      >
+                        恢复推荐策略
+                      </button>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPolicyRows((rows) => [...rows, { tool: "", policy: "mutating_single" }])
+                  }
+                  className="text-xs text-blue-700 hover:underline"
+                >
+                  + 手动添加工具
+                </button>
+              </div>
+            </div>
+
+            {discoverNotice && (
+              <div
+                className={`rounded-md border px-3 py-2 text-[11px] ${
+                  discoverNotice.kind === "ok"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : "border-amber-200 bg-amber-50 text-amber-800"
+                }`}
               >
-                + 添加工具策略
-              </button>
-            </div>
-            <div className="space-y-2">
-              {policyRows.map((row, idx) => (
-                <div key={idx} className="flex flex-wrap items-center gap-2">
-                  <input
-                    value={row.tool}
-                    onChange={(e) =>
-                      setPolicyRows((rows) =>
-                        rows.map((r, i) => (i === idx ? { ...r, tool: e.target.value } : r)),
-                      )
-                    }
-                    placeholder="工具方法名（例如 restart_pod）"
-                    className="flex-1 min-w-48 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono"
-                  />
-                  <select
-                    value={row.policy}
-                    onChange={(e) =>
-                      setPolicyRows((rows) =>
-                        rows.map((r, i) =>
-                          i === idx ? { ...r, policy: e.target.value as ToolSafetyPolicy } : r,
-                        ),
-                      )
-                    }
-                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                  >
-                    {POLICY_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => setPolicyRows((rows) => rows.filter((_, i) => i !== idx))}
-                    className="text-xs text-rose-600 hover:underline px-1.5"
-                  >
-                    移除
-                  </button>
-                </div>
+                {discoverNotice.text}
+              </div>
+            )}
+
+            <datalist id="mcp-discovered-tools-datalist">
+              {discoveredTools.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.description}
+                </option>
               ))}
-            </div>
+            </datalist>
+
+            {policyRows.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-300 bg-white px-4 py-5 text-center text-xs text-slate-500">
+                点击右上角「自动拉取工具方法」从 MCP 服务端动态获取全部工具名称，或点击「+ 手动添加工具」配置策略。
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {policyRows.map((row, idx) => (
+                  <div
+                    key={`${row.tool}-${idx}`}
+                    className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      {discoveredTools.length > 0 && row.discovered ? (
+                        <div className="flex-1 min-w-48 flex items-center gap-2">
+                          <code className="font-mono text-xs font-semibold text-slate-900">
+                            {row.tool}
+                          </code>
+                          <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                            已发现
+                          </span>
+                        </div>
+                      ) : (
+                        <input
+                          list="mcp-discovered-tools-datalist"
+                          value={row.tool}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            const hit = discoveredTools.find((d) => d.name === val);
+                            setPolicyRows((rows) =>
+                              rows.map((r, i) =>
+                                i === idx
+                                  ? {
+                                      ...r,
+                                      tool: val,
+                                      description: hit?.description ?? r.description,
+                                      policy: hit
+                                        ? normalizeSafetyPolicy(hit.suggested_policy)
+                                        : r.policy,
+                                    }
+                                  : r,
+                              ),
+                            );
+                          }}
+                          placeholder="选择或输入工具方法名（例如 restart_pod）"
+                          className="flex-1 min-w-48 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono"
+                        />
+                      )}
+                      <select
+                        value={row.policy}
+                        onChange={(e) =>
+                          setPolicyRows((rows) =>
+                            rows.map((r, i) =>
+                              i === idx ? { ...r, policy: e.target.value as ToolSafetyPolicy } : r,
+                            ),
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        {POLICY_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setPolicyRows((rows) => rows.filter((_, i) => i !== idx))}
+                        className="text-xs text-rose-600 hover:underline px-1.5"
+                      >
+                        移除
+                      </button>
+                    </div>
+                    {row.description && (
+                      <div className="text-[11px] text-slate-500 leading-snug">
+                        {row.description}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between">
@@ -601,21 +862,31 @@ export function McpServersFeature({ api, projectId }: McpServersFeatureProps) {
                     <span>{probeResults[srv.id].message}</span>
                   </div>
                   {probeResults[srv.id].tools.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {probeResults[srv.id].tools.slice(0, 20).map((t) => (
-                        <span
-                          key={t.name}
-                          title={t.description || t.name}
-                          className="rounded border border-emerald-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700"
-                        >
-                          {t.name}
-                        </span>
-                      ))}
-                      {probeResults[srv.id].tools.length > 20 && (
-                        <span className="text-[11px] text-slate-500">
-                          等共 {probeResults[srv.id].tools.length} 个工具
-                        </span>
-                      )}
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap gap-1.5">
+                        {probeResults[srv.id].tools.slice(0, 20).map((t) => (
+                          <span
+                            key={t.name}
+                            title={t.description || t.name}
+                            className="rounded border border-emerald-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                          >
+                            {t.name}
+                          </span>
+                        ))}
+                        {probeResults[srv.id].tools.length > 20 && (
+                          <span className="text-[11px] text-slate-500">
+                            等共 {probeResults[srv.id].tools.length} 个工具
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openEdit(srv, probeResults[srv.id].tools)}
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-50"
+                      >
+                        <Shield className="w-3 h-3" />
+                        一键同步到安全策略矩阵（选择逐工具策略）
+                      </button>
                     </div>
                   )}
                 </div>

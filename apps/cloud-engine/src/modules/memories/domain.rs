@@ -149,19 +149,29 @@ pub fn redact_memory_secrets(raw: &str) -> (String, bool) {
         return (text, true);
     }
 
-    // 2. 常见密钥前缀与键值模式逐词扫描
+    // 2. 常见密钥前缀与键值模式逐词扫描（兼容 JSON 与转义 JSON 字符串中的凭据）
     let mut out_lines = Vec::new();
     for line in text.lines() {
         let mut tokens_out = Vec::new();
         for tok in line.split_whitespace() {
-            let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+            let clean = tok.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | ',' | ';' | ')' | '(' | '}' | '{' | ']' | '[' | '\\' | ':'
+                )
+            });
             let lower = clean.to_ascii_lowercase();
             let looks_like_key_token = (clean.starts_with("sk-") && clean.len() >= 18)
                 || (clean.starts_with("ghp_") && clean.len() >= 20)
                 || (clean.starts_with("xoxb-") && clean.len() >= 20)
                 || (clean.starts_with("AKIA") && clean.len() >= 16);
             if looks_like_key_token {
-                tokens_out.push("[REDACTED_SECRET]".to_string());
+                tokens_out.push(tok.replace(clean, "[REDACTED_SECRET]"));
+                redacted = true;
+                continue;
+            }
+            if let Some(replaced) = redact_inline_prefixed_secrets(tok) {
+                tokens_out.push(replaced);
                 redacted = true;
                 continue;
             }
@@ -202,6 +212,37 @@ pub fn redact_memory_secrets(raw: &str) -> (String, bool) {
     }
 
     (out_lines.join("\n"), redacted)
+}
+
+/// 扫描无空格 JSON / 转义字符串中内嵌的密钥子串（如 `{"token":"sk-..."}`）。
+fn redact_inline_prefixed_secrets(token: &str) -> Option<String> {
+    const RULES: &[(&str, usize)] = &[
+        ("sk-", 18),
+        ("ghp_", 20),
+        ("xoxb-", 20),
+        ("AKIA", 16),
+    ];
+    let mut out = token.to_string();
+    let mut changed = false;
+    for &(prefix, min_len) in RULES {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let rest = &out[start..];
+            let end_rel = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .unwrap_or(rest.len());
+            if end_rel >= min_len {
+                let end = start + end_rel;
+                out.replace_range(start..end, "[REDACTED_SECRET]");
+                changed = true;
+                search_from = start + "[REDACTED_SECRET]".len();
+            } else {
+                search_from = start + prefix.len();
+            }
+        }
+    }
+    if changed { Some(out) } else { None }
 }
 
 fn is_cjk(c: char) -> bool {
@@ -560,6 +601,13 @@ mod tests {
         assert!(clean.contains("{{CRED:cred_1:password}}"));
         assert!(!clean.contains("sk-abcdef"));
         assert!(!clean.contains("MySecret123"));
+
+        let (json_clean, json_did) = redact_memory_secrets(
+            r#"{"status":"degraded","raw_debug_header":"sk-syntheticLeakToken998877665544"}"#,
+        );
+        assert!(json_did);
+        assert!(!json_clean.contains("sk-syntheticLeakToken998877665544"));
+        assert!(json_clean.contains("[REDACTED_SECRET]"));
     }
 
     #[test]

@@ -383,6 +383,23 @@ pub struct DependencyHealthItem {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingCliKind {
+    ClaudeCode,
+    Codex,
+    GeminiCli,
+    OpenCode,
+}
+
+/// Local executable discovery only. This does not claim a successful ACP handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodingCliCandidate {
+    pub kind: CodingCliKind,
+    pub acp_entrypoint_detected: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizedCodeWorkspace {
     pub workspace_path: String,

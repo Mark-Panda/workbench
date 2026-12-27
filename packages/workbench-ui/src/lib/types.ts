@@ -249,6 +249,18 @@ export interface CandidateDetail {
   created_at: string;
 }
 
+export type CodingCliKind = "claude_code" | "codex" | "gemini_cli" | "open_code";
+
+export interface CodingCliCandidate {
+  kind: CodingCliKind;
+  acp_entrypoint_detected: boolean;
+}
+
+export interface WasmAssertionResult {
+  outcome: "passed" | "failed" | "timed_out" | "invalid_module" | "execution_error";
+  duration_ms: number;
+}
+
 export interface EdgeAgentSummary {
   id: string;
   project_id: string | null;
@@ -261,6 +273,7 @@ export interface EdgeAgentSummary {
   status: string;
   last_seen_at: string | null;
   created_at: string;
+  coding_cli_inventory?: CodingCliCandidate[];
 }
 
 export interface IssueEdgeTokenResult {
@@ -275,6 +288,8 @@ export interface BotPreferences {
   failed: boolean;
   completed: boolean;
   milestones: boolean;
+  test_reports?: boolean;
+  approvals?: boolean;
 }
 
 export interface FeishuConnectionSummary {
@@ -412,6 +427,20 @@ export interface LlmCheckResult {
   reason_code: string | null;
   latency_ms: number | null;
   checked_at: string | null;
+}
+
+export interface ModelBenchmarkResult {
+  id: string;
+  suite_version: string;
+  config_version: number;
+  passed_cases: number;
+  cases: Array<{
+    case_id: string;
+    passed: boolean;
+    latency_ms: number;
+    total_tokens: number | null;
+    reason_code: string | null;
+  }>;
 }
 
 export interface LlmRouteEntry {
@@ -750,6 +779,7 @@ export interface UpsertMcpServerPayload {
 export interface McpDiscoveredTool {
   name: string;
   description: string;
+  suggested_policy?: ToolSafetyPolicy | string;
 }
 
 export interface McpProbeResult {
@@ -877,6 +907,7 @@ export type DeviceAgentMode = "turn_based" | "realtime_stream";
 export interface DeviceTestCaseItem {
   id: string;
   project_id: string;
+  prd_id?: string | null;
   owner_user_id: string | null;
   visibility_scope: string;
   title: string;
@@ -903,6 +934,8 @@ export interface DeviceAgentStep {
   thought: string;
   action_type: string;
   action_payload: Record<string, unknown>;
+  input_payload?: Record<string, unknown>;
+  output_payload?: Record<string, unknown>;
   receipt_ok: boolean;
   receipt_summary: string;
   dhash_hex: string | null;
@@ -914,6 +947,56 @@ export interface DeviceAgentStep {
   created_at: string;
 }
 
+export interface DeviceAgentEvidenceProofFile {
+  artifact_id: string;
+  artifact_kind: string;
+  file_name: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface DeviceAgentEvidenceSummary {
+  executor?: {
+    user_id: string;
+    display_name: string;
+    email: string;
+    project_role?: string;
+  };
+  target_device?: {
+    device_id: string;
+    device_name: string;
+    platform: string;
+    model: string;
+    edge_agent_id: string;
+    edge_hostname: string;
+    lease_id?: string;
+  };
+  used_credentials?: Array<{
+    credential_id: string;
+    label: string;
+    target_scope: string;
+    username_masked: string;
+    injection_protocol: string;
+  }>;
+  metrics?: {
+    engine?: string;
+    total_steps?: number;
+    passed_steps?: number;
+    failed_steps?: number;
+    total_duration_ms?: number;
+    compactions_triggered?: number;
+  };
+  proof_files?: DeviceAgentEvidenceProofFile[];
+  feishu_delivery?: {
+    state?: string;
+    reason?: string;
+    message_id?: string | null;
+    error_code?: string | null;
+    dispatched_at?: string;
+  };
+}
+
 export interface DeviceAgentRun {
   id: string;
   project_id: string;
@@ -923,18 +1006,21 @@ export interface DeviceAgentRun {
   visibility_scope: string;
   agent_id?: string | null;
   agent_name?: string | null;
+  prd_document_id?: string | null;
   test_case_id?: string | null;
   test_case_title?: string | null;
   mode: DeviceAgentMode | string;
   goal: string;
   max_steps: number;
   status: "running" | "completed" | "failed" | "cancelled" | "circuit_broken" | string;
+  acceptance_outcome?: "pending" | "passed" | "failed" | "unverified";
   verdict: string | null;
   model_name: string | null;
   stream_frames_observed: number;
   stream_frames_skipped_static: number;
   started_at: string;
   finished_at: string | null;
+  evidence_summary?: DeviceAgentEvidenceSummary | null;
   steps?: DeviceAgentStep[];
 }
 
@@ -1158,4 +1244,160 @@ export interface ExtractFromRunResult {
   run_id: string;
   extracted_count: number;
   results: CreateMemoryResult[];
+}
+
+// ============================================================================
+// AgentOps Trace Center & Real MCP Tool Calling / Approvals
+// ============================================================================
+
+export interface TokenUsageSummary {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  kv_cache_hit_rate: number;
+  compressed_tokens_saved: number;
+  estimated_cost_usd: number;
+}
+
+export interface AgentRunSummary {
+  id: string;
+  project_id: string | null;
+  agent_id: string | null;
+  agent_name: string;
+  owner_user_id: string | null;
+  visibility_scope: "private" | "project" | string;
+  module: string;
+  execution_mode: "live" | "dry_run" | string;
+  status: "running" | "waiting_approval" | "loop_broken" | "completed" | "failed" | string;
+  user_prompt: string;
+  final_response: string | null;
+  model_label: string;
+  step_count: number;
+  max_steps: number;
+  tool_call_count: number;
+  total_duration_ms: number;
+  loop_breaker_triggered: boolean;
+  token_usage: TokenUsageSummary;
+  pending_approval_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface TraceCenterStats {
+  total_runs: number;
+  running_runs: number;
+  waiting_approval_runs: number;
+  loop_broken_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  total_tool_calls: number;
+  total_tokens: number;
+  avg_kv_cache_hit_rate: number;
+  total_compressed_tokens_saved: number;
+}
+
+export interface ListAgentRunsResponse {
+  stats: TraceCenterStats;
+  items: AgentRunSummary[];
+}
+
+export interface AgentTraceSpan {
+  id: string;
+  agent_run_id: string;
+  parent_span_id: string | null;
+  span_kind:
+    | "agent_run"
+    | "memory_recall"
+    | "mcp_discovery"
+    | "context_compression"
+    | "llm_call"
+    | "mcp_tool_call"
+    | "approval_gate"
+    | "loop_breaker"
+    | "human_guidance"
+    | string;
+  name: string;
+  status: string;
+  started_at: string;
+  ended_at: string;
+  offset_ms: number;
+  duration_ms: number;
+  attributes: Record<string, unknown>;
+}
+
+export interface ApprovalSignatureItem {
+  user_id: string;
+  email: string;
+  display_name: string;
+  decision: "approve" | "reject" | string;
+  note: string;
+  decided_at: string;
+}
+
+export interface AgentToolApprovalItem {
+  id: string;
+  agent_run_id: string;
+  call_uid: string;
+  mcp_server_id: string;
+  mcp_server_name: string;
+  tool_name: string;
+  arguments_json: Record<string, unknown>;
+  arguments_hash: string;
+  policy: "mutating_single" | "critical_four_eyes" | string;
+  required_approvals: number;
+  approvals: ApprovalSignatureItem[];
+  status: "pending" | "approved" | "rejected" | "executed" | "expired" | string;
+  execution_outcome?: "dispatching" | "succeeded" | "failed" | "not_run" | "outcome_unknown" | null;
+  requested_by: string;
+  reason: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentRunTraceDetail {
+  run: AgentRunSummary;
+  spans: AgentTraceSpan[];
+  approvals: AgentToolApprovalItem[];
+  checkpoints?: { step_index: number; node_name: string; summary: string }[];
+  evaluations?: AgentTraceEvaluation[];
+}
+
+export interface AgentCheckpointPreview {
+  from_step: number;
+  recorded_events_count: number;
+  state_digest: string;
+}
+
+export interface AgentTraceEvaluation {
+  id: string;
+  source_run_id: string;
+  source_duration_ms: number;
+  source_total_tokens: number;
+  source_model: string;
+  score: {
+    response_score: number;
+    tool_trajectory_score: number | null;
+    threshold: number;
+    passed: boolean;
+  };
+}
+
+export interface StartAgentRunPayload {
+  message: string;
+  execution_mode?: "live" | "dry_run";
+  visibility_scope?: "private" | "project";
+  routing_strategy?: "single" | "fallback" | "routed_decision";
+  max_steps?: number;
+  draft_system_prompt?: string;
+  draft_bound_skill_ids?: string[];
+  draft_bound_mcp_ids?: string[];
+}
+
+export interface DeviceFailureDiagnosis {
+  run_id: string;
+  duration_ms: number;
+  branches: { specialist: string; focus: string; findings: string }[];
 }

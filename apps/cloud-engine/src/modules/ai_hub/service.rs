@@ -207,10 +207,26 @@ pub struct McpServerDto {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscoverMcpToolsRequest {
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default = "default_streamable_http")]
+    pub transport: String,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub credential: Option<String>,
+}
+
+fn default_streamable_http() -> String {
+    "streamable_http".to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct McpDiscoveredToolDto {
     pub name: String,
     pub description: String,
+    pub suggested_policy: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1851,7 +1867,7 @@ impl AiHubService {
             ));
         }
 
-        let auth_header: Option<String> = match config
+        let raw_credential: Option<String> = match config
             .get("credential_encrypted")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -1861,219 +1877,228 @@ impl AiHubService {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     None
-                } else if trimmed.to_ascii_lowercase().starts_with("bearer ")
-                    || trimmed.to_ascii_lowercase().starts_with("basic ")
-                {
-                    Some(trimmed.to_string())
                 } else {
-                    Some(format!("Bearer {trimmed}"))
+                    Some(trimmed.to_string())
                 }
             }
             None => None,
         };
 
-        let t0 = Instant::now();
-        let init_body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "ai-workbench-cloud", "version": "0.1.0" }
-            }
-        });
+        execute_rmcp_probe(&transport, &endpoint_url, raw_credential.as_deref()).await
+    }
 
-        let mut init_req = self
-            .http
-            .post(&endpoint_url)
-            .timeout(Duration::from_secs(12))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .json(&init_body);
-        if let Some(ref auth) = auth_header {
-            init_req = init_req.header("Authorization", auth);
-        }
+    /// 供「注册/编辑 MCP 服务」弹窗在保存前自动拉取工具方法清单并推荐默认安全策略分级：
+    /// - 新输入 `credential` 时优先使用表单输入（仅在内存出站握手，绝不写库或日志）；
+    /// - 编辑存量服务且 `credential` 留空时，经严格项目/私有归属鉴权后从密文库解密用于探测。
+    pub async fn discover_mcp_tools(
+        &self,
+        actor: &ActorContext,
+        project_id: &str,
+        req: DiscoverMcpToolsRequest,
+    ) -> Result<McpProbeResultDto, AppError> {
+        let user = actor
+            .as_user()
+            .ok_or_else(|| AppError::Forbidden("user identity required".to_string()))?;
+        let authz = self.authz.authorize_project(actor, project_id).await?;
 
-        let init_resp = match init_req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(McpProbeResultDto {
-                    ok: false,
-                    server_name: None,
-                    server_version: None,
-                    protocol_version: None,
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                    tools: Vec::new(),
-                    message: format!("无法连接 MCP 端点：{e}"),
-                });
-            }
-        };
-
-        let status = init_resp.status();
-        let session_id = init_resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let init_text = init_resp.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            let brief: String = init_text.chars().take(180).collect();
+        let transport = req.transport.trim().to_string();
+        if transport != "streamable_http" {
             return Ok(McpProbeResultDto {
                 ok: false,
                 server_name: None,
                 server_version: None,
                 protocol_version: None,
-                latency_ms: t0.elapsed().as_millis() as u64,
+                latency_ms: 0,
                 tools: Vec::new(),
-                message: format!("远端 MCP 返回 HTTP {}：{brief}", status.as_u16()),
+                message: format!("当前传输模式 `{transport}` 暂不支持云端 HTTP 直连拉取工具列表"),
             });
         }
 
-        let Some(init_json) = extract_mcp_jsonrpc_payload(&init_text) else {
-            return Ok(McpProbeResultDto {
-                ok: false,
-                server_name: None,
-                server_version: None,
-                protocol_version: None,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                tools: Vec::new(),
-                message: "远端 MCP initialize 响应不是合法 JSON-RPC 载荷".to_string(),
-            });
-        };
+        let endpoint_url = req.endpoint_url.trim().to_string();
+        if !(endpoint_url.starts_with("https://") || endpoint_url.starts_with("http://"))
+            || endpoint_url.contains("169.254.169.254")
+        {
+            return Err(AppError::BadRequest(
+                "MCP 端点地址必须为安全的 http(s) URL".to_string(),
+            ));
+        }
 
-        if let Some(err_obj) = init_json.get("error") {
-            let err_msg = err_obj
-                .get("message")
+        let explicit_cred = req
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let raw_credential: Option<String> = if explicit_cred.is_some() {
+            explicit_cred
+        } else if let Some(sid) = req
+            .server_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            let scope =
+                TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
+            let tid = authz.tenant_id;
+            let pid = authz.project_id;
+            let uid = user.user_id.clone();
+            let config: Value = run_in_tenant_tx(&self.pool, &scope, move |tx| {
+                Box::pin(async move {
+                    let row: Option<(Option<String>, String, Value)> = sqlx::query_as(
+                        "SELECT owner_user_id, visibility_scope, config
+                         FROM mcp_servers
+                         WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                    )
+                    .bind(&tid)
+                    .bind(&pid)
+                    .bind(&sid)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    let Some((owner, vis, cfg)) = row else {
+                        return Err(AppError::NotFound);
+                    };
+                    if vis == "private" && owner.as_deref() != Some(uid.as_str()) {
+                        return Err(AppError::NotFound);
+                    }
+                    Ok(cfg)
+                })
+            })
+            .await?;
+            match config
+                .get("credential_encrypted")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown MCP error");
-            return Ok(McpProbeResultDto {
-                ok: false,
-                server_name: None,
-                server_version: None,
-                protocol_version: None,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                tools: Vec::new(),
-                message: format!("远端 MCP 握手被拒绝：{err_msg}"),
-            });
-        }
-
-        let result = init_json.get("result").cloned().unwrap_or(Value::Null);
-        let protocol_version = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
-        let server_name = result
-            .pointer("/serverInfo/name")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
-        let server_version = result
-            .pointer("/serverInfo/version")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
-
-        // 发送 notifications/initialized（部分 MCP 网关要求在 tools/list 前完成此通知）
-        let mut notify_req = self
-            .http
-            .post(&endpoint_url)
-            .timeout(Duration::from_secs(6))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            }));
-        if let Some(ref auth) = auth_header {
-            notify_req = notify_req.header("Authorization", auth);
-        }
-        if let Some(ref sid) = session_id {
-            notify_req = notify_req.header("mcp-session-id", sid);
-        }
-        let _ = notify_req.send().await;
-
-        // 拉取 tools/list
-        let mut list_req = self
-            .http
-            .post(&endpoint_url)
-            .timeout(Duration::from_secs(10))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {}
-            }));
-        if let Some(ref auth) = auth_header {
-            list_req = list_req.header("Authorization", auth);
-        }
-        if let Some(ref sid) = session_id {
-            list_req = list_req.header("mcp-session-id", sid);
-        }
-
-        let mut tools = Vec::new();
-        if let Ok(list_resp) = list_req.send().await {
-            if list_resp.status().is_success() {
-                if let Ok(list_text) = list_resp.text().await {
-                    if let Some(list_json) = extract_mcp_jsonrpc_payload(&list_text) {
-                        if let Some(arr) = list_json.pointer("/result/tools").and_then(Value::as_array) {
-                            for item in arr.iter().take(60) {
-                                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                                    let desc = item
-                                        .get("description")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .chars()
-                                        .take(140)
-                                        .collect();
-                                    tools.push(McpDiscoveredToolDto {
-                                        name: name.to_string(),
-                                        description: desc,
-                                    });
-                                }
-                            }
-                        }
+                .filter(|s| !s.is_empty())
+            {
+                Some(enc) => {
+                    let raw = self.cipher.decrypt(enc)?;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
                     }
                 }
+                None => None,
             }
-        }
+        } else {
+            None
+        };
 
-        let latency_ms = t0.elapsed().as_millis() as u64;
-        let message = format!(
-            "MCP 握手成功（{} · 协议 {} · {latency_ms}ms），已发现 {} 个可用工具",
-            server_name.as_deref().unwrap_or("MCP Server"),
-            protocol_version.as_deref().unwrap_or("-"),
-            tools.len()
-        );
-        Ok(McpProbeResultDto {
-            ok: true,
-            server_name,
-            server_version,
-            protocol_version,
-            latency_ms,
-            message,
-            tools,
-        })
+        execute_rmcp_probe(&transport, &endpoint_url, raw_credential.as_deref()).await
     }
 }
 
-fn extract_mcp_jsonrpc_payload(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        return Some(val);
+async fn execute_rmcp_probe(
+    transport: &str,
+    endpoint_url: &str,
+    raw_credential: Option<&str>,
+) -> Result<McpProbeResultDto, AppError> {
+    if transport != "streamable_http" {
+        return Ok(McpProbeResultDto {
+            ok: false,
+            server_name: None,
+            server_version: None,
+            protocol_version: None,
+            latency_ms: 0,
+            tools: Vec::new(),
+            message: format!("当前传输模式 `{transport}` 暂不支持云端 HTTP 直连探测"),
+        });
     }
-    // 兼容 Streamable HTTP 返回 text/event-stream（SSE `data: {...}`）
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if let Some(data) = l.strip_prefix("data:") {
-            let payload = data.trim();
-            if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                return Some(val);
-            }
+
+    let t0 = Instant::now();
+    match crate::modules::agent_ops::mcp_client::probe_mcp_server_rmcp(endpoint_url, raw_credential)
+        .await
+    {
+        Ok(outcome) => {
+            let tools: Vec<McpDiscoveredToolDto> = outcome
+                .tools
+                .into_iter()
+                .map(|t| {
+                    let suggested = suggest_tool_safety_policy(&t.name, &t.description).to_string();
+                    McpDiscoveredToolDto {
+                        name: t.name,
+                        description: t.description.chars().take(160).collect(),
+                        suggested_policy: suggested,
+                    }
+                })
+                .collect();
+            let message = format!(
+                "MCP 握手成功（rmcp 官方客户端 · {} · 协议 {} · {}ms），已发现 {} 个可用工具",
+                outcome.server_name.as_deref().unwrap_or("MCP Server"),
+                outcome.protocol_version.as_deref().unwrap_or("-"),
+                outcome.latency_ms,
+                tools.len()
+            );
+            Ok(McpProbeResultDto {
+                ok: true,
+                server_name: outcome.server_name,
+                server_version: outcome.server_version,
+                protocol_version: outcome.protocol_version,
+                latency_ms: outcome.latency_ms,
+                message,
+                tools,
+            })
         }
+        Err(err) => Ok(McpProbeResultDto {
+            ok: false,
+            server_name: None,
+            server_version: None,
+            protocol_version: None,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            tools: Vec::new(),
+            message: err,
+        }),
     }
-    None
+}
+
+/// 根据工具方法名与描述自动推断安全策略建议（采用安全默认原则：未知操作不自动判为只读）。
+pub(crate) fn suggest_tool_safety_policy(tool_name: &str, description: &str) -> &'static str {
+    let lower_name = tool_name.trim().to_ascii_lowercase();
+    let lower_desc = description.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    const CRITICAL_TOKENS: &[&str] = &[
+        "delete", "drop", "destroy", "purge", "truncate", "rollback", "deploy", "restart",
+        "reboot", "shutdown", "kill", "exec", "shell", "bash", "eval", "chmod", "chown", "grant",
+        "revoke", "transfer", "pay", "publish", "offline", "terminate", "wipe", "force",
+    ];
+    if tokens.iter().any(|t| CRITICAL_TOKENS.contains(t))
+        || lower_desc.contains("irreversible")
+        || lower_desc.contains("delete production")
+        || lower_desc.contains("高危")
+        || lower_desc.contains("删除生产")
+    {
+        return "critical_four_eyes";
+    }
+
+    const MUTATING_TOKENS: &[&str] = &[
+        "create", "add", "insert", "update", "edit", "patch", "set", "put", "write", "save",
+        "post", "send", "trigger", "start", "stop", "run", "submit", "approve", "cancel", "bind",
+        "unbind", "sync", "upload", "remove", "modify", "apply", "scale", "reset",
+    ];
+    if tokens.iter().any(|t| MUTATING_TOKENS.contains(t)) {
+        return "mutating_single";
+    }
+
+    const READ_TOKENS: &[&str] = &[
+        "get", "list", "query", "search", "find", "read", "fetch", "show", "describe", "inspect",
+        "status", "health", "ping", "check", "count", "stats", "log", "logs", "trace", "metrics",
+        "diff", "preview", "validate", "preflight", "diagnose", "analyze", "explain", "view",
+        "lookup", "detail", "summary", "audit",
+    ];
+    if tokens.iter().any(|t| READ_TOKENS.contains(t))
+        || lower_desc.contains("read-only")
+        || lower_desc.contains("只读")
+    {
+        return "read_only";
+    }
+
+    "mutating_single"
 }
 
 fn validate_agent_request(req: &UpsertAgentRequest) -> Result<(), AppError> {
@@ -2219,4 +2244,38 @@ async fn validate_agent_model_binding_tx(
     }
 
     Ok(primary_display)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggests_safe_default_policies_for_discovered_mcp_tools() {
+        assert_eq!(
+            suggest_tool_safety_policy("query_k8s_logs", "Fetch pod logs"),
+            "read_only"
+        );
+        assert_eq!(
+            suggest_tool_safety_policy("get_service_status", ""),
+            "read_only"
+        );
+        assert_eq!(
+            suggest_tool_safety_policy("create_draft_rule", "Create a draft"),
+            "mutating_single"
+        );
+        assert_eq!(
+            suggest_tool_safety_policy("delete_production_cluster", "Delete cluster"),
+            "critical_four_eyes"
+        );
+        assert_eq!(
+            suggest_tool_safety_policy("rollback_release", "Rollback deployment"),
+            "critical_four_eyes"
+        );
+        // 未知命名默认按变更单人确认，绝不静默放行
+        assert_eq!(
+            suggest_tool_safety_policy("mystery_op", ""),
+            "mutating_single"
+        );
+    }
 }

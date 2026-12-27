@@ -1,6 +1,7 @@
 mod cloud_config;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use cloud_config::{
     probe_cloud_endpoint, CloudConfigStore, CloudEndpointProbeResult, CloudEndpointProfile,
@@ -9,8 +10,8 @@ use cloud_config::{
 use edge_runtime::EdgeRuntime;
 use serde::Deserialize;
 use shared_protocol::{
-    AuthorizedCodeWorkspace, DependencyHealthItem, DevicePrivacyHygienePolicy, EdgeRevokeResult,
-    LocalDeviceSummary, TunnelRuntimeMetrics,
+    AuthorizedCodeWorkspace, CodingCliCandidate, CodingCliKind, DependencyHealthItem,
+    DevicePrivacyHygienePolicy, EdgeRevokeResult, LocalDeviceSummary, TunnelRuntimeMetrics,
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -220,6 +221,85 @@ async fn edge_list_local_devices(
 }
 
 #[tauri::command]
+async fn edge_discover_coding_clis() -> Result<Vec<CodingCliCandidate>, String> {
+    tokio::task::spawn_blocking(edge_runtime::coding_cli::discover_coding_clis)
+        .await
+        .map_err(|_| "本机 Agent CLI 扫描失败".to_string())
+}
+
+#[tauri::command]
+async fn edge_register_coding_clis(
+    runtime: State<'_, EdgeRuntime>,
+    cloud: State<'_, CloudConfigStore>,
+    expected_profile_id: String,
+    tenant_id: String,
+    kinds: Vec<CodingCliKind>,
+) -> Result<(), String> {
+    let active = cloud.active_profile();
+    if active.id != expected_profile_id {
+        return Err("云环境已切换，请重新扫描".to_string());
+    }
+    let profile_id = active.id.clone();
+    let rt = runtime.inner().clone();
+    let checks = tokio::task::spawn_blocking(move || {
+        let credentials = rt.coding_cli_registration_credentials(&profile_id);
+        let detected = if kinds.is_empty() {
+            Vec::new()
+        } else {
+            edge_runtime::coding_cli::discover_coding_clis()
+        };
+        let selected: Vec<_> = detected
+            .into_iter()
+            .filter(|candidate| kinds.contains(&candidate.kind))
+            .collect();
+        (credentials, selected.len() == kinds.len(), selected)
+    })
+    .await
+    .map_err(|_| "本机注册检查失败".to_string())?;
+    let (credentials, complete, candidates) = checks;
+    if !complete {
+        return Err("所选 CLI 已变化，请重新扫描".to_string());
+    }
+    let (Some(access_token), Some(edge_token)) =
+        credentials.map_err(|_| "无法读取系统钥匙串".to_string())?
+    else {
+        return Err("请先登录并配对本机节点".to_string());
+    };
+    let current = cloud.active_profile();
+    if current.id != active.id || current.api_base_url != active.api_base_url {
+        return Err("云环境已切换，请重新扫描".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "无法创建云端注册客户端".to_string())?;
+    let status = client
+        .put(format!(
+            "{}/api/v1/edge/coding-cli-inventory",
+            active.api_base_url.trim_end_matches('/')
+        ))
+        .bearer_auth(access_token)
+        .header("X-Edge-Token", edge_token)
+        .header("X-Tenant-Id", tenant_id)
+        .json(&candidates)
+        .send()
+        .await
+        .map_err(|_| "无法连接云端完成 CLI 注册".to_string())?
+        .status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(match status.as_u16() {
+            401 => "登录已失效，请重新登录后重试",
+            403 | 404 => "当前账号无权登记此节点，请检查租户、配对及节点归属",
+            _ => "云端拒绝登记，请稍后重试",
+        }
+        .to_string())
+    }
+}
+
+#[tauri::command]
 fn edge_update_device_policy(
     runtime: State<'_, EdgeRuntime>,
     payload: UpdateDevicePolicyPayload,
@@ -392,6 +472,8 @@ pub fn run() {
             edge_authorize_code_dir,
             edge_pick_and_authorize_code_dir,
             edge_run_env_doctor,
+            edge_discover_coding_clis,
+            edge_register_coding_clis,
             edge_set_sleep_inhibitor,
             edge_open_external_url,
         ])

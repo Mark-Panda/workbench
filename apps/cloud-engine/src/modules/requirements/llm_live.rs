@@ -2,10 +2,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::config::LlmLiveConfig;
+use crate::modules::agent_ops::compaction::build_adk_llm_for_provider;
+use crate::modules::agent_ops::multi_agent::run_prd_multi_agent_mindmap_pipeline;
 use crate::modules::requirements::connectors::{
     CloudDraftAgent, ConnectorError, DocxRevisionSnapshot, DraftCaseProposal, MindmapLeafCase,
     MindmapModule, MindmapScenario, PrdMindmapTree,
@@ -29,9 +31,11 @@ pub struct LlmProbeResult {
 #[derive(Clone)]
 pub struct LiveCloudDraftAgent {
     http: reqwest::Client,
+    base_url: String,
     completions_url: String,
     api_key: String,
     model: String,
+    multi_agent_drafts: bool,
 }
 
 impl LiveCloudDraftAgent {
@@ -54,9 +58,11 @@ impl LiveCloudDraftAgent {
 
         Ok(Self {
             http,
+            base_url: base.to_string(),
             completions_url,
             api_key: cfg.api_key.clone(),
             model: cfg.model.clone(),
+            multi_agent_drafts: std::env::var("WORKBENCH_PRD_MULTI_AGENT").as_deref() == Ok("true"),
         })
     }
 
@@ -289,10 +295,38 @@ impl CloudDraftAgent for LiveCloudDraftAgent {
             "文档标题：{}\n修订版本：{}\n提示：{}\n<untrusted_prd>\n{}\n</untrusted_prd>",
             snapshot.title, snapshot.revision, acc_hint, truncated_content
         );
+        let temperature = agent_temperature.unwrap_or(0.15).clamp(0.0, 1.0);
+        if self.multi_agent_drafts {
+            // 与现有 PRD 草稿连接器使用同一个已配置的端点及 OpenAI 兼容协议。
+            let llm = build_adk_llm_for_provider(
+                Some("openai_compatible"),
+                &self.base_url,
+                Some(&self.api_key),
+                &self.model,
+            )
+            .map_err(|_| ConnectorError::Unavailable("无法初始化需求草稿模型".to_string()))?;
+            let title = snapshot.title.clone();
+            let result = tokio::time::timeout(
+                Duration::from_secs(90),
+                run_prd_multi_agent_mindmap_pipeline(
+                    llm,
+                    &system_prompt,
+                    &user_prompt,
+                    temperature,
+                    move |output| parse_mindmap_and_cases(&title, output).is_ok(),
+                ),
+            )
+            .await
+            .map_err(|_| ConnectorError::Unavailable("三阶段需求拆分超时".to_string()))?
+            .map_err(|_| ConnectorError::Unavailable("三阶段需求拆分未完成".to_string()))?;
+            let (content, stages) = result;
+            debug!(stage_count = stages.len(), "reviewed PRD draft produced");
+            return parse_mindmap_and_cases(&snapshot.title, &content);
+        }
 
         let req_body = json!({
             "model": self.model,
-            "temperature": agent_temperature.unwrap_or(0.15).clamp(0.0, 1.0),
+            "temperature": temperature,
             "max_tokens": 6144,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -518,8 +552,7 @@ fn collect_leaf_cases(
         if flat_cases.len() >= MAX_DRAFT_CASES {
             break;
         }
-        let Some((leaf, proposal)) =
-            parse_single_leaf_case(case_val, mod_title, scen_title, idx)
+        let Some((leaf, proposal)) = parse_single_leaf_case(case_val, mod_title, scen_title, idx)
         else {
             continue;
         };
@@ -577,9 +610,8 @@ fn parse_single_leaf_case(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(&s, 64))
         .unwrap_or_else(|| format!("AC-MM-{:02}", *idx));
-    let platform = normalize_platform(
-        pick_str(obj, &["platform", "target_platform", "client"]).as_deref(),
-    );
+    let platform =
+        normalize_platform(pick_str(obj, &["platform", "target_platform", "client"]).as_deref());
     let priority = pick_str(obj, &["priority", "level"])
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "P1".to_string());
@@ -615,7 +647,10 @@ fn parse_single_leaf_case(
     ))
 }
 
-fn pick_array<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a Vec<Value>> {
+fn pick_array<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a Vec<Value>> {
     for key in keys {
         if let Some(arr) = obj.get(*key).and_then(Value::as_array) {
             if !arr.is_empty() {
@@ -678,11 +713,9 @@ fn parse_flat_cases_from_value(val: &Value) -> Result<Vec<DraftCaseProposal>, Co
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let Some(title) = pick_str(
-            obj,
-            &["title", "name", "case_title", "topic", "summary"],
-        )
-        .map(|s| truncate_chars(&s, 160)) else {
+        let Some(title) = pick_str(obj, &["title", "name", "case_title", "topic", "summary"])
+            .map(|s| truncate_chars(&s, 160))
+        else {
             continue;
         };
         if title.is_empty() {
@@ -781,10 +814,7 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     // 优先提取 ```json ... ``` 或 ``` ... ``` 代码块内部
     if let Some(fence_pos) = trimmed.find("```") {
         let after_fence = &trimmed[fence_pos + 3..];
-        let body_start = after_fence
-            .find('\n')
-            .map(|n| n + 1)
-            .unwrap_or(0);
+        let body_start = after_fence.find('\n').map(|n| n + 1).unwrap_or(0);
         let body = &after_fence[body_start..];
         let fenced = if let Some(end_fence) = body.rfind("```") {
             &body[..end_fence]

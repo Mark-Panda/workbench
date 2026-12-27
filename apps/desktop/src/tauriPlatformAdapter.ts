@@ -3,6 +3,8 @@ import type {
   AuthorizedCodeWorkspace,
   CloudEndpointProbeResult,
   CloudEndpointsState,
+  CodingCliCandidate,
+  CodingCliKind,
   DependencyHealthItem,
   DevicePrivacyHygienePolicy,
   EdgeRevokeResult,
@@ -170,6 +172,12 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
       },
     },
     localEdge: {
+      discoverCodingClis(): Promise<CodingCliCandidate[]> {
+        return invoke<CodingCliCandidate[]>("edge_discover_coding_clis");
+      },
+      registerCodingClis(tenantId: string, kinds: CodingCliKind[]): Promise<void> {
+        return invoke<void>("edge_register_coding_clis", { tenantId, kinds, expectedProfileId: currentActiveProfileId });
+      },
       async getRuntimeStatus(): Promise<TunnelRuntimeMetrics> {
         return invoke<TunnelRuntimeMetrics>("edge_get_runtime_status");
       },

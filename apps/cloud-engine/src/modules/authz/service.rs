@@ -115,27 +115,9 @@ impl AuthzService {
                 let scope = TenantScope::with_project(tenant_id.clone(), project_id.to_string());
                 let uid = user.user_id.clone();
                 let pid = project_id.to_string();
-                let tid = tenant_id.clone();
-
                 run_in_tenant_tx(&self.pool, &scope, move |tx| {
                     Box::pin(async move {
-                        let Some(role) =
-                            repo::get_project_member_role(tx, &tid, &pid, &uid).await?
-                        else {
-                            return Err(AppError::NotFound);
-                        };
-                        let overrides =
-                            repo::list_project_user_overrides(tx, &tid, &pid, &uid).await?;
-                        let revision = repo::get_tenant_authz_revision(tx, &tid).await?;
-                        let now = Utc::now();
-                        let actions = compute_effective_actions(role, &overrides, now);
-                        Ok(EffectiveProjectAuthz {
-                            tenant_id: tid,
-                            project_id: pid,
-                            authz_revision: revision,
-                            project_role: Some(role),
-                            actions,
-                        })
+                        Self::authorize_user_in_project_tx(tx, &tenant_id, &pid, &uid).await
                     })
                 })
                 .await
@@ -176,6 +158,32 @@ impl AuthzService {
                 .await
             }
         }
+    }
+
+    /// Re-evaluate permissions for a trusted user ID in the caller's scoped transaction.
+    pub(crate) async fn authorize_user_in_project_tx(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        tenant_id: &str,
+        project_id: &str,
+        user_id: &str,
+    ) -> Result<EffectiveProjectAuthz, AppError> {
+        if repo::get_tenant_role(tx, tenant_id, user_id).await?.is_none() {
+            return Err(AppError::NotFound);
+        }
+        let Some(role) = repo::get_project_member_role(tx, tenant_id, project_id, user_id).await?
+        else {
+            return Err(AppError::NotFound);
+        };
+        let overrides =
+            repo::list_project_user_overrides(tx, tenant_id, project_id, user_id).await?;
+        let authz_revision = repo::get_tenant_authz_revision(tx, tenant_id).await?;
+        Ok(EffectiveProjectAuthz {
+            tenant_id: tenant_id.to_string(),
+            project_id: project_id.to_string(),
+            authz_revision,
+            project_role: Some(role),
+            actions: compute_effective_actions(role, &overrides, Utc::now()),
+        })
     }
 
     /// 列出用户在指定租户下实际拥有项目成员资格的项目列表。

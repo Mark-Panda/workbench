@@ -1,0 +1,16 @@
+services:
+  api-orchestrator:
+    build:
+      target: sandbox-api
+    image: ai-workbench-cloud-engine:sandbox-api
+    environment:
+      WORKBENCH_AGENT_SANDBOX_DOCKER_HOST: ${WORKBENCH_AGENT_SANDBOX_DOCKER_HOST:?set the dedicated Docker host}
+      WORKBENCH_AGENT_SANDBOX_IMAGE: ${WORKBENCH_AGENT_SANDBOX_IMAGE:?set the preloaded image digest}
+      WORKBENCH_AGENT_SANDBOX_TLS_DIR: /run/workbench/sandbox-tls
+    volumes:
+      - type: bind
+        source: ${WORKBENCH_AGENT_SANDBOX_TLS_DIR:?set the client TLS directory}
+        target: /run/workbench/sandbox-tls
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,3 +1,4 @@
+pub mod agent_ops;
 pub mod ai_hub;
 pub mod audit;
 pub mod authz;

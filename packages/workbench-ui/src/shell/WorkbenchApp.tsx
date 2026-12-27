@@ -19,6 +19,7 @@ import {
   BookOpen,
   Plug,
   Brain,
+  Activity,
   Settings,
   Search,
   Cloud,
@@ -44,6 +45,7 @@ import { ModelManagementFeature } from "../features/models/ModelManagementFeatur
 import { DeviceManagementFeature } from "../features/devices/DeviceManagementFeature";
 import { EdgeNodesFeature } from "../features/devices/EdgeNodesFeature";
 import { AgentsFeature } from "../features/ai-hub/AgentsFeature";
+import { AgentTracesFeature } from "../features/ai-hub/AgentTracesFeature";
 import { SkillsFeature } from "../features/ai-hub/SkillsFeature";
 import { McpServersFeature } from "../features/ai-hub/McpServersFeature";
 import { MemoriesFeature } from "../features/memories/MemoriesFeature";
@@ -61,6 +63,7 @@ type NavSection =
   | "skills"
   | "mcp-servers"
   | "memories"
+  | "agent-traces"
   | "model-management"
   | "devices"
   | "edge-nodes"
@@ -88,6 +91,7 @@ export function WorkbenchApp() {
   const [permissions, setPermissions] = useState<MyPermissions | null>(null);
   const [section, setSection] = useState<NavSection>("test-runs");
   const [focusedEdgeAgentId, setFocusedEdgeAgentId] = useState<string | null>(null);
+  const [focusedTraceRunId, setFocusedTraceRunId] = useState<string | null>(null);
   const [inboxCount, setInboxCount] = useState(0);
 
   // Command Palette (Cmd/Ctrl+K)
@@ -360,6 +364,14 @@ export function WorkbenchApp() {
         label: "长期记忆库",
         group: "AI 能力",
         keywords: "memory long term vector bm25 rrf 记忆 经验 规范",
+      });
+    }
+    if (activeProject) {
+      items.push({
+        section: "agent-traces",
+        label: "链路追踪",
+        group: "AI 能力",
+        keywords: "trace span flamegraph mcp approval kv cache loop breaker 链路 追踪 火焰图 审批",
       });
     }
     if (isTenantAdmin) {
@@ -755,6 +767,16 @@ export function WorkbenchApp() {
                       MCP 服务
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setSection("agent-traces")}
+                    className={navBtnClass("agent-traces")}
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Activity className="w-4 h-4" />
+                      链路追踪
+                    </span>
+                  </button>
                 </>
               )}
               <button
@@ -1044,7 +1066,12 @@ export function WorkbenchApp() {
             </form>
           </div>
         ) : section === "model-management" && selectedTenantId && isTenantAdmin ? (
-          <ModelManagementFeature api={api} tenantId={selectedTenantId} projects={projects} />
+          <ModelManagementFeature
+            api={api}
+            tenantId={selectedTenantId}
+            projectId={activeProject?.id ?? null}
+            projects={projects}
+          />
         ) : section === "memories" && selectedTenantId ? (
           <MemoriesFeature
             api={api}
@@ -1117,7 +1144,22 @@ export function WorkbenchApp() {
             }}
           />
         ) : section === "agents" ? (
-          <AgentsFeature api={api} projectId={activeProject.id} />
+          <AgentsFeature
+            api={api}
+            projectId={activeProject.id}
+            onInspectTraceRun={(runId) => {
+              setFocusedTraceRunId(runId);
+              setSection("agent-traces");
+            }}
+          />
+        ) : section === "agent-traces" ? (
+          <AgentTracesFeature
+            api={api}
+            projectId={activeProject.id}
+            currentUserId={account.user.id}
+            initialRunId={focusedTraceRunId}
+            onClearInitialRunId={() => setFocusedTraceRunId(null)}
+          />
         ) : section === "skills" ? (
           <SkillsFeature api={api} projectId={activeProject.id} />
         ) : section === "mcp-servers" ? (
@@ -1157,7 +1199,7 @@ export function WorkbenchApp() {
         ) : section === "delivery" ? (
           <DeliveryFeature api={api} projectId={activeProject.id} />
         ) : (
-          <TestRunsFeature api={api} projectId={activeProject.id} permissions={permissions} />
+          <TestRunsFeature api={api} projectId={activeProject.id} permissions={permissions} currentUserId={account.user.id} />
         )}
       </main>
     </div>

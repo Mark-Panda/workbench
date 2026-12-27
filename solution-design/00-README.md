@@ -26,6 +26,7 @@
 | **12** | [12-user-level-authorization.md](./12-user-level-authorization.md) | **用户级权限与数据可见性**：项目成员、逐用户动作权限、资源隐私、服务端过滤、跨端撤权与验收 | 产品、前端、后端、安全工程师 |
 | **13** | [13-p0-implementation-and-acceptance.md](./13-p0-implementation-and-acceptance.md) | **P0 开工入口**：Web Playwright + 飞书 Base + GitLab 单项目，六个依赖有序的工作项、AC-01～09 验收和本地样例 | 人类工程师、开发 Agent |
 | **14** | [14-task-lifecycle-and-recovery.md](./14-task-lifecycle-and-recovery.md) | **持久化任务生命周期**：排队与总截止、暂停/取消、资源释放、未知动作对账、实时投影与存量迁移 | 云端、前端、测试工程师 |
+| **15** | [15-adk-integration-status.md](./15-adk-integration-status.md) | **ADK 3.1 接入进度**：业务入口、配置、评测契约、实现和验收边界 | 云端、边缘端、测试工程师 |
 
 首期实施制品：[测试 OpenAPI](./contracts/p0-test-runs.openapi.yaml) · [生命周期增量 SQL](./contracts/p0-workflow-lifecycle.sql) · [本地合成验收数据](./contracts/p0-local-scenario.json)。
 

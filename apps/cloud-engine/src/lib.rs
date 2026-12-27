@@ -24,6 +24,7 @@ use crate::infra::clock::{Clock, SystemClock};
 use crate::infra::events::EventBus;
 use crate::infra::mail::MailDelivery;
 use crate::infra::storage::ObjectStorage;
+use crate::modules::agent_ops::service::AgentOpsService;
 use crate::modules::ai_hub::service::AiHubService;
 use crate::modules::authz::service::AuthzService;
 use crate::modules::delivery::service::DeliveryService;
@@ -69,6 +70,7 @@ pub struct AppState {
     pub models: ModelManagementService,
     pub memories: MemoryService,
     pub ai_hub: AiHubService,
+    pub agent_ops: AgentOpsService,
     pub workspace: WorkspaceSummaryService,
     pub test_runs: TestRunService,
     pub feishu_connector_mode: &'static str,
@@ -202,6 +204,12 @@ impl AppState {
         };
         let memories =
             MemoryService::new(pool.clone(), config.clone(), authz.clone(), clock.clone());
+        let feishu_bot = PersonalFeishuBotService::new(
+            pool.clone(),
+            config.clone(),
+            authz.clone(),
+            clock.clone(),
+        );
         let device_agent = DeviceAgentService::new(
             pool.clone(),
             config.clone(),
@@ -211,17 +219,17 @@ impl AppState {
             clock.clone(),
             device_planner,
         )
-        .with_memories(memories.clone());
-        let feishu_bot = PersonalFeishuBotService::new(
-            pool.clone(),
-            config.clone(),
-            authz.clone(),
-            clock.clone(),
-        );
+        .with_memories(memories.clone())
+        .with_feishu_bot(feishu_bot.clone());
         let models =
             ModelManagementService::new(pool.clone(), config.clone(), authz.clone(), clock.clone());
         let ai_hub = AiHubService::new(pool.clone(), config.clone(), authz.clone(), clock.clone())
             .with_memories(memories.clone());
+        let agent_ops =
+            AgentOpsService::new(pool.clone(), config.clone(), authz.clone(), clock.clone())
+                .with_memories(memories.clone())
+                .with_feishu_bot(feishu_bot.clone());
+        feishu_bot.set_approval_handler(Arc::new(agent_ops.clone()));
         let workspace = WorkspaceSummaryService::new(pool.clone(), authz.clone());
         let test_runs = TestRunService::new(
             pool.clone(),
@@ -249,6 +257,7 @@ impl AppState {
             models,
             memories,
             ai_hub,
+            agent_ops,
             workspace,
             test_runs,
             feishu_connector_mode: "custom",
@@ -280,6 +289,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .merge(modules::models::http::routes())
         .merge(modules::memories::http::routes())
         .merge(modules::ai_hub::http::routes())
+        .merge(modules::agent_ops::http::routes())
         .merge(modules::workspace::http::routes())
         .merge(modules::test_runs::http::routes());
 

@@ -1,0 +1,19 @@
+services:
+  api-orchestrator:
+    build:
+      target: sandbox-api
+      args:
+        CLOUD_ENGINE_FEATURES: local-script-sandbox
+    image: ai-workbench-cloud-engine:sandbox-local
+    environment:
+      WORKBENCH_AGENT_SANDBOX_MODE: local_docker
+      WORKBENCH_AGENT_SANDBOX_IMAGE: ${WORKBENCH_AGENT_SANDBOX_IMAGE:?set the local sandbox image ID}
+    group_add:
+      - "${WORKBENCH_LOCAL_DOCKER_GID:-0}"
+    volumes:
+      - type: bind
+        source: ${WORKBENCH_LOCAL_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /run/workbench/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false

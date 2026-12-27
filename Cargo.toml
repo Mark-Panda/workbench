@@ -15,6 +15,36 @@ rust-version = "1.101.0"
 license = "PROPRIETARY"
 
 [workspace.dependencies]
+adk-rust = { version = "3.1", default-features = false, features = [
+    "agents",
+    "models",
+    "openai",
+    "deepseek",
+    "anthropic",
+    "gemini",
+    "ollama",
+    "openrouter",
+    "decisions",
+    "tools",
+    "mcp-http",
+    "runner",
+    "sessions",
+    "guardrail",
+    "graph",
+    "graph-time-travel",
+    "graph-node-cache",
+    "eval",
+    "realtime",
+    "gemini-live",
+    "openai-realtime",
+    "realtime-recovery",
+    "skills",
+    "skills-progressive-disclosure",
+    "telemetry",
+    "telemetry-otlp",
+    "sandbox",
+    "acp",
+] }
 aes-gcm = "0.11"
 anyhow = "1.0"
 argon2 = "0.6"
@@ -37,6 +67,7 @@ jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 rand = "0.10"
 redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "cookies", "stream", "rustls"] }
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
@@ -53,3 +84,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ulid = "3.0"
 uuid = { version = "1.30", features = ["v4", "serde"] }
 webrtc = "0.17"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

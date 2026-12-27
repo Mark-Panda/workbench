@@ -12,12 +12,15 @@ import {
   CheckCircle2,
   Search,
   Smartphone,
+  Activity,
+  Wrench,
 } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
 import { badgeClass, formatDateTime } from "../../lib/labels";
 import { DeviceAgentDrawer } from "../devices/DeviceAgentDrawer";
 import type {
   AgentItem,
+  AgentRunTraceDetail,
   DebugRunAgentResponse,
   HubModelCatalog,
   McpServerItem,
@@ -28,6 +31,7 @@ import type {
 interface AgentsFeatureProps {
   api: WorkbenchApiClient;
   projectId: string;
+  onInspectTraceRun?: (runId: string) => void;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -66,7 +70,7 @@ function emptyForm(): UpsertAgentPayload {
   };
 }
 
-export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
+export function AgentsFeature({ api, projectId, onInspectTraceRun }: AgentsFeatureProps) {
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [mcps, setMcps] = useState<McpServerItem[]>([]);
@@ -87,10 +91,12 @@ export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [form, setForm] = useState<UpsertAgentPayload>(emptyForm);
 
-  // Studio right-pane dry-run debug state
+  // Studio right-pane debug state (Dry-Run vs Real MCP Tool Execution with Trace)
   const [debugMessage, setDebugMessage] = useState("请分析接口出现 502 时的第一步排查建议。");
+  const [studioRunMode, setStudioRunMode] = useState<"dry_run" | "live_mcp">("dry_run");
   const [debugBusy, setDebugBusy] = useState(false);
   const [debugResult, setDebugResult] = useState<DebugRunAgentResponse | null>(null);
+  const [liveTraceResult, setLiveTraceResult] = useState<AgentRunTraceDetail | null>(null);
   const [driveAgentId, setDriveAgentId] = useState<string | null>(null);
 
   const loadAll = useCallback(
@@ -130,6 +136,7 @@ export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
     setStudioOpen(false);
     setEditingAgentId(null);
     setDebugResult(null);
+    setLiveTraceResult(null);
     void loadAll(controller.signal);
     return () => controller.abort();
   }, [loadAll]);
@@ -222,13 +229,27 @@ export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
     setDebugBusy(true);
     setFeedback(null);
     try {
-      const res = await api.debugRunAgent(projectId, editingAgentId, {
-        message: debugMessage.trim(),
-        draft_system_prompt: form.system_prompt,
-        draft_bound_skill_ids: form.bound_skill_ids,
-        draft_bound_mcp_ids: form.bound_mcp_ids,
-      });
-      setDebugResult(res);
+      if (studioRunMode === "live_mcp") {
+        setLiveTraceResult(null);
+        const detail = await api.startAgentRun(projectId, editingAgentId, {
+          message: debugMessage.trim(),
+          execution_mode: "live",
+          visibility_scope: "private",
+          draft_system_prompt: form.system_prompt,
+          draft_bound_skill_ids: form.bound_skill_ids,
+          draft_bound_mcp_ids: form.bound_mcp_ids,
+        });
+        setLiveTraceResult(detail);
+      } else {
+        setLiveTraceResult(null);
+        const res = await api.debugRunAgent(projectId, editingAgentId, {
+          message: debugMessage.trim(),
+          draft_system_prompt: form.system_prompt,
+          draft_bound_skill_ids: form.bound_skill_ids,
+          draft_bound_mcp_ids: form.bound_mcp_ids,
+        });
+        setDebugResult(res);
+      }
     } catch (err) {
       setFeedback({
         kind: "err",
@@ -587,24 +608,51 @@ export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
             </div>
           </form>
 
-          {/* 右栏：Studio 在线沙箱调试 */}
+          {/* 右栏：Studio 在线调试（支持 Dry-Run 预演 & 真实 MCP 工具调用写入 Trace） */}
           <div className="xl:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
                 <Play className="w-4 h-4 text-blue-600" />
-                沙箱调试预览（Dry-Run）
+                Studio 调试与真实 MCP 试跑
               </h3>
-              <span
-                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeClass("amber")}`}
-              >
-                只读预演模式
-              </span>
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setStudioRunMode("dry_run")}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    studioRunMode === "dry_run"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Dry-Run 预演
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStudioRunMode("live_mcp")}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    studioRunMode === "live_mcp"
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  真实 MCP + Trace
+                </button>
+              </div>
             </div>
 
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 flex items-start gap-2">
+            <div
+              className={`rounded-lg border p-3 text-xs flex items-start gap-2 ${
+                studioRunMode === "live_mcp"
+                  ? "border-blue-200 bg-blue-50 text-blue-900"
+                  : "border-amber-200 bg-amber-50 text-amber-900"
+              }`}
+            >
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                调试支持直接预览当前未保存草稿的提示词、SKILL 注入与 MCP 工具安全分级，绝不向外部生产系统发起写操作。
+                {studioRunMode === "live_mcp"
+                  ? "真实 MCP 模式会向已绑定的 MCP 服务发起 tools/list 与只读 tools/call，写操作按策略挂起等待审批，并全程记录 Span 火焰图。"
+                  : "Dry-Run 模式仅预览提示词、长期记忆召回、SKILL 注入与 MCP 安全分级，绝不向外部系统发起写操作。"}
               </span>
             </div>
 
@@ -623,16 +671,99 @@ export function AgentsFeature({ api, projectId }: AgentsFeatureProps) {
               <button
                 type="submit"
                 disabled={debugBusy || !editingAgentId}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-white disabled:opacity-50 ${
+                  studioRunMode === "live_mcp"
+                    ? "bg-blue-600 hover:bg-blue-700"
+                    : "bg-slate-900 hover:bg-slate-800"
+                }`}
               >
                 <Play className="w-3.5 h-3.5" />
                 {debugBusy
-                  ? "云端推理与策略预检中..."
+                  ? studioRunMode === "live_mcp"
+                    ? "云端推理与真实 MCP 工具执行中..."
+                    : "云端推理与策略预检中..."
                   : editingAgentId
-                    ? "执行沙箱调试"
+                    ? studioRunMode === "live_mcp"
+                      ? "启动真实 MCP 工具运行（记录 Trace）"
+                      : "执行沙箱调试"
                     : "请先在左侧保存后再调试"}
               </button>
             </form>
+
+            {liveTraceResult && (
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium ${badgeClass(
+                        liveTraceResult.run.status === "completed"
+                          ? "emerald"
+                          : liveTraceResult.run.status === "waiting_approval"
+                            ? "amber"
+                            : "rose",
+                      )}`}
+                    >
+                      <Wrench className="w-3 h-3" />
+                      {liveTraceResult.run.status === "waiting_approval"
+                        ? "已挂起等待 MCP 审批"
+                        : liveTraceResult.run.status === "completed"
+                          ? "真实 MCP 运行完成"
+                          : liveTraceResult.run.status}
+                    </span>
+                    <span className="text-slate-600">
+                      MCP 调用 {liveTraceResult.run.tool_call_count} 次 ·{" "}
+                      {liveTraceResult.run.token_usage.total_tokens} tok
+                    </span>
+                  </div>
+                  {onInspectTraceRun && (
+                    <button
+                      type="button"
+                      onClick={() => onInspectTraceRun(liveTraceResult.run.id)}
+                      className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100"
+                    >
+                      <Activity className="w-3 h-3" />
+                      查看完整火焰图与审批 →
+                    </button>
+                  )}
+                </div>
+
+                {liveTraceResult.run.final_response && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
+                    {liveTraceResult.run.final_response}
+                  </div>
+                )}
+
+                {liveTraceResult.approvals.some((a) => a.status === "pending") && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                    检测到受控高危 MCP 工具调用正在等待审批，请点击上方「查看完整火焰图与审批」完成核对放行或拒绝。
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-slate-600">
+                    已记录 Span 链路（{liveTraceResult.spans.length} 条）
+                  </div>
+                  <div className="space-y-1 max-h-44 overflow-y-auto">
+                    {liveTraceResult.spans.map((sp) => (
+                      <div
+                        key={sp.id}
+                        className="flex items-center justify-between gap-2 rounded border border-slate-200 px-2.5 py-1 text-[11px]"
+                      >
+                        <span className="truncate text-slate-700">
+                          <span className="font-mono text-[10px] text-slate-400 mr-1.5">
+                            [{sp.span_kind}]
+                          </span>
+                          {sp.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-slate-500">
+                          {sp.duration_ms} ms
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {debugResult && (
               <div className="space-y-3 pt-2 border-t border-slate-100">

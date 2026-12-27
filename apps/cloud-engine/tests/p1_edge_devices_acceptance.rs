@@ -88,6 +88,110 @@ async fn p1_edge_device_inventory_reconcile_enrollment_and_transfer() {
     let agent1_id = tok1["data"]["agent_id"].as_str().unwrap().to_string();
     let edge_token1 = tok1["data"]["token"].as_str().unwrap().to_string();
 
+    let cli_inventory = json!([{"kind": "codex", "acp_entrypoint_detected": true}]);
+    let cli_put = |token: &str, tenant: &str| {
+        client
+            .put(format!("{base}/api/v1/edge/coding-cli-inventory"))
+            .bearer_auth(token)
+            .header("X-Tenant-Id", tenant)
+            .header("X-Edge-Token", &edge_token1)
+    };
+    let wrong_owner = cli_put(&token_b, LocalScenarioIds::TENANT_PILOT)
+        .json(&cli_inventory)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_owner.status(), StatusCode::NOT_FOUND);
+    let outside = login_bearer(&client, &base, LocalScenarioIds::EMAIL_OUTSIDE_QA).await;
+    let wrong_tenant = cli_put(&outside, LocalScenarioIds::TENANT_OTHER)
+        .json(&cli_inventory)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_tenant.status(), StatusCode::NOT_FOUND);
+    let injected_path = cli_put(&token_a, LocalScenarioIds::TENANT_PILOT)
+        .json(&json!([{"kind": "codex", "acp_entrypoint_detected": true, "path": "/tmp/codex"}]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(injected_path.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    for _ in 0..2 {
+        let response = cli_put(&token_a, LocalScenarioIds::TENANT_PILOT)
+            .json(&cli_inventory)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
+
+    let read_edge = |token: &str| {
+        client
+            .get(format!("{base}/api/v1/edge/agents"))
+            .bearer_auth(token)
+            .header("X-Tenant-Id", LocalScenarioIds::TENANT_PILOT)
+    };
+    let owned: Value = read_edge(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registered = owned["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == agent1_id)
+        .unwrap();
+    assert_eq!(registered["coding_cli_inventory"], cli_inventory);
+    let other: Value = read_edge(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!other.to_string().contains(&agent1_id));
+    let cleared = cli_put(&token_a, LocalScenarioIds::TENANT_PILOT)
+        .json(&json!([]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+    let cleared: Value = read_edge(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registered = cleared["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == agent1_id)
+        .unwrap();
+    assert_eq!(registered["coding_cli_inventory"], json!([]));
+
+    let wasm_request = |token: &str| {
+        client
+            .post(format!("{base}/api/v1/device-agent/wasm-assertions"))
+            .bearer_auth(token)
+            .header("X-Project-Id", LocalScenarioIds::PROJECT_WEB_PILOT)
+            .json(&json!({"module_b64": "AGFzbQEAAAA=", "document": {"ok": true}}))
+    };
+    let not_member = wasm_request(&outside).send().await.unwrap();
+    assert_eq!(not_member.status(), StatusCode::NOT_FOUND);
+    let wasm = wasm_request(&token_a).send().await.unwrap();
+    assert_eq!(wasm.status(), StatusCode::OK);
+    let no_start: Value = wasm.json().await.unwrap();
+    assert_eq!(no_start["data"]["outcome"], "execution_error");
+
     let tok2: Value = client
         .post(format!("{base}/api/v1/edge/tokens"))
         .bearer_auth(&token_a)
@@ -337,6 +441,41 @@ async fn p1_edge_device_inventory_reconcile_enrollment_and_transfer() {
     assert_eq!(transferred["data"]["id"], dev_id);
     assert_eq!(transferred["data"]["edge_agent_id"], agent2_id);
     assert_eq!(transferred["data"]["binding_generation"], 2);
+
+    let restored = cli_put(&token_a, LocalScenarioIds::TENANT_PILOT)
+        .json(&cli_inventory)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), StatusCode::NO_CONTENT);
+    let revoked = client
+        .delete(format!("{base}/api/v1/edge/agents/{agent1_id}"))
+        .bearer_auth(&token_a)
+        .header("X-Tenant-Id", LocalScenarioIds::TENANT_PILOT)
+        .send()
+        .await
+        .unwrap();
+    assert!(revoked.status().is_success());
+    let after_revoke = cli_put(&token_a, LocalScenarioIds::TENANT_PILOT)
+        .json(&cli_inventory)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::NOT_FOUND);
+    let visible: Value = read_edge(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let revoked = visible["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == agent1_id)
+        .unwrap();
+    assert_eq!(revoked["coding_cli_inventory"], json!([]));
 
     // 清理本测试临时数据
     let _ = sqlx::query("DELETE FROM devices WHERE id = $1")

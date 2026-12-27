@@ -31,12 +31,15 @@ COPY crates ./crates
 COPY apps ./apps
 COPY migrations ./migrations
 
+ARG CLOUD_ENGINE_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
-    cargo build --release -p cloud-engine --bin cloud-engine \
+    cargo build --release -p cloud-engine --bin cloud-engine --features "$CLOUD_ENGINE_FEATURES" \
     && cp /workspace/target/release/cloud-engine /usr/local/bin/cloud-engine
 
+# 轻量运行时镜像：剥离 Chromium / Node.js / npm（从 ~1.17GB 瘦身至 ~135MB），
+# 真机与本机浏览器执行统一走边缘节点（AI Workbench 桌面端 / edge-daemon）。
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 
@@ -46,21 +49,13 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debia
        ca-certificates \
        curl \
        libssl3 \
-       nodejs \
-       npm \
-       chromium \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -m -u 10001 workbench
 
 COPY --from=builder /usr/local/bin/cloud-engine /usr/local/bin/cloud-engine
 COPY migrations /app/migrations
-COPY mcp-servers/playwright-web-mcp/package.json mcp-servers/playwright-web-mcp/run-case.mjs /app/mcp-servers/playwright-web-mcp/
+RUN chown -R workbench:workbench /app
 
-RUN cd /app/mcp-servers/playwright-web-mcp \
-    && npm install --omit=dev --registry=https://registry.npmmirror.com \
-    && useradd -r -m -u 10001 workbench \
-    && chown -R workbench:workbench /app
-
-ENV CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 ENV RUST_LOG=cloud_engine=info,tower_http=info
 
 USER workbench
@@ -68,3 +63,10 @@ EXPOSE 18080 18081
 
 ENTRYPOINT ["/usr/local/bin/cloud-engine"]
 CMD ["serve", "--role", "api-orchestrator"]
+
+# Optional API image: only the client binary, with no Docker daemon or mounted socket.
+FROM docker:28.5.2-cli AS docker-client
+FROM runtime AS sandbox-api
+COPY --from=docker-client /usr/local/bin/docker /usr/local/bin/docker
+
+FROM runtime AS default

@@ -11,6 +11,10 @@ pub struct BotPreferences {
     pub completed: bool,
     #[serde(default)]
     pub milestones: bool,
+    #[serde(default = "default_true")]
+    pub test_reports: bool,
+    #[serde(default = "default_true")]
+    pub approvals: bool,
 }
 
 fn default_true() -> bool {
@@ -24,6 +28,8 @@ impl Default for BotPreferences {
             failed: true,
             completed: false,
             milestones: false,
+            test_reports: true,
+            approvals: true,
         }
     }
 }

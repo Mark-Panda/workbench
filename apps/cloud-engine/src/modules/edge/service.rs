@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use shared_protocol::TunnelControlEvent;
+use shared_protocol::{CodingCliCandidate, TunnelControlEvent};
 use sqlx::PgPool;
 
 use crate::error::AppError;
@@ -44,6 +44,7 @@ pub struct EdgeAgentSummaryDto {
     pub status: String,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    pub coding_cli_inventory: sqlx::types::Json<Vec<CodingCliCandidate>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,7 +90,11 @@ impl EdgeAgentService {
                 let rows: Vec<EdgeAgentSummaryDto> = if is_tenant_admin {
                     sqlx::query_as(
                         "SELECT id, project_id, owner_user_id, visibility_scope, agent_mode,
-                                hostname, os_type, app_version, status, last_seen_at, created_at
+                                hostname, os_type, app_version, status, last_seen_at, created_at,
+                                CASE WHEN owner_user_id = $2 AND status <> 'revoked'
+                                     AND EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2)
+                                     AND (project_id IS NULL OR public.auth_resolve_user_project_tenant($2, project_id) = $1)
+                                     THEN coding_cli_inventory ELSE '[]'::jsonb END AS coding_cli_inventory
                          FROM edge_agents
                          WHERE tenant_id = $1
                            AND (owner_user_id = $2 OR visibility_scope = 'tenant')
@@ -103,7 +108,11 @@ impl EdgeAgentService {
                 } else {
                     sqlx::query_as(
                         "SELECT id, project_id, owner_user_id, visibility_scope, agent_mode,
-                                hostname, os_type, app_version, status, last_seen_at, created_at
+                                hostname, os_type, app_version, status, last_seen_at, created_at,
+                                CASE WHEN status <> 'revoked'
+                                     AND EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2)
+                                     AND (project_id IS NULL OR public.auth_resolve_user_project_tenant($2, project_id) = $1)
+                                     THEN coding_cli_inventory ELSE '[]'::jsonb END AS coding_cli_inventory
                          FROM edge_agents
                          WHERE tenant_id = $1 AND owner_user_id = $2
                          ORDER BY created_at DESC
@@ -224,6 +233,52 @@ impl EdgeAgentService {
             token: raw_token,
             visibility_scope: vis,
         })
+    }
+
+    pub async fn replace_coding_cli_inventory(
+        &self,
+        actor: &ActorContext,
+        tenant_id: &str,
+        edge_token: &str,
+        candidates: Vec<CodingCliCandidate>,
+    ) -> Result<(), AppError> {
+        let user = actor
+            .as_user()
+            .ok_or_else(|| AppError::Forbidden("user identity required".into()))?;
+        let tenant = self
+            .authz
+            .authorize_tenant(actor, tenant_id)
+            .await?
+            .tenant_id;
+        let uid = user.user_id.clone();
+        let kinds: std::collections::HashSet<_> =
+            candidates.iter().map(|candidate| candidate.kind).collect();
+        if kinds.len() != candidates.len() || candidates.len() > 4 {
+            return Err(AppError::BadRequest(
+                "CLI 注册列表包含重复项或超出数量".into(),
+            ));
+        }
+        let hash = sha256_hex(edge_token);
+        let scope = TenantScope::tenant_only(tenant.clone());
+        run_in_tenant_tx(&self.pool, &scope, move |tx| Box::pin(async move {
+            let id: Option<String> = sqlx::query_scalar(
+                "UPDATE edge_agents SET coding_cli_inventory = $4
+                 WHERE tenant_id = $1 AND owner_user_id = $2 AND token_hash = $3
+                   AND agent_mode = 'desktop_gui' AND status <> 'revoked'
+                   AND EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2)
+                   AND (project_id IS NULL OR public.auth_resolve_user_project_tenant($2, project_id) = $1)
+                 RETURNING id",
+            )
+            .bind(&tenant).bind(&uid).bind(&hash).bind(sqlx::types::Json(&candidates))
+            .fetch_optional(&mut **tx).await?;
+            let id = id.ok_or(AppError::NotFound)?;
+            append_audit_log(tx, NewAuditEntry {
+                tenant_id: &tenant, project_id: None, actor_id: &uid, actor_type: "user",
+                action: "edge.coding_cli_inventory.replaced", target_type: "edge_agent",
+                target_id: &id, detail: json!({"registered_count": candidates.len()}), client_ip: None,
+            }).await?;
+            Ok(())
+        })).await
     }
 
     pub async fn revoke_agent(

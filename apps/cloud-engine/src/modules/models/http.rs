@@ -11,8 +11,8 @@ use crate::modules::identity::domain::ActorContext;
 use crate::modules::identity::http::request_id_from_headers;
 use crate::modules::models::service::{
     CreateModelRequest, CreateProviderRequest, DiscoverProviderModelsDto, HubModelCatalogDto,
-    LlmCheckDto, LlmModelDto, LlmProviderDto, LlmRoutingDto, PatchModelRequest,
-    PatchProviderRequest, RotateCredentialRequest, UpdateRoutingRequest,
+    LlmCheckDto, LlmModelDto, LlmProviderDto, LlmRoutingDto, ModelBenchmarkResult,
+    PatchModelRequest, PatchProviderRequest, RotateCredentialRequest, UpdateRoutingRequest,
 };
 use crate::AppState;
 
@@ -47,9 +47,49 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/governance/llm-models/{id}", patch(patch_model))
         .route("/governance/llm-models/{id}/check", post(check_model))
+        .route(
+            "/governance/llm-models/{id}/benchmark",
+            get(latest_model_benchmark).post(run_model_benchmark),
+        )
         .route("/governance/llm-checks/{check_id}", get(get_check))
         .route("/governance/llm-routing", get(get_routing).put(put_routing))
         .route("/hub/models", get(list_hub_models))
+}
+
+async fn run_model_benchmark(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ApiSuccess<ModelBenchmarkResult>>, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let tenant = require_tenant_header(&headers)?;
+    let project = require_project_header(&headers)?;
+    let result = state
+        .models
+        .run_model_benchmark(&actor, &tenant, &project, &id)
+        .await?;
+    Ok(Json(ApiSuccess::ok(
+        request_id_from_headers(&headers),
+        result,
+    )))
+}
+
+async fn latest_model_benchmark(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ApiSuccess<Option<ModelBenchmarkResult>>>, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let tenant = require_tenant_header(&headers)?;
+    let project = require_project_header(&headers)?;
+    let result = state
+        .models
+        .latest_model_benchmark(&actor, &tenant, &project, &id)
+        .await?;
+    Ok(Json(ApiSuccess::ok(
+        request_id_from_headers(&headers),
+        result,
+    )))
 }
 
 async fn authenticate_actor(

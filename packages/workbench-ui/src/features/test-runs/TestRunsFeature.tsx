@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Play,
   Pause,
@@ -15,9 +15,25 @@ import {
   XCircle,
   Bot,
   FileCheck2,
+  FileText,
   ZoomIn,
   X,
   Globe,
+  Search,
+  ChevronRight,
+  ChevronLeft,
+  ArrowLeft,
+  ExternalLink,
+  Layers,
+  ListChecks,
+  Clock,
+  FolderOpen,
+  Download,
+  UserCheck,
+  KeyRound,
+  Code2,
+  Cpu,
+  Bell,
 } from "lucide-react";
 import { ApiClientError, generateIdempotencyKey, type WorkbenchApiClient } from "../../lib/apiClient";
 import {
@@ -30,23 +46,106 @@ import { subscribeRunProgressStream } from "../../lib/sseClient";
 import type {
   ActiveStep,
   DeviceAgentRun,
+  DeviceTestCaseItem,
   FrozenItemReport,
   MyPermissions,
+  PrdDocumentSummary,
   ReviewedCaseListItem,
   RunReport,
   RunSummary,
 } from "../../lib/types";
 import { usePlatformAdapter } from "../../platform/PlatformContext";
+import { DeviceDiagnosisPanel } from "./DeviceDiagnosisPanel";
+import { WasmAssertionPanel } from "./WasmAssertionPanel";
 
 interface TestRunsFeatureProps {
   api: WorkbenchApiClient;
   projectId: string;
   permissions: MyPermissions | null;
+  currentUserId: string;
 }
 
 type StreamState = "idle" | "connected" | "reconnecting" | "revoked";
-type ReportTab = "agent" | "web";
+type TopViewMode = "hierarchy" | "web";
 type ItemFilter = "all" | "passed" | "failed";
+type ReqOutcomeFilter = "all" | "passed" | "failed" | "untested";
+type CaseOutcomeFilter = "all" | "passed" | "failed" | "untested";
+
+const STANDALONE_REQ_ID = "__standalone_cases__";
+
+interface HierarchyCaseNode {
+  caseKey: string;
+  testCaseId: string | null;
+  title: string;
+  acceptanceId: string | null;
+  platform: string;
+  modulePath: string | null;
+  reviewStatus: string | null;
+  feishuRecordUrl: string | null;
+  preconditions: string | null;
+  stepsSpec: unknown;
+  runs: DeviceAgentRun[];
+  latestRun: DeviceAgentRun | null;
+  passedCount: number;
+  partialCount: number;
+  failedCount: number;
+  runningCount: number;
+}
+
+interface HierarchyRequirementNode {
+  id: string;
+  isStandalone: boolean;
+  title: string;
+  status: string;
+  sourceRevision: string | null;
+  feishuDocUrl: string | null;
+  updatedAt: string;
+  cases: HierarchyCaseNode[];
+  totalCases: number;
+  testedCases: number;
+  totalRuns: number;
+  passedRuns: number;
+  partialRuns: number;
+  failedRuns: number;
+  runningRuns: number;
+  latestRunAt: string | null;
+}
+
+function buildFeishuDocLink(prd: PrdDocumentSummary): string | null {
+  if (prd.feishu_doc_url && prd.feishu_doc_url.startsWith("http")) {
+    return prd.feishu_doc_url;
+  }
+  if (prd.source_uri?.startsWith("feishu://docx/")) {
+    const token = prd.source_uri.slice("feishu://docx/".length).split("?")[0];
+    if (token) return `https://feishu.cn/docx/${token}`;
+  }
+  return null;
+}
+
+function summarizeSteps(stepsSpec: unknown): string[] {
+  if (!stepsSpec) return [];
+  if (Array.isArray(stepsSpec)) {
+    return stepsSpec.map((item, idx) => {
+      if (typeof item === "string") return `${idx + 1}. ${item}`;
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        const action = String(rec.detail ?? rec.action ?? rec.step ?? `步骤 ${idx + 1}`);
+        const assertion = rec.assertion ?? rec.expected;
+        return assertion
+          ? `${idx + 1}. ${action} → 预期：${String(assertion)}`
+          : `${idx + 1}. ${action}`;
+      }
+      return `${idx + 1}. ${String(item)}`;
+    });
+  }
+  if (typeof stepsSpec === "object") {
+    const rec = stepsSpec as Record<string, unknown>;
+    if (Array.isArray(rec.steps)) return summarizeSteps(rec.steps);
+    if (typeof rec.assertion === "string") return [`1. 断言：${rec.assertion}`];
+    if (typeof rec.goal === "string") return [rec.goal];
+  }
+  return [];
+}
 
 function describeFrozenSteps(steps: unknown): {
   targetUrl?: string;
@@ -95,33 +194,204 @@ function classifyAgentRunOutcome(run: DeviceAgentRun): {
   if (run.status === "running") {
     return { kind: "running", label: "运行中", detailLabel: "执行中", tone: "blue" };
   }
-  if (run.status !== "completed") {
+  if (run.acceptance_outcome === "failed") {
     return { kind: "failed", label: "未通过", detailLabel: "验收未通过", tone: "rose" };
   }
-  const v = run.verdict ?? "";
-  if (/未完全达成|未达成|未通过|失败|部分通过/.test(v)) {
+  if (run.acceptance_outcome !== "passed" || run.status !== "completed") {
     return {
       kind: "partial",
-      label: "部分通过",
-      detailLabel: "部分通过（含未达成项）",
+      label: "未判定",
+      detailLabel: "缺少可核验的终态结论或证据",
       tone: "amber",
     };
   }
   return { kind: "passed", label: "通过", detailLabel: "验收通过", tone: "emerald" };
 }
 
-export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeatureProps) {
-  const adapter = usePlatformAdapter();
-  const [activeTab, setActiveTab] = useState<ReportTab>("agent");
+function formatPlatformLabel(platform: string): string {
+  switch (platform) {
+    case "android":
+      return "Android 真机";
+    case "harmony":
+      return "HarmonyOS 真机";
+    case "ios":
+      return "iOS 真机";
+    case "desktop_macos":
+      return "macOS 宿主机";
+    case "desktop_windows":
+      return "Windows 宿主机";
+    case "web":
+      return "Web 浏览器";
+    default:
+      return platform || "跨端";
+  }
+}
 
-  // --- Cloud Agent Device / PC Runs ---
+function buildCaseNodeFromRuns(
+  meta: {
+    caseKey: string;
+    testCaseId: string | null;
+    title: string;
+    acceptanceId: string | null;
+    platform: string;
+    modulePath: string | null;
+    reviewStatus: string | null;
+    feishuRecordUrl: string | null;
+    preconditions: string | null;
+    stepsSpec: unknown;
+  },
+  runs: DeviceAgentRun[],
+): HierarchyCaseNode {
+  const sorted = [...runs].sort(
+    (a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime(),
+  );
+  let passedCount = 0;
+  let partialCount = 0;
+  let failedCount = 0;
+  let runningCount = 0;
+  for (const r of sorted) {
+    const k = classifyAgentRunOutcome(r).kind;
+    if (k === "passed") passedCount += 1;
+    else if (k === "partial") partialCount += 1;
+    else if (k === "running") runningCount += 1;
+    else failedCount += 1;
+  }
+  return {
+    ...meta,
+    runs: sorted,
+    latestRun: sorted[0] ?? null,
+    passedCount,
+    partialCount,
+    failedCount,
+    runningCount,
+  };
+}
+
+function finalizeRequirementNode(
+  base: {
+    id: string;
+    isStandalone: boolean;
+    title: string;
+    status: string;
+    sourceRevision: string | null;
+    feishuDocUrl: string | null;
+    updatedAt: string;
+  },
+  cases: HierarchyCaseNode[],
+): HierarchyRequirementNode {
+  let totalRuns = 0;
+  let passedRuns = 0;
+  let partialRuns = 0;
+  let failedRuns = 0;
+  let runningRuns = 0;
+  let testedCases = 0;
+  let latestRunAt: string | null = null;
+
+  for (const c of cases) {
+    if (c.runs.length > 0) testedCases += 1;
+    totalRuns += c.runs.length;
+    passedRuns += c.passedCount;
+    partialRuns += c.partialCount;
+    failedRuns += c.failedCount;
+    runningRuns += c.runningCount;
+    if (c.latestRun) {
+      if (
+        !latestRunAt ||
+        new Date(c.latestRun.started_at).getTime() > new Date(latestRunAt).getTime()
+      ) {
+        latestRunAt = c.latestRun.started_at;
+      }
+    }
+  }
+
+  return {
+    ...base,
+    cases,
+    totalCases: cases.length,
+    testedCases,
+    totalRuns,
+    passedRuns,
+    partialRuns,
+    failedRuns,
+    runningRuns,
+    latestRunAt,
+  };
+}
+
+export function TestRunsFeature({ api, projectId, permissions, currentUserId }: TestRunsFeatureProps) {
+  const adapter = usePlatformAdapter();
+  const [topView, setTopView] = useState<TopViewMode>("hierarchy");
+
+  // --- Hierarchy Data Sources: Requirements -> Cases -> Agent Runs ---
+  const [prds, setPrds] = useState<PrdDocumentSummary[]>([]);
+  const [deviceCases, setDeviceCases] = useState<DeviceTestCaseItem[]>([]);
   const [agentRuns, setAgentRuns] = useState<DeviceAgentRun[]>([]);
+  const [loadingHierarchy, setLoadingHierarchy] = useState(true);
+
+  // Level-1: Requirements list search, filter & pagination
+  const [reqSearch, setReqSearch] = useState("");
+  const [reqFilter, setReqFilter] = useState<ReqOutcomeFilter>("all");
+  const [reqPage, setReqPage] = useState(1);
+  const [reqPageSize, setReqPageSize] = useState(6);
+
+  // Level-2: Selected requirement -> Cases list search, filter & pagination
+  const [selectedReqId, setSelectedReqId] = useState<string | null>(null);
+  const [caseSearch, setCaseSearch] = useState("");
+  const [caseFilter, setCaseFilter] = useState<CaseOutcomeFilter>("all");
+  const [casePage, setCasePage] = useState(1);
+  const [casePageSize, setCasePageSize] = useState(8);
+
+  // Level-3: Selected case -> Reports list & active report detail
+  const [selectedCaseKey, setSelectedCaseKey] = useState<string | null>(null);
   const [selectedAgentRunId, setSelectedAgentRunId] = useState<string | null>(null);
   const [agentRunDetail, setAgentRunDetail] = useState<DeviceAgentRun | null>(null);
-  const [loadingAgentRuns, setLoadingAgentRuns] = useState(true);
+  const [loadingAgentDetail, setLoadingAgentDetail] = useState(false);
   const [agentStepFilter, setAgentStepFilter] = useState<ItemFilter>("all");
   const [agentArtUrls, setAgentArtUrls] = useState<Record<string, string>>({});
   const agentArtUrlsRef = useRef<Record<string, string>>({});
+  const [downloadingProof, setDownloadingProof] = useState<string | null>(null);
+  const [expandedIoSteps, setExpandedIoSteps] = useState<Record<string, boolean>>({});
+  const [showAllStepIo, setShowAllStepIo] = useState(false);
+
+  function triggerBlobDownload(blob: Blob, fileName: string) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  async function handleExportEvidence(runId: string, format: "json" | "md") {
+    const key = `export:${format}`;
+    setDownloadingProof(key);
+    try {
+      const { blob, fileName } = await api.downloadDeviceAgentEvidenceExport(
+        projectId,
+        runId,
+        format,
+      );
+      triggerBlobDownload(blob, fileName);
+    } catch (err) {
+      setListError(err instanceof ApiClientError ? err.message : "导出证明文件失败");
+    } finally {
+      setDownloadingProof(null);
+    }
+  }
+
+  async function handleDownloadProofFile(runId: string, artifactId: string, fileName: string) {
+    setDownloadingProof(artifactId);
+    try {
+      const blob = await api.downloadDeviceAgentArtifactBlob(projectId, runId, artifactId);
+      triggerBlobDownload(blob, fileName || `${artifactId}.json`);
+    } catch (err) {
+      setListError(err instanceof ApiClientError ? err.message : "下载归档证明文件失败");
+    } finally {
+      setDownloadingProof(null);
+    }
+  }
 
   // --- Deterministic Web Regression Runs ---
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -173,24 +443,22 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
     setAgentArtUrls({});
   }, []);
 
-  const loadAgentRuns = useCallback(
+  const loadHierarchySources = useCallback(
     async (signal?: AbortSignal) => {
-      setLoadingAgentRuns(true);
+      setLoadingHierarchy(true);
       try {
-        const list = await api.listDeviceAgentRuns(projectId, signal);
+        const [prdList, caseList, runList] = await Promise.all([
+          api.listPrdDocuments(projectId, signal).catch(() => [] as PrdDocumentSummary[]),
+          api.listDeviceTestCases(projectId, signal).catch(() => [] as DeviceTestCaseItem[]),
+          api.listDeviceAgentRuns(projectId, signal).catch(() => [] as DeviceAgentRun[]),
+        ]);
         if (!signal?.aborted) {
-          setAgentRuns(list);
-          setSelectedAgentRunId((prev) =>
-            prev && list.some((r) => r.id === prev) ? prev : (list[0]?.id ?? null),
-          );
-          if (list.length === 0) {
-            setActiveTab("web");
-          }
+          setPrds(prdList);
+          setDeviceCases(caseList);
+          setAgentRuns(runList);
         }
-      } catch {
-        // ignore if unavailable
       } finally {
-        if (!signal?.aborted) setLoadingAgentRuns(false);
+        if (!signal?.aborted) setLoadingHierarchy(false);
       }
     },
     [api, projectId],
@@ -235,18 +503,24 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
 
   useEffect(() => {
     const controller = new AbortController();
-    setRuns([]);
+    setPrds([]);
+    setDeviceCases([]);
     setAgentRuns([]);
-    setSelectedRunId(null);
+    setRuns([]);
+    setSelectedReqId(null);
+    setSelectedCaseKey(null);
     setSelectedAgentRunId(null);
     setAgentRunDetail(null);
+    setSelectedRunId(null);
     setDetailRun(null);
     setReport(null);
+    setReqPage(1);
+    setCasePage(1);
     clearEvidenceUrls();
     clearAgentArtUrls();
 
     void Promise.all([
-      loadAgentRuns(controller.signal),
+      loadHierarchySources(controller.signal),
       loadRuns(null, false, controller.signal),
     ]);
     return () => {
@@ -254,21 +528,344 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
       clearEvidenceUrls();
       clearAgentArtUrls();
     };
-  }, [projectId, loadAgentRuns, loadRuns, clearEvidenceUrls, clearAgentArtUrls]);
+  }, [projectId, loadHierarchySources, loadRuns, clearEvidenceUrls, clearAgentArtUrls]);
+
+  // Build canonical 3-level tree: Requirement -> Test Cases -> Reports
+  const requirementNodes = useMemo<HierarchyRequirementNode[]>(() => {
+    const caseToPrdId = new Map<string, string>();
+    for (const prd of prds) {
+      for (const c of prd.cases) {
+        caseToPrdId.set(c.test_case_id, prd.prd_document_id);
+      }
+    }
+    for (const dc of deviceCases) {
+      if (dc.prd_id) {
+        caseToPrdId.set(dc.id, dc.prd_id);
+      }
+    }
+
+    const runsByCaseId = new Map<string, DeviceAgentRun[]>();
+    const prdOrphanRuns = new Map<string, DeviceAgentRun[]>();
+    const adHocRuns: DeviceAgentRun[] = [];
+
+    for (const run of agentRuns) {
+      const cid = run.test_case_id ?? null;
+      const inferredPrdId = run.prd_document_id ?? (cid ? (caseToPrdId.get(cid) ?? null) : null);
+
+      if (cid) {
+        const list = runsByCaseId.get(cid) ?? [];
+        list.push(run);
+        runsByCaseId.set(cid, list);
+      } else if (inferredPrdId) {
+        const list = prdOrphanRuns.get(inferredPrdId) ?? [];
+        list.push(run);
+        prdOrphanRuns.set(inferredPrdId, list);
+      } else {
+        adHocRuns.push(run);
+      }
+    }
+
+    const deviceCaseMap = new Map<string, DeviceTestCaseItem>();
+    for (const dc of deviceCases) {
+      deviceCaseMap.set(dc.id, dc);
+    }
+
+    const claimedCaseIds = new Set<string>();
+    const nodes: HierarchyRequirementNode[] = [];
+
+    // 1) Each visible PRD requirement
+    for (const prd of prds) {
+      const caseNodes: HierarchyCaseNode[] = [];
+      const seenInPrd = new Set<string>();
+
+      for (const c of prd.cases) {
+        seenInPrd.add(c.test_case_id);
+        claimedCaseIds.add(c.test_case_id);
+        const dc = deviceCaseMap.get(c.test_case_id);
+        const matchedRuns = runsByCaseId.get(c.test_case_id) ?? [];
+        caseNodes.push(
+          buildCaseNodeFromRuns(
+            {
+              caseKey: `case:${c.test_case_id}`,
+              testCaseId: c.test_case_id,
+              title: c.title,
+              acceptanceId: c.acceptance_id ?? null,
+              platform: c.platform ?? dc?.platform ?? "web",
+              modulePath: c.module_path ?? null,
+              reviewStatus: c.review_status,
+              feishuRecordUrl: c.feishu_record_url ?? null,
+              preconditions: c.preconditions ?? dc?.preconditions ?? null,
+              stepsSpec: c.steps_spec ?? dc?.steps_spec ?? null,
+            },
+            matchedRuns,
+          ),
+        );
+      }
+
+      // Include historical runs whose prd_document_id matches this PRD but test_case_id was replaced on re-split
+      const legacyCaseBuckets = new Map<string, { title: string; runs: DeviceAgentRun[] }>();
+      for (const run of agentRuns) {
+        if (run.prd_document_id !== prd.prd_document_id) continue;
+        if (run.test_case_id && seenInPrd.has(run.test_case_id)) continue;
+        if (run.test_case_id) {
+          claimedCaseIds.add(run.test_case_id);
+          const prev = legacyCaseBuckets.get(run.test_case_id) ?? {
+            title: run.test_case_title ?? `历史用例 ${run.test_case_id}`,
+            runs: [],
+          };
+          prev.runs.push(run);
+          legacyCaseBuckets.set(run.test_case_id, prev);
+        }
+      }
+      for (const [legacyId, bucket] of legacyCaseBuckets.entries()) {
+        caseNodes.push(
+          buildCaseNodeFromRuns(
+            {
+              caseKey: `legacy:${prd.prd_document_id}:${legacyId}`,
+              testCaseId: legacyId,
+              title: `${bucket.title}（历史修订）`,
+              acceptanceId: null,
+              platform: "web",
+              modulePath: "历史拆分修订",
+              reviewStatus: "archived",
+              feishuRecordUrl: null,
+              preconditions: null,
+              stepsSpec: null,
+            },
+            bucket.runs,
+          ),
+        );
+      }
+
+      const orphans = prdOrphanRuns.get(prd.prd_document_id) ?? [];
+      if (orphans.length > 0) {
+        caseNodes.push(
+          buildCaseNodeFromRuns(
+            {
+              caseKey: `prd_adhoc:${prd.prd_document_id}`,
+              testCaseId: null,
+              title: "需求级自由实测记录（未绑定单条用例）",
+              acceptanceId: null,
+              platform: "web",
+              modulePath: null,
+              reviewStatus: null,
+              feishuRecordUrl: null,
+              preconditions: null,
+              stepsSpec: null,
+            },
+            orphans,
+          ),
+        );
+      }
+
+      // Sort cases: ones with reports first, then by acceptance_id/title
+      caseNodes.sort((a, b) => {
+        if (b.runs.length !== a.runs.length) return b.runs.length - a.runs.length;
+        return (a.acceptanceId ?? a.title).localeCompare(b.acceptanceId ?? b.title, "zh-CN");
+      });
+
+      nodes.push(
+        finalizeRequirementNode(
+          {
+            id: prd.prd_document_id,
+            isStandalone: false,
+            title: prd.title,
+            status: prd.status,
+            sourceRevision: prd.source_revision,
+            feishuDocUrl: buildFeishuDocLink(prd),
+            updatedAt: prd.updated_at,
+          },
+          caseNodes,
+        ),
+      );
+    }
+
+    // 2) Standalone test cases (not linked to any PRD) + ad-hoc runs
+    const standaloneCases: HierarchyCaseNode[] = [];
+    for (const dc of deviceCases) {
+      if (claimedCaseIds.has(dc.id) || dc.prd_id) continue;
+      claimedCaseIds.add(dc.id);
+      standaloneCases.push(
+        buildCaseNodeFromRuns(
+          {
+            caseKey: `case:${dc.id}`,
+            testCaseId: dc.id,
+            title: dc.title,
+            acceptanceId: null,
+            platform: dc.platform,
+            modulePath: dc.tags.length > 0 ? dc.tags.join(" / ") : "独立测试用例",
+            reviewStatus: "active",
+            feishuRecordUrl: null,
+            preconditions: dc.preconditions,
+            stepsSpec: dc.steps_spec,
+          },
+          runsByCaseId.get(dc.id) ?? [],
+        ),
+      );
+    }
+
+    // Runs referencing a test_case_id that wasn't in prds or deviceCases
+    for (const [cid, rlist] of runsByCaseId.entries()) {
+      if (claimedCaseIds.has(cid)) continue;
+      const sample = rlist[0];
+      standaloneCases.push(
+        buildCaseNodeFromRuns(
+          {
+            caseKey: `case:${cid}`,
+            testCaseId: cid,
+            title: sample?.test_case_title ?? `用例 ${cid}`,
+            acceptanceId: null,
+            platform: "android",
+            modulePath: "专项用例",
+            reviewStatus: null,
+            feishuRecordUrl: null,
+            preconditions: null,
+            stepsSpec: null,
+          },
+          rlist,
+        ),
+      );
+    }
+
+    if (adHocRuns.length > 0) {
+      standaloneCases.push(
+        buildCaseNodeFromRuns(
+          {
+            caseKey: "adhoc:direct",
+            testCaseId: null,
+            title: "云端 Agent 自由探索与专项验证（未关联用例）",
+            acceptanceId: null,
+            platform: "desktop_macos",
+            modulePath: "自由实测",
+            reviewStatus: null,
+            feishuRecordUrl: null,
+            preconditions: null,
+            stepsSpec: null,
+          },
+          adHocRuns,
+        ),
+      );
+    }
+
+    standaloneCases.sort((a, b) => {
+      const ta = a.latestRun ? new Date(a.latestRun.started_at).getTime() : 0;
+      const tb = b.latestRun ? new Date(b.latestRun.started_at).getTime() : 0;
+      if (tb !== ta) return tb - ta;
+      return b.runs.length - a.runs.length;
+    });
+
+    if (standaloneCases.length > 0) {
+      nodes.push(
+        finalizeRequirementNode(
+          {
+            id: STANDALONE_REQ_ID,
+            isStandalone: true,
+            title: "独立测试用例与专项实测（未绑定需求）",
+            status: "standalone",
+            sourceRevision: null,
+            feishuDocUrl: null,
+            updatedAt: standaloneCases[0]?.latestRun?.started_at ?? new Date().toISOString(),
+          },
+          standaloneCases,
+        ),
+      );
+    }
+
+    return nodes;
+  }, [prds, deviceCases, agentRuns]);
+
+  // Level-1 filtering & pagination
+  const filteredReqNodes = useMemo(() => {
+    const kw = reqSearch.trim().toLowerCase();
+    return requirementNodes.filter((req) => {
+      if (reqFilter === "passed" && req.passedRuns === 0) return false;
+      if (reqFilter === "failed" && req.failedRuns + req.partialRuns === 0) return false;
+      if (reqFilter === "untested" && req.totalRuns > 0) return false;
+      if (!kw) return true;
+      if (req.title.toLowerCase().includes(kw)) return true;
+      return req.cases.some(
+        (c) =>
+          c.title.toLowerCase().includes(kw) ||
+          (c.acceptanceId ?? "").toLowerCase().includes(kw),
+      );
+    });
+  }, [requirementNodes, reqSearch, reqFilter]);
+
+  const reqTotalPages = Math.max(1, Math.ceil(filteredReqNodes.length / reqPageSize));
+  const safeReqPage = Math.min(reqPage, reqTotalPages);
+  const pagedReqNodes = useMemo(() => {
+    const start = (safeReqPage - 1) * reqPageSize;
+    return filteredReqNodes.slice(start, start + reqPageSize);
+  }, [filteredReqNodes, safeReqPage, reqPageSize]);
+
+  const activeReqNode = useMemo(
+    () => (selectedReqId ? (requirementNodes.find((r) => r.id === selectedReqId) ?? null) : null),
+    [requirementNodes, selectedReqId],
+  );
+
+  // Level-2 filtering & pagination
+  const filteredCaseNodes = useMemo(() => {
+    if (!activeReqNode) return [];
+    const kw = caseSearch.trim().toLowerCase();
+    return activeReqNode.cases.filter((c) => {
+      if (caseFilter === "passed" && c.passedCount === 0) return false;
+      if (caseFilter === "failed" && c.failedCount + c.partialCount === 0) return false;
+      if (caseFilter === "untested" && c.runs.length > 0) return false;
+      if (!kw) return true;
+      return (
+        c.title.toLowerCase().includes(kw) ||
+        (c.acceptanceId ?? "").toLowerCase().includes(kw) ||
+        (c.modulePath ?? "").toLowerCase().includes(kw) ||
+        c.platform.toLowerCase().includes(kw)
+      );
+    });
+  }, [activeReqNode, caseSearch, caseFilter]);
+
+  const caseTotalPages = Math.max(1, Math.ceil(filteredCaseNodes.length / casePageSize));
+  const safeCasePage = Math.min(casePage, caseTotalPages);
+  const pagedCaseNodes = useMemo(() => {
+    const start = (safeCasePage - 1) * casePageSize;
+    return filteredCaseNodes.slice(start, start + casePageSize);
+  }, [filteredCaseNodes, safeCasePage, casePageSize]);
+
+  const activeCaseNode = useMemo(
+    () =>
+      activeReqNode && selectedCaseKey
+        ? (activeReqNode.cases.find((c) => c.caseKey === selectedCaseKey) ?? null)
+        : null,
+    [activeReqNode, selectedCaseKey],
+  );
+
+  // Auto-select latest report when entering Level 3
+  useEffect(() => {
+    if (!activeCaseNode) {
+      setSelectedAgentRunId(null);
+      return;
+    }
+    setSelectedAgentRunId((prev) =>
+      prev && activeCaseNode.runs.some((r) => r.id === prev)
+        ? prev
+        : (activeCaseNode.runs[0]?.id ?? null),
+    );
+    setAgentStepFilter("all");
+  }, [activeCaseNode]);
 
   // Load selected Cloud Agent Run detail + auto-fetch its proof screenshots
   useEffect(() => {
     if (!selectedAgentRunId) {
       setAgentRunDetail(null);
+      setLoadingAgentDetail(false);
       return;
     }
     const controller = new AbortController();
     clearAgentArtUrls();
+    setLoadingAgentDetail(true);
     void (async () => {
       try {
         const detail = await api.getDeviceAgentRun(projectId, selectedAgentRunId, controller.signal);
         if (controller.signal.aborted) return;
         setAgentRunDetail(detail);
+        setLoadingAgentDetail(false);
 
         const artIds: string[] = [];
         for (const st of detail.steps ?? []) {
@@ -278,11 +875,7 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         await Promise.all(
           artIds.map(async (aid) => {
             try {
-              const url = await api.fetchDeviceAgentArtifactBlobUrl(
-                projectId,
-                detail.id,
-                aid,
-              );
+              const url = await api.fetchDeviceAgentArtifactBlobUrl(projectId, detail.id, aid);
               if (!controller.signal.aborted) {
                 agentArtUrlsRef.current[aid] = url;
                 setAgentArtUrls({ ...agentArtUrlsRef.current });
@@ -295,7 +888,7 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
           }),
         );
       } catch {
-        // ignore transient error
+        if (!controller.signal.aborted) setLoadingAgentDetail(false);
       }
     })();
     return () => {
@@ -306,7 +899,7 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
   const [resyncNonce, setResyncNonce] = useState(0);
 
   useEffect(() => {
-    if (!selectedRunId) {
+    if (topView !== "web" || !selectedRunId) {
       setDetailRun(null);
       setDetailEtag(null);
       setActiveSteps([]);
@@ -332,7 +925,6 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         setActiveSteps(matrix.active_steps);
         setReport(rep);
 
-        // 自动预加载该报告中所有图片证据，让业务证明截图直接可见
         if (canDownloadEvidence) {
           const imgIds = new Set<string>();
           for (const ev of rep.evidence) {
@@ -415,7 +1007,7 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
       controller.abort();
       if (unsubscribeStream) unsubscribeStream();
     };
-  }, [adapter, api, projectId, selectedRunId, resyncNonce, clearEvidenceUrls, canDownloadEvidence]);
+  }, [adapter, api, projectId, topView, selectedRunId, resyncNonce, clearEvidenceUrls, canDownloadEvidence]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -461,7 +1053,7 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         idemKey,
       );
       setShowCreate(false);
-      setActiveTab("web");
+      setTopView("web");
       await loadRuns(null, false);
       setSelectedRunId(data.test_run_id);
     } catch (err) {
@@ -507,6 +1099,20 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
     }
   }
 
+  function enterRequirement(reqId: string) {
+    setSelectedReqId(reqId);
+    setSelectedCaseKey(null);
+    setSelectedAgentRunId(null);
+    setCaseSearch("");
+    setCaseFilter("all");
+    setCasePage(1);
+  }
+
+  function enterCase(caseKey: string) {
+    setSelectedCaseKey(caseKey);
+    setAgentStepFilter("all");
+  }
+
   const canPauseAction =
     detailRun !== null &&
     detailRun.allowed_actions.includes("test.run.pause") &&
@@ -540,20 +1146,27 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         ? agentFailSteps
         : agentSteps;
 
+  const totalAgentPassed = agentRuns.filter((r) => classifyAgentRunOutcome(r).kind === "passed").length;
+  const totalAgentFailed = agentRuns.filter((r) => {
+    const k = classifyAgentRunOutcome(r).kind;
+    return k === "failed" || k === "partial";
+  }).length;
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      {/* 顶部标题与全局操作 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold text-slate-900">测试运行与报告中心</h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            完整呈现业务测试场景、通过与失败项具体明细、断言判定依据，以及可直接核验的实拍证据截图。
+            按「需求 → 测试用例 → 测试用例报告」三级结构逐层钻取，查看业务内容、成败明细与实拍证明截图。
           </p>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => {
-              void loadAgentRuns();
+              void loadHierarchySources();
               void loadRuns(null, false);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
@@ -574,32 +1187,50 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         </div>
       </div>
 
-      {/* 双视图切换 Tab */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
-        <button
-          type="button"
-          onClick={() => setActiveTab("agent")}
-          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-            activeTab === "agent"
-              ? "bg-blue-600 text-white shadow-xs"
-              : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
-          }`}
-        >
-          <Bot className="w-4 h-4" />
-          云端 Agent 真机 / PC 实测报告（{agentRuns.length}）
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("web")}
-          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-            activeTab === "web"
-              ? "bg-blue-600 text-white shadow-xs"
-              : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
-          }`}
-        >
-          <Globe className="w-4 h-4" />
-          确定性 Web 回归报告（{runs.length}）
-        </button>
+      {canRun && <WasmAssertionPanel key={`${currentUserId}:${projectId}`} api={api} projectId={projectId} />}
+
+      {/* 顶层模式切换 Tab */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setTopView("hierarchy")}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              topView === "hierarchy"
+                ? "bg-blue-600 text-white shadow-xs"
+                : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+            需求 → 用例 → 实测报告（{requirementNodes.length} 组 · {agentRuns.length} 份报告）
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopView("web")}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              topView === "web"
+                ? "bg-blue-600 text-white shadow-xs"
+                : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            <Globe className="w-4 h-4" />
+            确定性 Web 回归流水线（{runs.length}）
+          </button>
+        </div>
+
+        {topView === "hierarchy" && (
+          <div className="flex items-center gap-3 text-xs text-slate-500">
+            <span>
+              需求数：<strong className="text-slate-800">{prds.length}</strong>
+            </span>
+            <span>
+              通过报告：<strong className="text-emerald-700">{totalAgentPassed}</strong>
+            </span>
+            <span>
+              未通过／未判定：<strong className="text-rose-700">{totalAgentFailed}</strong>
+            </span>
+          </div>
+        )}
       </div>
 
       {listError && (
@@ -611,6 +1242,7 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         </div>
       )}
 
+      {/* 发起 Web 回归运行抽屉表单 */}
       {showCreate && (
         <form
           onSubmit={handleCreateRun}
@@ -726,215 +1358,381 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
         </form>
       )}
 
-      {/* ================= TAB 1: 云端 Agent 真机 / PC 实测报告 ================= */}
-      {activeTab === "agent" ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-100 text-xs font-semibold text-slate-600">
-              云端 Agent 实测记录（{agentRuns.length}）
-            </div>
-            {loadingAgentRuns && agentRuns.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">正在加载实测报告...</div>
-            ) : agentRuns.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">
-                暂无云端 Agent 驱动记录，请从「Agent 智能体」或「设备管理」发起实测。
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100 max-h-[760px] overflow-y-auto">
-                {agentRuns.map((r) => {
-                  const isSelected = r.id === selectedAgentRunId;
-                  const oc = classifyAgentRunOutcome(r);
-                  return (
+      {/* ================= VIEW 1: 三级钻取（需求 -> 测试用例 -> 用例报告） ================= */}
+      {topView === "hierarchy" ? (
+        <div className="space-y-4">
+          {/* 面包屑导航栏 */}
+          <nav
+            aria-label="报告层级导航"
+            className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-2.5 text-xs"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedReqId(null);
+                setSelectedCaseKey(null);
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                !activeReqNode
+                  ? "bg-blue-600 text-white"
+                  : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+              }`}
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              1. 需求列表
+            </button>
+            {activeReqNode && (
+              <>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                <button
+                  type="button"
+                  onClick={() => setSelectedCaseKey(null)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium max-w-[280px] truncate transition ${
+                    !activeCaseNode
+                      ? "bg-blue-600 text-white"
+                      : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                  }`}
+                  title={activeReqNode.title}
+                >
+                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">2. {activeReqNode.title}</span>
+                </button>
+              </>
+            )}
+            {activeCaseNode && (
+              <>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                <span
+                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2 py-1 font-medium text-white max-w-[320px] truncate"
+                  title={activeCaseNode.title}
+                >
+                  <ListChecks className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">3. {activeCaseNode.title}（报告）</span>
+                </span>
+              </>
+            )}
+          </nav>
+
+          {/* ---------- LEVEL 1: 需求列表（分页展示） ---------- */}
+          {!activeReqNode ? (
+            <div className="space-y-4">
+              {/* 搜索与筛选工具栏 */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={reqSearch}
+                    onChange={(e) => {
+                      setReqSearch(e.target.value);
+                      setReqPage(1);
+                    }}
+                    placeholder="搜索需求标题、验收编号或测试用例名..."
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {(
+                    [
+                      { k: "all", label: `全部 (${requirementNodes.length})` },
+                      {
+                        k: "passed",
+                        label: `有通过报告 (${requirementNodes.filter((r) => r.passedRuns > 0).length})`,
+                      },
+                      {
+                        k: "failed",
+                        label: `含未通过／未判定 (${requirementNodes.filter((r) => r.failedRuns + r.partialRuns > 0).length})`,
+                      },
+                      {
+                        k: "untested",
+                        label: `待测试 (${requirementNodes.filter((r) => r.totalRuns === 0).length})`,
+                      },
+                    ] as const
+                  ).map((f) => (
                     <button
-                      key={r.id}
+                      key={f.k}
                       type="button"
                       onClick={() => {
-                        setSelectedAgentRunId(r.id);
-                        setAgentStepFilter("all");
+                        setReqFilter(f.k);
+                        setReqPage(1);
                       }}
-                      className={`w-full text-left px-4 py-3.5 space-y-1.5 transition ${
-                        isSelected ? "bg-blue-50/70" : "hover:bg-slate-50"
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                        reqFilter === f.k
+                          ? "bg-blue-50 text-blue-700 border border-blue-200"
+                          : "text-slate-600 hover:bg-slate-100 border border-transparent"
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-semibold text-slate-900 line-clamp-2">
-                          {r.test_case_title ?? r.goal}
-                        </span>
-                        <span
-                          className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeClass(
-                            oc.tone,
-                          )}`}
-                        >
-                          {oc.kind === "passed" ? (
-                            <CheckCircle2 className="w-3 h-3" />
-                          ) : oc.kind === "partial" ? (
-                            <AlertTriangle className="w-3 h-3" />
-                          ) : (
-                            <XCircle className="w-3 h-3" />
-                          )}
-                          {oc.label}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                        {r.agent_name && (
-                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-indigo-700">
-                            {r.agent_name}
-                          </span>
-                        )}
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
-                          {r.mode === "realtime_stream" ? "Skydive 混合/实时流" : "图片 + 控件树"}
-                        </span>
-                        <span className="ml-auto text-slate-400">
-                          {formatDateTime(r.started_at)}
-                        </span>
-                      </div>
+                      {f.label}
                     </button>
-                  );
-                })}
+                  ))}
+                </div>
               </div>
-            )}
-          </div>
 
-          <div className="lg:col-span-8 space-y-4">
-            {agentRunDetail ? (
-              <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
-                {/* 报告头部与结论卡 */}
-                <div className="space-y-3 border-b border-slate-100 pb-4">
-                  {(() => {
-                    const detailOc = classifyAgentRunOutcome(agentRunDetail);
-                    return (
-                      <>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-base font-semibold text-slate-900">
-                            {agentRunDetail.test_case_title ?? "云端 Agent 自主实测报告"}
-                          </h3>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badgeClass(
-                              detailOc.tone,
-                            )}`}
-                          >
-                            {detailOc.kind === "passed" ? (
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                            ) : detailOc.kind === "partial" ? (
-                              <AlertTriangle className="w-3.5 h-3.5" />
-                            ) : (
-                              <XCircle className="w-3.5 h-3.5" />
-                            )}
-                            {detailOc.detailLabel}
-                          </span>
-                          {agentRunDetail.agent_name && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs text-indigo-800">
-                              <Bot className="w-3 h-3" />
-                              执行 Agent：{agentRunDetail.agent_name}
-                            </span>
-                          )}
-                          <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-800">
-                            {agentRunDetail.mode === "realtime_stream"
-                              ? agentSteps.some((s) => s.ui_nodes_count > 0)
-                                ? "Skydive 混合流 + 原生控件树"
-                                : "Skydive 实时流"
-                              : "图片 + 原生控件树"}
-                          </span>
-                        </div>
-
-                        {/* 业务内容摘要 */}
-                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5 text-xs">
-                          <div className="font-semibold text-slate-800 flex items-center gap-1.5">
-                            <FileCheck2 className="w-3.5 h-3.5 text-blue-600" />
-                            具体测试业务内容与验收步骤
-                          </div>
-                          <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
-                            {agentRunDetail.goal}
-                          </p>
-                        </div>
-
-                        {/* 最终通过/失败证明结论 */}
-                        {agentRunDetail.verdict && (
-                          <div
-                            className={`rounded-lg border p-3.5 text-xs space-y-1 ${
-                              detailOc.kind === "passed"
-                                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
-                                : detailOc.kind === "partial"
-                                  ? "border-amber-200 bg-amber-50 text-amber-900"
-                                  : "border-rose-200 bg-rose-50 text-rose-900"
-                            }`}
-                          >
-                            <div className="font-semibold">
-                              {detailOc.kind === "passed"
-                                ? "✅ 通过结论与核验证明"
-                                : detailOc.kind === "partial"
-                                  ? "⚠️ 部分通过（含未达成项与核验证明）"
-                                  : "❌ 失败原因与阻断定位"}
+              {loadingHierarchy && requirementNodes.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+                  正在加载需求与测试报告层级...
+                </div>
+              ) : filteredReqNodes.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center space-y-2">
+                  <p className="text-sm font-medium text-slate-700">暂无匹配的需求或测试报告</p>
+                  <p className="text-xs text-slate-500">
+                    请先在「飞书需求与用例」导入需求并拆分用例，或从「设备管理 / Agent 智能体」发起实测。
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {pagedReqNodes.map((req) => {
+                      const hasFail = req.failedRuns + req.partialRuns > 0;
+                      const allPass = req.totalRuns > 0 && !hasFail && req.runningRuns === 0;
+                      return (
+                        <div
+                          key={req.id}
+                          onClick={() => enterRequirement(req.id)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              enterRequirement(req.id);
+                            }
+                          }}
+                          className="group rounded-xl border border-slate-200 bg-white p-5 space-y-3.5 text-left transition hover:border-blue-300 hover:shadow-sm cursor-pointer"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeClass(
+                                    req.isStandalone
+                                      ? "neutral"
+                                      : req.status === "approved"
+                                        ? "emerald"
+                                        : "amber",
+                                  )}`}
+                                >
+                                  {req.isStandalone
+                                    ? "独立用例集"
+                                    : req.status === "approved"
+                                      ? "已批准基线需求"
+                                      : "需求草稿"}
+                                </span>
+                                {req.sourceRevision && (
+                                  <span className="text-[11px] font-mono text-slate-400">
+                                    {req.sourceRevision}
+                                  </span>
+                                )}
+                                {req.feishuDocUrl && (
+                                  <a
+                                    href={req.feishuDocUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="inline-flex items-center gap-0.5 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] text-blue-700 hover:bg-blue-100"
+                                  >
+                                    飞书原稿
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                              </div>
+                              <h3 className="text-sm font-semibold text-slate-900 group-hover:text-blue-700 line-clamp-2">
+                                {req.title}
+                              </h3>
                             </div>
-                            <p className="leading-relaxed">{agentRunDetail.verdict}</p>
+                            <span
+                              className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badgeClass(
+                                req.runningRuns > 0
+                                  ? "blue"
+                                  : allPass
+                                    ? "emerald"
+                                    : hasFail
+                                      ? "amber"
+                                      : "neutral",
+                              )}`}
+                            >
+                              {req.runningRuns > 0
+                                ? `执行中 (${req.runningRuns})`
+                                : allPass
+                                  ? "全部通过"
+                                  : hasFail
+                                    ? "含未通过／未判定"
+                                    : "待测试"}
+                            </span>
                           </div>
-                        )}
-                      </>
-                    );
-                  })()}
 
-                  {/* 量化指标栏 */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
-                    <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
-                      <div className="text-[11px] text-slate-500">总执行步数</div>
-                      <div className="text-base font-semibold text-slate-900 mt-0.5">
-                        {agentSteps.length}
-                      </div>
+                          {/* 需求维度统计条 */}
+                          <div className="grid grid-cols-4 gap-2 text-center">
+                            <div className="rounded-lg bg-slate-50 border border-slate-100 py-2">
+                              <div className="text-[10px] text-slate-500">用例覆盖</div>
+                              <div className="text-xs font-semibold text-slate-900 mt-0.5">
+                                {req.testedCases} / {req.totalCases}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-blue-50/60 border border-blue-100 py-2">
+                              <div className="text-[10px] text-blue-700">报告总数</div>
+                              <div className="text-xs font-semibold text-blue-800 mt-0.5">
+                                {req.totalRuns}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-emerald-50/60 border border-emerald-100 py-2">
+                              <div className="text-[10px] text-emerald-700">通过</div>
+                              <div className="text-xs font-semibold text-emerald-700 mt-0.5">
+                                {req.passedRuns}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-rose-50/60 border border-rose-100 py-2">
+                              <div className="text-[10px] text-rose-700">失败/部分</div>
+                              <div className="text-xs font-semibold text-rose-700 mt-0.5">
+                                {req.failedRuns + req.partialRuns}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-100">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3 text-slate-400" />
+                              {req.latestRunAt
+                                ? `最近实测：${formatDateTime(req.latestRunAt)}`
+                                : `更新于：${formatDateTime(req.updatedAt)}`}
+                            </span>
+                            <span className="inline-flex items-center gap-1 font-medium text-blue-600 group-hover:translate-x-0.5 transition">
+                              进入测试用例（{req.totalCases}）
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Level-1 需求列表分页器 */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
+                    <div className="flex items-center gap-2">
+                      <span>
+                        共 <strong className="text-slate-900">{filteredReqNodes.length}</strong>{" "}
+                        条需求 · 第{" "}
+                        <strong className="text-slate-900">
+                          {safeReqPage} / {reqTotalPages}
+                        </strong>{" "}
+                        页
+                      </span>
+                      <select
+                        aria-label="每页显示需求数量"
+                        value={reqPageSize}
+                        onChange={(e) => {
+                          setReqPageSize(Number(e.target.value));
+                          setReqPage(1);
+                        }}
+                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs"
+                      >
+                        <option value={6}>每页 6 条</option>
+                        <option value={10}>每页 10 条</option>
+                        <option value={20}>每页 20 条</option>
+                      </select>
                     </div>
-                    <div className="rounded-lg border border-emerald-100 bg-emerald-50/60 p-2.5">
-                      <div className="text-[11px] text-emerald-700">成功执行步骤</div>
-                      <div className="text-base font-semibold text-emerald-700 mt-0.5">
-                        {agentOkSteps.length}
-                      </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeReqPage <= 1}
+                        onClick={() => setReqPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        上一页
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeReqPage >= reqTotalPages}
+                        onClick={() => setReqPage((p) => Math.min(reqTotalPages, p + 1))}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        下一页
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <div className="rounded-lg border border-rose-100 bg-rose-50/60 p-2.5">
-                      <div className="text-[11px] text-rose-700">失败 / 异常步骤</div>
-                      <div className="text-base font-semibold text-rose-700 mt-0.5">
-                        {agentFailSteps.length}
-                      </div>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : !activeCaseNode ? (
+            /* ---------- LEVEL 2: 选中需求下的测试用例列表（分页展示） ---------- */
+            <div className="space-y-4">
+              {/* 需求头部概览卡片 */}
+              <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedReqId(null)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        返回需求列表
+                      </button>
+                      <h3 className="text-base font-semibold text-slate-900">
+                        {activeReqNode.title}
+                      </h3>
+                      {activeReqNode.feishuDocUrl && (
+                        <a
+                          href={activeReqNode.feishuDocUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs text-blue-700 hover:bg-blue-100"
+                        >
+                          查看飞书原稿
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
                     </div>
-                    <div className="rounded-lg border border-blue-100 bg-blue-50/60 p-2.5">
-                      <div className="text-[11px] text-blue-700">总耗时 / 帧去重</div>
-                      <div className="text-sm font-semibold text-blue-800 mt-0.5">
-                        {(
-                          agentSteps.reduce((acc, s) => acc + s.duration_ms, 0) / 1000
-                        ).toFixed(1)}
-                        s
-                        {agentRunDetail.mode === "realtime_stream" &&
-                        agentRunDetail.stream_frames_observed +
-                          agentRunDetail.stream_frames_skipped_static >
-                          0
-                          ? ` · 去重 ${Math.round(
-                              (agentRunDetail.stream_frames_skipped_static /
-                                (agentRunDetail.stream_frames_observed +
-                                  agentRunDetail.stream_frames_skipped_static)) *
-                                100,
-                            )}%`
-                          : ""}
-                      </div>
-                    </div>
+                    <p className="text-xs text-slate-500">
+                      共 {activeReqNode.totalCases} 条测试用例（已实测 {activeReqNode.testedCases}{" "}
+                      条） · 累计 {activeReqNode.totalRuns} 份报告（通过 {activeReqNode.passedRuns} ·
+                      未判定 {activeReqNode.partialRuns} · 未通过 {activeReqNode.failedRuns}）
+                    </p>
                   </div>
                 </div>
 
-                {/* 步骤成败筛选器 */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="text-xs font-semibold text-slate-800">
-                    逐步骤业务执行轨迹与实拍截图证明
-                  </h4>
-                  <div className="flex items-center gap-1.5 text-xs">
+                {/* 用例搜索与成败筛选 */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                  <div className="relative flex-1 min-w-[200px] max-w-md">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      value={caseSearch}
+                      onChange={(e) => {
+                        setCaseSearch(e.target.value);
+                        setCasePage(1);
+                      }}
+                      placeholder="筛选当前需求下的用例标题、验收项或平台..."
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs focus:border-blue-500 focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     {(
                       [
-                        { k: "all", label: `全部 (${agentSteps.length})` },
-                        { k: "passed", label: `成功 (${agentOkSteps.length})` },
-                        { k: "failed", label: `失败/异常 (${agentFailSteps.length})` },
+                        { k: "all", label: `全部用例 (${activeReqNode.cases.length})` },
+                        {
+                          k: "passed",
+                          label: `有通过 (${activeReqNode.cases.filter((c) => c.passedCount > 0).length})`,
+                        },
+                        {
+                          k: "failed",
+                          label: `含未通过／未判定 (${activeReqNode.cases.filter((c) => c.failedCount + c.partialCount > 0).length})`,
+                        },
+                        {
+                          k: "untested",
+                          label: `暂未执行 (${activeReqNode.cases.filter((c) => c.runs.length === 0).length})`,
+                        },
                       ] as const
                     ).map((f) => (
                       <button
                         key={f.k}
                         type="button"
-                        onClick={() => setAgentStepFilter(f.k)}
-                        className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                          agentStepFilter === f.k
+                        onClick={() => {
+                          setCaseFilter(f.k);
+                          setCasePage(1);
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                          caseFilter === f.k
                             ? "bg-blue-50 text-blue-700 border border-blue-200"
                             : "text-slate-600 hover:bg-slate-100 border border-transparent"
                         }`}
@@ -944,131 +1742,815 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                     ))}
                   </div>
                 </div>
+              </div>
 
-                <div className="space-y-3">
-                  {filteredAgentSteps.map((st) => {
-                    const isOk = st.receipt_ok && st.action_type !== "assert_fail";
-                    const beforeSrc = st.before_artifact_id
-                      ? agentArtUrls[st.before_artifact_id]
-                      : undefined;
-                    const afterSrc = st.after_artifact_id
-                      ? agentArtUrls[st.after_artifact_id]
-                      : undefined;
-                    return (
-                      <div
-                        key={st.id}
-                        className={`rounded-lg border p-3.5 space-y-2.5 text-xs ${
-                          isOk
-                            ? "border-slate-200 bg-slate-50/40"
-                            : "border-rose-200 bg-rose-50/40"
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {isOk ? (
-                              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                            ) : (
-                              <XCircle className="w-4 h-4 text-rose-600" />
-                            )}
-                            <span className="font-semibold text-slate-900">
-                              步骤 #{st.step_index}
-                            </span>
-                            <span className="rounded bg-blue-100 text-blue-800 px-1.5 py-0.5 font-mono text-[11px]">
-                              {st.action_type}
-                            </span>
-                            {st.ui_nodes_count > 0 && (
-                              <span className="rounded bg-slate-200/70 text-slate-700 px-1.5 py-0.5 text-[11px]">
-                                原生控件树 {st.ui_nodes_count} 节点
-                              </span>
-                            )}
-                          </div>
-                          <span className="text-[11px] text-slate-400">{st.duration_ms} ms</span>
-                        </div>
-
-                        <p className="text-slate-800">
-                          <span className="font-medium text-slate-600">业务推理与判断：</span>
-                          {st.thought}
-                        </p>
-
-                        <div
-                          className={`rounded px-2.5 py-1.5 text-[11px] ${
-                            isOk
-                              ? "bg-emerald-50 text-emerald-900 border border-emerald-200"
-                              : "bg-rose-50 text-rose-900 border border-rose-200"
-                          }`}
-                        >
-                          <span className="font-medium">硬件执行回执：</span>
-                          {st.receipt_summary}
-                        </div>
-
-                        {(beforeSrc || afterSrc) && (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                            {beforeSrc && (
-                              <div className="space-y-1">
-                                <div className="text-[11px] text-slate-500">执行前实拍证据</div>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightboxImg({
-                                      src: beforeSrc,
-                                      caption: `步骤 #${st.step_index}（${st.action_type}）执行前实拍`,
-                                    })
-                                  }
-                                  className="group relative block w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-900"
-                                >
-                                  <img
-                                    src={beforeSrc}
-                                    alt={`步骤 ${st.step_index} 执行前`}
-                                    className="max-h-48 w-full object-contain"
-                                  />
-                                  <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] text-white opacity-90 group-hover:opacity-100">
-                                    <ZoomIn className="w-3 h-3" />
-                                    放大查看
-                                  </span>
-                                </button>
-                              </div>
-                            )}
-                            {afterSrc && (
-                              <div className="space-y-1">
-                                <div className="text-[11px] text-slate-500">执行后实拍证据</div>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightboxImg({
-                                      src: afterSrc,
-                                      caption: `步骤 #${st.step_index}（${st.action_type}）执行后实拍`,
-                                    })
-                                  }
-                                  className="group relative block w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-900"
-                                >
-                                  <img
-                                    src={afterSrc}
-                                    alt={`步骤 ${st.step_index} 执行后`}
-                                    className="max-h-48 w-full object-contain"
-                                  />
-                                  <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] text-white opacity-90 group-hover:opacity-100">
-                                    <ZoomIn className="w-3 h-3" />
-                                    放大查看
-                                  </span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+              {/* 测试用例列表 */}
+              {filteredCaseNodes.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-slate-500">
+                  当前筛选条件下暂无测试用例。
                 </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="divide-y divide-slate-100">
+                    {pagedCaseNodes.map((tc) => {
+                      const latestOc = tc.latestRun ? classifyAgentRunOutcome(tc.latestRun) : null;
+                      return (
+                        <div
+                          key={tc.caseKey}
+                          onClick={() => enterCase(tc.caseKey)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              enterCase(tc.caseKey);
+                            }
+                          }}
+                          className="group flex flex-wrap items-center justify-between gap-3 px-5 py-4 hover:bg-blue-50/40 transition cursor-pointer"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {tc.acceptanceId && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-700">
+                                  {tc.acceptanceId}
+                                </span>
+                              )}
+                              <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] text-indigo-700">
+                                {formatPlatformLabel(tc.platform)}
+                              </span>
+                              {tc.modulePath && (
+                                <span className="text-[11px] text-slate-400">{tc.modulePath}</span>
+                              )}
+                              {tc.feishuRecordUrl && (
+                                <a
+                                  href={tc.feishuRecordUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-0.5 text-[11px] text-blue-600 hover:underline"
+                                >
+                                  飞书用例
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                            <div className="text-sm font-medium text-slate-900 group-hover:text-blue-700">
+                              {tc.title}
+                            </div>
+                            {tc.latestRun?.verdict && (
+                              <p className="text-xs text-slate-500 line-clamp-1">
+                                最近结论：{tc.latestRun.verdict}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 shrink-0">
+                            <div className="text-right space-y-1">
+                              <div className="flex items-center justify-end gap-1.5">
+                                {latestOc ? (
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badgeClass(
+                                      latestOc.tone,
+                                    )}`}
+                                  >
+                                    {latestOc.kind === "passed" ? (
+                                      <CheckCircle2 className="w-3 h-3" />
+                                    ) : latestOc.kind === "partial" ? (
+                                      <AlertTriangle className="w-3 h-3" />
+                                    ) : (
+                                      <XCircle className="w-3 h-3" />
+                                    )}
+                                    最近：{latestOc.label}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badgeClass(
+                                      "neutral",
+                                    )}`}
+                                  >
+                                    暂未执行
+                                  </span>
+                                )}
+                                <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                                  {tc.runs.length} 份报告
+                                </span>
+                              </div>
+                              {tc.latestRun && (
+                                <div className="text-[11px] text-slate-400">
+                                  {formatDateTime(tc.latestRun.started_at)}
+                                </div>
+                              )}
+                            </div>
+                            <span className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 group-hover:bg-blue-600 group-hover:text-white transition">
+                              查看报告
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Level-2 测试用例列表分页器 */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
+                    <div className="flex items-center gap-2">
+                      <span>
+                        共 <strong className="text-slate-900">{filteredCaseNodes.length}</strong>{" "}
+                        条用例 · 第{" "}
+                        <strong className="text-slate-900">
+                          {safeCasePage} / {caseTotalPages}
+                        </strong>{" "}
+                        页
+                      </span>
+                      <select
+                        aria-label="每页显示用例数量"
+                        value={casePageSize}
+                        onChange={(e) => {
+                          setCasePageSize(Number(e.target.value));
+                          setCasePage(1);
+                        }}
+                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs"
+                      >
+                        <option value={8}>每页 8 条</option>
+                        <option value={15}>每页 15 条</option>
+                        <option value={30}>每页 30 条</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeCasePage <= 1}
+                        onClick={() => setCasePage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        上一页
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeCasePage >= caseTotalPages}
+                        onClick={() => setCasePage((p) => Math.min(caseTotalPages, p + 1))}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        下一页
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            /* ---------- LEVEL 3: 选中测试用例的报告列表与完整报告详情 ---------- */
+            <div className="space-y-4">
+              {/* 用例摘要条 */}
+              <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCaseKey(null)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      返回测试用例列表
+                    </button>
+                    {activeCaseNode.acceptanceId && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700">
+                        {activeCaseNode.acceptanceId}
+                      </span>
+                    )}
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {activeCaseNode.title}
+                    </h3>
+                    <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] text-indigo-700">
+                      {formatPlatformLabel(activeCaseNode.platform)}
+                    </span>
+                  </div>
+                  <span className="text-xs text-slate-500">
+                    共 <strong className="text-slate-800">{activeCaseNode.runs.length}</strong>{" "}
+                    次执行报告（通过 {activeCaseNode.passedCount} / 未判定{" "}
+                    {activeCaseNode.partialCount} / 未通过 {activeCaseNode.failedCount}）
+                  </span>
+                </div>
+
+                {summarizeSteps(activeCaseNode.stepsSpec).length > 0 && (
+                  <div className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 text-xs text-slate-600 space-y-0.5">
+                    <div className="font-medium text-slate-700">用例标准验收步骤：</div>
+                    {summarizeSteps(activeCaseNode.stepsSpec).map((line, i) => (
+                      <div key={i}>{line}</div>
+                    ))}
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
-                请从左侧选择一条云端 Agent 实测记录查看完整业务过程与实拍证明。
-              </div>
-            )}
-          </div>
+
+              {activeCaseNode.runs.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center space-y-2">
+                  <p className="text-sm font-medium text-slate-700">该测试用例暂未产生执行报告</p>
+                  <p className="text-xs text-slate-500">
+                    可前往「飞书需求与用例」勾选该用例，点击「发起 Agent 自动化测试」选择真机或 PC 执行，结果将自动归档至此。
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  {/* 左栏：该用例历次报告列表 */}
+                  <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-100 text-xs font-semibold text-slate-700">
+                      本用例历次执行报告（{activeCaseNode.runs.length}）
+                    </div>
+                    <div className="divide-y divide-slate-100 max-h-[760px] overflow-y-auto">
+                      {activeCaseNode.runs.map((r, idx) => {
+                        const isSelected = r.id === selectedAgentRunId;
+                        const oc = classifyAgentRunOutcome(r);
+                        return (
+                          <button
+                            key={r.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedAgentRunId(r.id);
+                              setAgentStepFilter("all");
+                            }}
+                            className={`w-full text-left px-4 py-3.5 space-y-1.5 transition ${
+                              isSelected ? "bg-blue-50/70" : "hover:bg-slate-50"
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-900">
+                                报告 #{activeCaseNode.runs.length - idx}
+                                {idx === 0 ? "（最新）" : ""}
+                              </span>
+                              <span
+                                className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeClass(
+                                  oc.tone,
+                                )}`}
+                              >
+                                {oc.kind === "passed" ? (
+                                  <CheckCircle2 className="w-3 h-3" />
+                                ) : oc.kind === "partial" ? (
+                                  <AlertTriangle className="w-3 h-3" />
+                                ) : (
+                                  <XCircle className="w-3 h-3" />
+                                )}
+                                {oc.label}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
+                                {r.mode === "realtime_stream" ? "Skydive 实时流" : "图片 + 控件树"}
+                              </span>
+                              {r.model_name && (
+                                <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-indigo-700 truncate max-w-[160px]">
+                                  {r.model_name}
+                                </span>
+                              )}
+                            </div>
+                            {r.verdict && (
+                              <p className="text-[11px] text-slate-600 line-clamp-2">{r.verdict}</p>
+                            )}
+                            <div className="text-[11px] text-slate-400">
+                              {formatDateTime(r.started_at)}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 右栏：选中报告完整白盒细节与实拍证明 */}
+                  <div className="lg:col-span-8 space-y-4">
+                    {loadingAgentDetail ? (
+                      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+                        正在加载报告步骤明细与实拍截图证明...
+                      </div>
+                    ) : agentRunDetail ? (
+                      <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+                        <div className="space-y-3 border-b border-slate-100 pb-4">
+                          {(() => {
+                            const detailOc = classifyAgentRunOutcome(agentRunDetail);
+                            return (
+                              <>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h4 className="text-base font-semibold text-slate-900">
+                                    {agentRunDetail.test_case_title ?? activeCaseNode.title}
+                                  </h4>
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badgeClass(
+                                      detailOc.tone,
+                                    )}`}
+                                  >
+                                    {detailOc.kind === "passed" ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                    ) : detailOc.kind === "partial" ? (
+                                      <AlertTriangle className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <XCircle className="w-3.5 h-3.5" />
+                                    )}
+                                    {detailOc.detailLabel}
+                                  </span>
+                                  {agentRunDetail.agent_name && (
+                                    <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs text-indigo-800">
+                                      <Bot className="w-3 h-3" />
+                                      Agent：{agentRunDetail.agent_name}
+                                    </span>
+                                  )}
+                                  {agentRunDetail.model_name && (
+                                    <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-mono text-slate-700">
+                                      {agentRunDetail.model_name}
+                                    </span>
+                                  )}
+                                  <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs text-amber-800">
+                                    {agentRunDetail.mode === "realtime_stream"
+                                      ? agentSteps.some((s) => s.ui_nodes_count > 0)
+                                        ? "Skydive 混合流 + 原生控件树"
+                                        : "Skydive 实时流"
+                                      : "图片 + 原生控件树"}
+                                  </span>
+                                </div>
+
+                                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5 text-xs">
+                                  <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                                    <FileCheck2 className="w-3.5 h-3.5 text-blue-600" />
+                                    本次执行业务目标与验收指令
+                                  </div>
+                                  <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
+                                    {agentRunDetail.goal}
+                                  </p>
+                                </div>
+
+                                {agentRunDetail.verdict && (
+                                  <div
+                                    className={`rounded-lg border p-3.5 text-xs space-y-1 ${
+                                      detailOc.kind === "passed"
+                                        ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                                        : detailOc.kind === "partial"
+                                          ? "border-amber-200 bg-amber-50 text-amber-900"
+                                          : "border-rose-200 bg-rose-50 text-rose-900"
+                                    }`}
+                                  >
+                                    <div className="font-semibold">
+                                      {detailOc.kind === "passed"
+                                        ? "通过结论与核验证明"
+                                        : detailOc.kind === "partial"
+                                          ? "执行摘要（未判定）"
+                                          : "失败原因与阻断定位"}
+                                    </div>
+                                    <p className="leading-relaxed whitespace-pre-wrap">
+                                      {agentRunDetail.verdict}
+                                    </p>
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
+                            <div className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+                              <div className="text-[11px] text-slate-500">总执行步数</div>
+                              <div className="text-base font-semibold text-slate-900 mt-0.5">
+                                {agentSteps.length}
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-emerald-100 bg-emerald-50/60 p-2.5">
+                              <div className="text-[11px] text-emerald-700">成功执行步骤</div>
+                              <div className="text-base font-semibold text-emerald-700 mt-0.5">
+                                {agentOkSteps.length}
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-rose-100 bg-rose-50/60 p-2.5">
+                              <div className="text-[11px] text-rose-700">失败 / 异常步骤</div>
+                              <div className="text-base font-semibold text-rose-700 mt-0.5">
+                                {agentFailSteps.length}
+                              </div>
+                            </div>
+                            <div className="rounded-lg border border-blue-100 bg-blue-50/60 p-2.5">
+                              <div className="text-[11px] text-blue-700">总耗时 / 帧去重</div>
+                              <div className="text-sm font-semibold text-blue-800 mt-0.5">
+                                {(
+                                  agentSteps.reduce((acc, s) => acc + s.duration_ms, 0) / 1000
+                                ).toFixed(1)}
+                                s
+                                {agentRunDetail.mode === "realtime_stream" &&
+                                agentRunDetail.stream_frames_observed +
+                                  agentRunDetail.stream_frames_skipped_static >
+                                  0
+                                  ? ` · 去重 ${Math.round(
+                                      (agentRunDetail.stream_frames_skipped_static /
+                                        (agentRunDetail.stream_frames_observed +
+                                          agentRunDetail.stream_frames_skipped_static)) *
+                                        100,
+                                    )}%`
+                                  : ""}
+                              </div>
+                            </div>
+                          </div>
+
+                          {permissions?.permissions.includes("test.evidence.read") &&
+                            agentRunDetail.owner_user_id === currentUserId &&
+                            ["failed", "circuit_broken"].includes(agentRunDetail.status) && (
+                              <DeviceDiagnosisPanel
+                                key={`${projectId}:${agentRunDetail.id}`}
+                                api={api}
+                                projectId={projectId}
+                                runId={agentRunDetail.id}
+                              />
+                            )}
+
+                          {/* 多维度执行证明与审计档案（执行人、脱敏账号、设备指纹、飞书回执、可下载文件） */}
+                          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                                <FileCheck2 className="w-4 h-4 text-blue-600" />
+                                多维度执行证明与审计档案
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={downloadingProof !== null}
+                                  onClick={() =>
+                                    void handleExportEvidence(agentRunDetail.id, "json")
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-50 disabled:opacity-50"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  {downloadingProof === "export:json"
+                                    ? "导出中..."
+                                    : "导出全量 JSON 证明"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={downloadingProof !== null}
+                                  onClick={() =>
+                                    void handleExportEvidence(agentRunDetail.id, "md")
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                                >
+                                  <FileText className="w-3 h-3" />
+                                  {downloadingProof === "export:md"
+                                    ? "导出中..."
+                                    : "导出 Markdown 报告"}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                              <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
+                                <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
+                                  <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
+                                  工作台执行人
+                                </div>
+                                <div className="font-semibold text-slate-900">
+                                  {agentRunDetail.evidence_summary?.executor?.display_name ??
+                                    "当前操作者"}
+                                </div>
+                                <div className="text-[11px] text-slate-500 font-mono truncate">
+                                  {agentRunDetail.evidence_summary?.executor?.email ??
+                                    agentRunDetail.owner_user_id}
+                                </div>
+                              </div>
+
+                              <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
+                                <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
+                                  <Cpu className="w-3.5 h-3.5 text-blue-600" />
+                                  目标设备与边缘节点
+                                </div>
+                                <div className="font-semibold text-slate-900 truncate">
+                                  {agentRunDetail.evidence_summary?.target_device?.device_name ??
+                                    agentRunDetail.device_id}
+                                </div>
+                                <div className="text-[11px] text-slate-500 truncate">
+                                  {formatPlatformLabel(
+                                    agentRunDetail.evidence_summary?.target_device?.platform ?? "",
+                                  )}
+                                  {" · "}
+                                  节点{" "}
+                                  {agentRunDetail.evidence_summary?.target_device?.edge_hostname ??
+                                    agentRunDetail.edge_agent_id}
+                                </div>
+                              </div>
+
+                              <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
+                                <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
+                                  <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                                  被测系统测试账号（脱敏）
+                                </div>
+                                {(agentRunDetail.evidence_summary?.used_credentials?.length ?? 0) >
+                                0 ? (
+                                  <div className="space-y-1">
+                                    {agentRunDetail.evidence_summary?.used_credentials?.map(
+                                      (cred) => (
+                                        <div
+                                          key={cred.credential_id}
+                                          className="text-[11px] text-slate-800"
+                                        >
+                                          <span className="font-semibold">{cred.label}</span>
+                                          {" · "}
+                                          <code className="rounded bg-amber-50 px-1 py-0.5 text-amber-900">
+                                            {cred.username_masked}
+                                          </code>
+                                          <span className="text-slate-400">
+                                            {" "}
+                                            （{cred.target_scope}，密码云端代填未落盘）
+                                          </span>
+                                        </div>
+                                      ),
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="text-[11px] text-slate-500">
+                                    本次未挂载被测应用账号凭据（匿名/免登场景）
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {((agentRunDetail.evidence_summary?.proof_files?.length ?? 0) > 0 ||
+                              agentRunDetail.evidence_summary?.feishu_delivery) && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {(agentRunDetail.evidence_summary?.proof_files ?? []).map(
+                                    (pf) => (
+                                      <button
+                                        key={pf.artifact_id}
+                                        type="button"
+                                        disabled={downloadingProof !== null}
+                                        onClick={() =>
+                                          void handleDownloadProofFile(
+                                            agentRunDetail.id,
+                                            pf.artifact_id,
+                                            pf.file_name,
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 py-1 text-[11px] text-emerald-900 hover:bg-emerald-100"
+                                      >
+                                        <Download className="w-3 h-3 text-emerald-700" />
+                                        <span className="font-mono">{pf.file_name}</span>
+                                        <span className="text-[10px] text-emerald-700">
+                                          ({Math.max(1, Math.round(pf.size_bytes / 1024))} KB ·
+                                          SHA256:{pf.sha256.slice(0, 8)})
+                                        </span>
+                                      </button>
+                                    ),
+                                  )}
+                                </div>
+                                {agentRunDetail.evidence_summary?.feishu_delivery && (
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] ${badgeClass(
+                                      agentRunDetail.evidence_summary.feishu_delivery.state ===
+                                        "sent"
+                                        ? "emerald"
+                                        : agentRunDetail.evidence_summary.feishu_delivery.state ===
+                                            "failed"
+                                          ? "rose"
+                                          : "neutral",
+                                    )}`}
+                                  >
+                                    <Bell className="w-3 h-3" />
+                                    飞书报告推送：
+                                    {agentRunDetail.evidence_summary.feishu_delivery.state ===
+                                    "sent"
+                                      ? "已推送至个人飞书"
+                                      : agentRunDetail.evidence_summary.feishu_delivery.state ===
+                                          "failed"
+                                        ? `推送失败 (${agentRunDetail.evidence_summary.feishu_delivery.error_code ?? "ERR"})`
+                                        : "未绑定飞书或已关闭推送"}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 逐步骤成败筛选与截图/入参出参证据 */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h4 className="text-xs font-semibold text-slate-800">
+                            逐步骤业务执行轨迹、接口入参/出参与实拍截图证明
+                          </h4>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setShowAllStepIo((v) => !v)}
+                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                                showAllStepIo
+                                  ? "border-indigo-200 bg-indigo-50 text-indigo-700"
+                                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                              }`}
+                            >
+                              <Code2 className="w-3 h-3" />
+                              {showAllStepIo ? "收起全部接口入参/出参" : "展开全部接口入参/出参"}
+                            </button>
+                            {(
+                              [
+                                { k: "all", label: `全部 (${agentSteps.length})` },
+                                { k: "passed", label: `成功 (${agentOkSteps.length})` },
+                                { k: "failed", label: `失败/异常 (${agentFailSteps.length})` },
+                              ] as const
+                            ).map((f) => (
+                              <button
+                                key={f.k}
+                                type="button"
+                                onClick={() => setAgentStepFilter(f.k)}
+                                className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                                  agentStepFilter === f.k
+                                    ? "bg-blue-50 text-blue-700 border border-blue-200"
+                                    : "text-slate-600 hover:bg-slate-100 border border-transparent"
+                                }`}
+                              >
+                                {f.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-3">
+                          {filteredAgentSteps.map((st) => {
+                            const isOk = st.receipt_ok && st.action_type !== "assert_fail";
+                            const beforeSrc = st.before_artifact_id
+                              ? agentArtUrls[st.before_artifact_id]
+                              : undefined;
+                            const afterSrc = st.after_artifact_id
+                              ? agentArtUrls[st.after_artifact_id]
+                              : undefined;
+                            return (
+                              <div
+                                key={st.id}
+                                className={`rounded-lg border p-3.5 space-y-2.5 text-xs ${
+                                  isOk
+                                    ? "border-slate-200 bg-slate-50/40"
+                                    : "border-rose-200 bg-rose-50/40"
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {isOk ? (
+                                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                    ) : (
+                                      <XCircle className="w-4 h-4 text-rose-600" />
+                                    )}
+                                    <span className="font-semibold text-slate-900">
+                                      步骤 #{st.step_index}
+                                    </span>
+                                    <span className="rounded bg-blue-100 text-blue-800 px-1.5 py-0.5 font-mono text-[11px]">
+                                      {st.action_type}
+                                    </span>
+                                    {st.ui_nodes_count > 0 && (
+                                      <span className="rounded bg-slate-200/70 text-slate-700 px-1.5 py-0.5 text-[11px]">
+                                        原生控件树 {st.ui_nodes_count} 节点
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] text-slate-400">
+                                    {st.duration_ms} ms
+                                  </span>
+                                </div>
+
+                                <p className="text-slate-800">
+                                  <span className="font-medium text-slate-600">
+                                    业务推理与判断：
+                                  </span>
+                                  {st.thought}
+                                </p>
+
+                                <div
+                                  className={`rounded px-2.5 py-1.5 text-[11px] ${
+                                    isOk
+                                      ? "bg-emerald-50 text-emerald-900 border border-emerald-200"
+                                      : "bg-rose-50 text-rose-900 border border-rose-200"
+                                  }`}
+                                >
+                                  <span className="font-medium">硬件执行回执：</span>
+                                  {st.receipt_summary}
+                                </div>
+
+                                {/* 接口入参 / 接口出参结构化证明 */}
+                                <div className="space-y-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedIoSteps((prev) => ({
+                                        ...prev,
+                                        [st.id]: !(prev[st.id] ?? showAllStepIo),
+                                      }))
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:underline"
+                                  >
+                                    <Code2 className="w-3.5 h-3.5" />
+                                    {(expandedIoSteps[st.id] ?? showAllStepIo)
+                                      ? "收起本步接口入参 / 接口出参证明"
+                                      : "查看本步接口入参 / 接口出参证明（已脱敏）"}
+                                  </button>
+                                  {(expandedIoSteps[st.id] ?? showAllStepIo) && (
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                                      <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1">
+                                        <div className="text-[11px] font-semibold text-slate-700">
+                                          接口入参（Request / Input）
+                                        </div>
+                                        <pre className="max-h-48 overflow-auto rounded bg-slate-900 p-2.5 text-[11px] text-slate-100 font-mono leading-relaxed">
+                                          {JSON.stringify(
+                                            st.input_payload ?? st.action_payload,
+                                            null,
+                                            2,
+                                          )}
+                                        </pre>
+                                      </div>
+                                      <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1">
+                                        <div className="text-[11px] font-semibold text-slate-700">
+                                          接口出参（Response / Output）
+                                        </div>
+                                        <pre className="max-h-48 overflow-auto rounded bg-slate-900 p-2.5 text-[11px] text-emerald-200 font-mono leading-relaxed">
+                                          {JSON.stringify(
+                                            st.output_payload ?? {
+                                              ok: st.receipt_ok,
+                                              receipt_summary: st.receipt_summary,
+                                              duration_ms: st.duration_ms,
+                                              dhash_hex: st.dhash_hex,
+                                              changed_bits: st.changed_bits,
+                                              ui_nodes_count: st.ui_nodes_count,
+                                            },
+                                            null,
+                                            2,
+                                          )}
+                                        </pre>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {(beforeSrc || afterSrc) && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                                    {beforeSrc && (
+                                      <div className="space-y-1">
+                                        <div className="text-[11px] text-slate-500">
+                                          执行前实拍证据
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setLightboxImg({
+                                              src: beforeSrc,
+                                              caption: `步骤 #${st.step_index}（${st.action_type}）执行前实拍`,
+                                            })
+                                          }
+                                          className="group relative block w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-900"
+                                        >
+                                          <img
+                                            src={beforeSrc}
+                                            alt={`步骤 ${st.step_index} 执行前`}
+                                            className="max-h-48 w-full object-contain"
+                                          />
+                                          <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] text-white opacity-90 group-hover:opacity-100">
+                                            <ZoomIn className="w-3 h-3" />
+                                            放大查看
+                                          </span>
+                                        </button>
+                                      </div>
+                                    )}
+                                    {afterSrc && (
+                                      <div className="space-y-1">
+                                        <div className="text-[11px] text-slate-500">
+                                          执行后实拍证据
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setLightboxImg({
+                                              src: afterSrc,
+                                              caption: `步骤 #${st.step_index}（${st.action_type}）执行后实拍`,
+                                            })
+                                          }
+                                          className="group relative block w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-900"
+                                        >
+                                          <img
+                                            src={afterSrc}
+                                            alt={`步骤 ${st.step_index} 执行后`}
+                                            className="max-h-48 w-full object-contain"
+                                          />
+                                          <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] text-white opacity-90 group-hover:opacity-100">
+                                            <ZoomIn className="w-3 h-3" />
+                                            放大查看
+                                          </span>
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+                        请从左侧选择一条报告查看完整执行明细与实拍证明。
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : (
-        /* ================= TAB 2: 确定性 Web 回归报告 ================= */
+        /* ================= VIEW 2: 确定性 Web 回归流水线 ================= */
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
@@ -1297,7 +2779,6 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                   </div>
                 )}
 
-                {/* 逐用例业务内容、成功/失败明细与证明截图 */}
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-xs font-semibold text-slate-800">
@@ -1307,8 +2788,8 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                       {(
                         [
                           { k: "all", label: `全部 (${webItems.length})` },
-                          { k: "passed", label: `✅ 通过 (${webPassedItems.length})` },
-                          { k: "failed", label: `❌ 失败/异常 (${webFailedItems.length})` },
+                          { k: "passed", label: `通过 (${webPassedItems.length})` },
+                          { k: "failed", label: `失败/异常 (${webFailedItems.length})` },
                         ] as const
                       ).map((f) => (
                         <button
@@ -1377,7 +2858,6 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                               </span>
                             </div>
 
-                            {/* 业务测试目标与断言标准 */}
                             <div className="rounded-md bg-white border border-slate-200 p-2.5 space-y-1">
                               {stepDesc.targetUrl && (
                                 <div className="text-slate-700">
@@ -1403,7 +2883,6 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                               )}
                             </div>
 
-                            {/* 具体判定依据 / 失败原因 */}
                             {item.verdict_reason && (
                               <div
                                 className={`rounded-md px-3 py-2 ${
@@ -1419,7 +2898,6 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                               </div>
                             )}
 
-                            {/* 环境指纹 */}
                             {item.environment_fingerprint &&
                               Object.keys(item.environment_fingerprint).length > 0 && (
                                 <div className="text-[11px] font-mono text-slate-500 bg-slate-100/80 rounded px-2.5 py-1.5 break-all">
@@ -1427,7 +2905,6 @@ export function TestRunsFeature({ api, projectId, permissions }: TestRunsFeature
                                 </div>
                               )}
 
-                            {/* 关联证明截图直接内联展示 */}
                             {shotUrl ? (
                               <div className="space-y-1 pt-1">
                                 <div className="text-[11px] text-slate-500 flex items-center gap-1">

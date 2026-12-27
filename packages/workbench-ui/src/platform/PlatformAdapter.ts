@@ -3,6 +3,8 @@
  * 共享业务组件严禁直接调用浏览器持久存储或 Tauri IPC，统一通过 usePlatformAdapter() 访问。
  */
 
+import type { CodingCliCandidate, CodingCliKind } from "../lib/types";
+
 export type DeviceReadiness = "ready" | "needs_authorization" | "unavailable";
 
 export interface DevicePrivacyHygienePolicy {
@@ -103,6 +105,8 @@ export interface CloudConnectionBridge {
 export interface LocalEdgeBridge {
   getRuntimeStatus(): Promise<TunnelRuntimeMetrics>;
   listLocalDevices(): Promise<LocalDeviceSummary[]>;
+  discoverCodingClis(): Promise<CodingCliCandidate[]>;
+  registerCodingClis(tenantId: string, kinds: CodingCliKind[]): Promise<void>;
   updateDevicePolicy(opts: {
     edgeRef: string;
     allowSchedule: boolean;

@@ -7,8 +7,9 @@ use shared_protocol::ApiSuccess;
 
 use crate::error::AppError;
 use crate::modules::ai_hub::service::{
-    AgentDto, DebugRunAgentRequest, DebugRunAgentResponseDto, McpProbeResultDto, McpServerDto,
-    SkillDto, UpsertAgentRequest, UpsertMcpServerRequest, UpsertSkillRequest,
+    AgentDto, DebugRunAgentRequest, DebugRunAgentResponseDto, DiscoverMcpToolsRequest,
+    McpProbeResultDto, McpServerDto, SkillDto, UpsertAgentRequest, UpsertMcpServerRequest,
+    UpsertSkillRequest,
 };
 use crate::modules::identity::domain::ActorContext;
 use crate::modules::identity::http::request_id_from_headers;
@@ -34,6 +35,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/hub/mcp-servers/{id}",
             put(update_mcp_server).delete(delete_mcp_server),
+        )
+        .route(
+            "/hub/mcp-servers/discover-tools",
+            post(discover_mcp_tools),
         )
         .route("/hub/mcp-servers/{id}/probe", post(probe_mcp_server))
 }
@@ -247,6 +252,17 @@ async fn delete_mcp_server(
         request_id_from_headers(&headers),
         DeleteAck { deleted: true },
     )))
+}
+
+async fn discover_mcp_tools(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DiscoverMcpToolsRequest>,
+) -> Result<Json<ApiSuccess<McpProbeResultDto>>, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let pid = require_project_header(&headers)?;
+    let dto = state.ai_hub.discover_mcp_tools(&actor, &pid, req).await?;
+    Ok(Json(ApiSuccess::ok(request_id_from_headers(&headers), dto)))
 }
 
 async fn probe_mcp_server(

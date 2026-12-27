@@ -3,6 +3,10 @@ import type {
   AcceptedRun,
   AccountMe,
   AgentItem,
+  AgentCheckpointPreview,
+  AgentRunTraceDetail,
+  AgentTraceEvaluation,
+  DeviceFailureDiagnosis,
   AuditLogListResponse,
   BatchRunDispatchResult,
   BindAttemptCreated,
@@ -32,9 +36,11 @@ import type {
   InvitationSummaryItem,
   IssueEdgeTokenResult,
   LeaseWithTicket,
+  ListAgentRunsResponse,
   ListMemoriesResponse,
   LiveMatrix,
   LlmCheckResult,
+  ModelBenchmarkResult,
   LlmModelSummary,
   LlmProviderSummary,
   LlmRouteEntry,
@@ -66,6 +72,7 @@ import type {
   RunReport,
   SearchMemoriesResponse,
   SkillItem,
+  StartAgentRunPayload,
   StartBatchDeviceAgentRunPayload,
   SyncOperation,
   TenantRoleName,
@@ -849,6 +856,20 @@ export class WorkbenchApiClient {
     return data;
   }
 
+  async modelBenchmark(
+    tenantId: string,
+    projectId: string,
+    modelId: string,
+    method: "GET" | "POST",
+    signal?: AbortSignal,
+  ): Promise<ModelBenchmarkResult | null> {
+    const { data } = await this.request<ModelBenchmarkResult | null>(
+      `/api/v1/governance/llm-models/${encodeURIComponent(modelId)}/benchmark`,
+      { method, headers: { "X-Tenant-Id": tenantId, "X-Project-Id": projectId }, signal },
+    );
+    return data;
+  }
+
   async getLlmRouting(tenantId: string, signal?: AbortSignal): Promise<LlmRoutingConfig> {
     const { data } = await this.request<LlmRoutingConfig>("/api/v1/governance/llm-routing", {
       headers: { "X-Tenant-Id": tenantId },
@@ -1260,6 +1281,28 @@ export class WorkbenchApiClient {
     return data;
   }
 
+  async discoverMcpTools(
+    projectId: string,
+    payload: {
+      server_id?: string | null;
+      transport: string;
+      endpoint_url: string;
+      credential?: string;
+    },
+  ): Promise<McpProbeResult> {
+    const { data } = await this.request<McpProbeResult>("/api/v1/hub/mcp-servers/discover-tools", {
+      method: "POST",
+      headers: { "X-Project-Id": projectId },
+      body: {
+        server_id: payload.server_id ?? undefined,
+        transport: payload.transport,
+        endpoint_url: payload.endpoint_url,
+        credential: payload.credential?.trim() ? payload.credential.trim() : undefined,
+      },
+    });
+    return data;
+  }
+
   // --- Workspace Overview & Unified Inbox ---
   async getProjectOverview(
     projectId: string,
@@ -1535,6 +1578,51 @@ export class WorkbenchApiClient {
     return URL.createObjectURL(blob);
   }
 
+  async downloadDeviceAgentEvidenceExport(
+    projectId: string,
+    runId: string,
+    format: "json" | "md",
+  ): Promise<{ blob: Blob; fileName: string }> {
+    const token = await this.adapter.auth.getAccessToken();
+    const headers: Record<string, string> = { "X-Project-Id": projectId };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const base = this.adapter.apiBaseUrl.replace(/\/+$/, "");
+    const resp = await fetch(
+      `${base}/api/v1/device-agent/runs/${encodeURIComponent(runId)}/evidence-export?format=${encodeURIComponent(format)}`,
+      { headers, credentials: "include" },
+    );
+    if (!resp.ok) {
+      throw new ApiClientError(resp.status, "EVIDENCE_EXPORT_FAILED", "导出测试证明档案失败", "");
+    }
+    const blob = await resp.blob();
+    const fileName =
+      format === "md" ? `test-report-${runId}.md` : `evidence-dossier-${runId}.json`;
+    return { blob, fileName };
+  }
+
+  async downloadDeviceAgentArtifactBlob(
+    projectId: string,
+    runId: string,
+    artifactId: string,
+  ): Promise<Blob> {
+    const token = await this.adapter.auth.getAccessToken();
+    const headers: Record<string, string> = { "X-Project-Id": projectId };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const base = this.adapter.apiBaseUrl.replace(/\/+$/, "");
+    const resp = await fetch(
+      `${base}/api/v1/device-agent/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`,
+      { headers, credentials: "include" },
+    );
+    if (!resp.ok) {
+      throw new ApiClientError(resp.status, "ARTIFACT_UNAVAILABLE", "下载归档证明文件失败", "");
+    }
+    return resp.blob();
+  }
+
   // --- Encrypted Project Test Credentials & Multi-Device Batch Runs ---
   async listTestCredentials(
     projectId: string,
@@ -1767,6 +1855,163 @@ export class WorkbenchApiClient {
         method: "POST",
         headers: { "X-Project-Id": projectId },
         body: { run_id: runId, scope },
+      },
+    );
+    return data;
+  }
+
+  // =========================================================================
+  // AgentOps Trace Center & Real MCP Tool Execution / Approvals
+  // =========================================================================
+
+  async startAgentRun(
+    projectId: string,
+    agentId: string,
+    payload: StartAgentRunPayload,
+  ): Promise<AgentRunTraceDetail> {
+    const { data } = await this.request<AgentRunTraceDetail>(
+      `/api/v1/hub/agents/${encodeURIComponent(agentId)}/runs`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: payload,
+      },
+    );
+    return data;
+  }
+
+  async listAgentRuns(
+    projectId: string,
+    params: { status?: string; agentId?: string; q?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<ListAgentRunsResponse> {
+    const qs = new URLSearchParams();
+    if (params.status && params.status !== "all") qs.set("status", params.status);
+    if (params.agentId) qs.set("agent_id", params.agentId);
+    if (params.q?.trim()) qs.set("q", params.q.trim());
+    if (params.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const { data } = await this.request<ListAgentRunsResponse>(
+      `/api/v1/ops/traces/runs${suffix}`,
+      {
+        headers: { "X-Project-Id": projectId },
+        signal,
+      },
+    );
+    return data;
+  }
+
+  async getAgentRunTrace(
+    projectId: string,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<AgentRunTraceDetail> {
+    const { data } = await this.request<AgentRunTraceDetail>(
+      `/api/v1/ops/traces/runs/${encodeURIComponent(runId)}`,
+      {
+        headers: { "X-Project-Id": projectId },
+        signal,
+      },
+    );
+    return data;
+  }
+
+  async decideAgentToolApproval(
+    projectId: string,
+    runId: string,
+    approvalId: string,
+    decision: "approve" | "reject",
+    note = "",
+  ): Promise<AgentRunTraceDetail> {
+    const { data } = await this.request<AgentRunTraceDetail>(
+      `/api/v1/ops/traces/runs/${encodeURIComponent(runId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: { decision, note },
+      },
+    );
+    return data;
+  }
+
+  async previewAgentCheckpoint(
+    projectId: string,
+    runId: string,
+    step: number,
+    signal?: AbortSignal,
+  ): Promise<AgentCheckpointPreview> {
+    const { data } = await this.request<AgentCheckpointPreview>(
+      `/api/v1/ops/traces/runs/${encodeURIComponent(runId)}/checkpoints/${step}/preview`,
+      { method: "POST", headers: { "X-Project-Id": projectId }, signal },
+    );
+    return data;
+  }
+
+  async diagnoseDeviceFailure(
+    projectId: string,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<DeviceFailureDiagnosis> {
+    const { data } = await this.request<DeviceFailureDiagnosis>(
+      `/api/v1/device-agent/runs/${encodeURIComponent(runId)}/diagnosis`,
+      { method: "POST", headers: { "X-Project-Id": projectId }, signal },
+    );
+    return data;
+  }
+
+  async runWasmAssertion(
+    projectId: string,
+    module: string,
+    document: unknown,
+    signal?: AbortSignal,
+  ): Promise<import("./types").WasmAssertionResult> {
+    const { data } = await this.request<import("./types").WasmAssertionResult>(
+      "/api/v1/device-agent/wasm-assertions",
+      { method: "POST", headers: { "X-Project-Id": projectId }, body: { module_b64: module, document }, signal },
+    );
+    return data;
+  }
+
+  async evaluateAgentTrace(
+    projectId: string,
+    runId: string,
+    criteria: { expected_response: string; expected_tools?: string[]; threshold: number },
+    signal?: AbortSignal,
+  ): Promise<AgentTraceEvaluation> {
+    const { data } = await this.request<AgentTraceEvaluation>(
+      `/api/v1/ops/traces/runs/${encodeURIComponent(runId)}/evaluations`,
+      { method: "POST", headers: { "X-Project-Id": projectId }, body: criteria, signal },
+    );
+    return data;
+  }
+
+  async resumeAgentRunWithGuidance(
+    projectId: string,
+    runId: string,
+    guidanceHint: string,
+  ): Promise<AgentRunTraceDetail> {
+    const { data } = await this.request<AgentRunTraceDetail>(
+      `/api/v1/ops/traces/runs/${encodeURIComponent(runId)}/resume`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: { guidance_hint: guidanceHint },
+      },
+    );
+    return data;
+  }
+
+  async updateAgentRunVisibility(
+    projectId: string,
+    runId: string,
+    visibilityScope: "private" | "project",
+  ): Promise<AgentRunTraceDetail> {
+    const { data } = await this.request<AgentRunTraceDetail>(
+      `/api/v1/ops/traces/runs/${encodeURIComponent(runId)}/share`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: { visibility_scope: visibilityScope },
       },
     );
     return data;
