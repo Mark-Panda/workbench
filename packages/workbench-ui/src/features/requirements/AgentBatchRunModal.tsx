@@ -2,10 +2,8 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Bot,
   CheckCircle2,
-  KeyRound,
   Laptop,
   Play,
-  Plus,
   ShieldCheck,
   Smartphone,
   Globe,
@@ -13,13 +11,11 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
-import { badgeClass } from "../../lib/labels";
 import type {
   AgentItem,
   BatchRunDispatchResult,
   DeviceAgentMode,
   RegisteredDevice,
-  TestCredentialItem,
 } from "../../lib/types";
 
 export interface BatchCaseOption {
@@ -67,24 +63,13 @@ export function AgentBatchRunModal({
 }: AgentBatchRunModalProps) {
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [devices, setDevices] = useState<RegisteredDevice[]>([]);
-  const [credentials, setCredentials] = useState<TestCredentialItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<string[]>([]);
-  const [selectedCredIds, setSelectedCredIds] = useState<string[]>([]);
+  const [purpose, setPurpose] = useState<"trial" | "acceptance">("trial");
   const [mode, setMode] = useState<DeviceAgentMode>("realtime_stream");
   const [maxSteps, setMaxSteps] = useState(12);
-
-  // Quick-add encrypted test credential inside modal
-  const [showAddCred, setShowAddCred] = useState(false);
-  const [credLabel, setCredLabel] = useState("");
-  const [credTarget, setCredTarget] = useState("");
-  const [credUser, setCredUser] = useState("");
-  const [credPass, setCredPass] = useState("");
-  const [credNotes, setCredNotes] = useState("");
-  const [credScope, setCredScope] = useState<"private" | "project">("private");
-  const [savingCred, setSavingCred] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -96,9 +81,8 @@ export function AgentBatchRunModal({
     Promise.all([
       api.listAgents(projectId, controller.signal).catch(() => [] as AgentItem[]),
       api.listRegisteredDevices(projectId, controller.signal).catch(() => null),
-      api.listTestCredentials(projectId, controller.signal).catch(() => [] as TestCredentialItem[]),
     ])
-      .then(([agentList, devRes, credList]) => {
+      .then(([agentList, devRes]) => {
         if (controller.signal.aborted) return;
         const enabledAgents = agentList.filter((a) => a.enabled);
         setAgents(enabledAgents);
@@ -118,7 +102,6 @@ export function AgentBatchRunModal({
         if (onlineDevs.length > 0) {
           setSelectedDeviceIds([onlineDevs[0].id]);
         }
-        setCredentials(credList);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -137,40 +120,6 @@ export function AgentBatchRunModal({
     );
   }
 
-  function toggleCred(id: string) {
-    setSelectedCredIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
-  }
-
-  async function handleQuickCreateCred(e: FormEvent) {
-    e.preventDefault();
-    setSavingCred(true);
-    setErrorMsg(null);
-    try {
-      const created = await api.createTestCredential(projectId, {
-        label: credLabel,
-        target_scope: credTarget,
-        username: credUser,
-        password: credPass,
-        notes: credNotes,
-        visibility_scope: credScope,
-      });
-      setCredentials((prev) => [created, ...prev]);
-      setSelectedCredIds((prev) => [...prev, created.id]);
-      setCredLabel("");
-      setCredTarget("");
-      setCredUser("");
-      setCredPass("");
-      setCredNotes("");
-      setShowAddCred(false);
-    } catch (err) {
-      setErrorMsg(err instanceof ApiClientError ? err.message : "保存加密测试账号失败");
-    } finally {
-      setSavingCred(false);
-    }
-  }
-
   async function handleLaunch(e: FormEvent) {
     e.preventDefault();
     if (selectedDeviceIds.length === 0) {
@@ -186,7 +135,7 @@ export function AgentBatchRunModal({
         device_ids: selectedDeviceIds,
         mode,
         max_steps: maxSteps,
-        credential_ids: selectedCredIds,
+        purpose,
         prd_document_id: prdDocumentId ?? null,
       });
       setDispatchResult(res);
@@ -214,7 +163,7 @@ export function AgentBatchRunModal({
               发起多设备 Agent 自动化测试
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              选择执行智能体、多台在线目标设备与加密测试账号，云端 Agent 将自动编排并带回每步实拍证据。
+              选择执行智能体与在线设备。同一设备的用例排队串行执行。
             </p>
           </div>
           <button
@@ -237,7 +186,7 @@ export function AgentBatchRunModal({
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 space-y-2 text-xs text-emerald-900">
               <div className="font-semibold flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                已成功派发 {dispatchResult.started.length} 个云端 Agent 自动化测试任务
+                已提交 {dispatchResult.started.length} 个云端 Agent 自动化测试任务
                 {dispatchResult.errors.length > 0
                   ? `（${dispatchResult.errors.length} 项因设备占用或策略限制未派发）`
                   : ""}
@@ -319,8 +268,8 @@ export function AgentBatchRunModal({
                   <span className="font-semibold text-slate-800">单用例最大步数</span>
                   <input
                     type="number"
-                    min={2}
-                    max={40}
+                    min={1}
+                    max={30}
                     value={maxSteps}
                     onChange={(e) => setMaxSteps(Number(e.target.value))}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
@@ -378,134 +327,20 @@ export function AgentBatchRunModal({
                 )}
               </div>
 
-              {/* 4. 加密测试账号与密码配置 */}
-              <div className="rounded-xl border border-indigo-200 bg-indigo-50/35 p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-indigo-950 flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-indigo-600" />
-                      4. 测试账号与密码（AES-256-GCM 加密凭据，按需勾选）
-                    </div>
-                    <p className="text-[11px] text-indigo-800/80 mt-0.5">
-                      密码仅在云端加密存储，模型上下文只能看到安全占位符{" "}
-                      <code className="rounded bg-white px-1">{"{{CRED:id:password}}"}</code>
-                      ，物理输入瞬间由安全网关解密代填，绝不泄露明文。
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowAddCred((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    {showAddCred ? "收起新增" : "新增加密测试账号"}
-                  </button>
-                </div>
-
-                {showAddCred && (
-                  <div className="rounded-lg border border-indigo-200 bg-white p-3.5 space-y-2.5 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <input
-                        required
-                        value={credLabel}
-                        onChange={(e) => setCredLabel(e.target.value)}
-                        placeholder="账号标签（如：测试环境普通用户）"
-                        className="rounded-lg border border-slate-300 px-2.5 py-1.5"
-                      />
-                      <input
-                        value={credTarget}
-                        onChange={(e) => setCredTarget(e.target.value)}
-                        placeholder="适用目标应用/域名（如：订单风控测试后台）"
-                        className="rounded-lg border border-slate-300 px-2.5 py-1.5"
-                      />
-                      <input
-                        required
-                        value={credUser}
-                        onChange={(e) => setCredUser(e.target.value)}
-                        placeholder="测试账号用户名 / 手机号 / 邮箱"
-                        className="rounded-lg border border-slate-300 px-2.5 py-1.5"
-                      />
-                      <input
-                        required
-                        type="password"
-                        value={credPass}
-                        onChange={(e) => setCredPass(e.target.value)}
-                        placeholder="测试密码（仅密文存储，永不回显）"
-                        className="rounded-lg border border-slate-300 px-2.5 py-1.5"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 flex-1 min-w-[200px]">
-                        <input
-                          value={credNotes}
-                          onChange={(e) => setCredNotes(e.target.value)}
-                          placeholder="可选备注（如：角色为普通买家）"
-                          className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5"
-                        />
-                        <select
-                          value={credScope}
-                          onChange={(e) => setCredScope(e.target.value as "private" | "project")}
-                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
-                        >
-                          <option value="private">仅本人可用</option>
-                          <option value="project">项目共享</option>
-                        </select>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={savingCred || !credLabel.trim() || !credUser.trim() || !credPass}
-                        onClick={(ev) => void handleQuickCreateCred(ev)}
-                        className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                      >
-                        {savingCred ? "加密保存中..." : "加密保存并勾选"}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {credentials.length === 0 ? (
-                  <div className="text-[11px] text-indigo-800/70">
-                    当前项目尚未配置测试账号凭据；若被测业务无需登录可直接启动，否则请点击右上角「新增加密测试账号」。
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {credentials.map((c) => {
-                      const checked = selectedCredIds.includes(c.id);
-                      return (
-                        <label
-                          key={c.id}
-                          className={`flex items-start gap-2 rounded-lg border p-2.5 cursor-pointer bg-white ${
-                            checked ? "border-indigo-400 ring-1 ring-indigo-300" : "border-slate-200"
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleCred(c.id)}
-                            className="mt-0.5"
-                          />
-                          <div className="min-w-0 text-xs">
-                            <div className="font-medium text-slate-900 flex items-center gap-1.5">
-                              <span>{c.label}</span>
-                              <span
-                                className={`rounded-full border px-1.5 py-0.2 text-[10px] ${badgeClass(
-                                  c.visibility_scope === "project" ? "blue" : "neutral",
-                                )}`}
-                              >
-                                {c.visibility_scope === "project" ? "项目共享" : "私有"}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-500">
-                              账号：{c.username} · 密码：{c.masked_password}
-                              {c.target_scope ? ` · ${c.target_scope}` : ""}
-                            </div>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              <label className="block space-y-1 text-xs">
+                <span className="font-semibold text-slate-800">4. 运行用途</span>
+                <select
+                  value={purpose}
+                  onChange={(e) => setPurpose(e.target.value as "trial" | "acceptance")}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2"
+                >
+                  <option value="trial">试跑</option>
+                  <option value="acceptance">正式验收（仅限已评审用例）</option>
+                </select>
+                <span className="block text-slate-500">
+                  正式模式记录冻结用例和逐项预期；当前设备记录不能直接用于发布放行。真机暂不支持安全的凭据代填。
+                </span>
+              </label>
             </>
           )}
 

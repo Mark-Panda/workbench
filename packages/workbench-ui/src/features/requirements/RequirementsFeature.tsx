@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   FileText,
   Plus,
@@ -34,6 +34,7 @@ import type {
   PrdDocumentSummary,
   PrdMindmapTree,
   RequirementBaselineSummary,
+  RequirementImportJob,
   SyncOperation,
   TestCredentialItem,
 } from "../../lib/types";
@@ -45,8 +46,26 @@ interface RequirementsFeatureProps {
   permissions: MyPermissions | null;
 }
 
-type TopViewTab = "prds" | "cases" | "credentials";
+type TopViewTab = "prds" | "imports" | "cases" | "credentials";
 type PrdDetailTab = "mindmap" | "cases" | "source" | "sync";
+
+const importStates: Record<RequirementImportJob["state"], string> = {
+  queued: "排队中",
+  running: "处理中",
+  succeeded: "已完成",
+  failed: "失败",
+  needs_reconciliation: "待核对",
+};
+const importStages: Record<RequirementImportJob["stage"], string> = {
+  queued: "等待后台执行",
+  reading: "1/4 读取飞书文档",
+  drafting: "2/4 Agent 拆分需求",
+  publishing: "3/4 生成飞书思维导图",
+  saving: "4/4 保存工作台草稿",
+  done: "已保存工作台草稿",
+};
+const isImportActive = (job: RequirementImportJob) =>
+  job.state === "queued" || job.state === "running";
 
 function buildFeishuDocLink(prd: PrdDocumentSummary): string | null {
   if (prd.feishu_doc_url && prd.feishu_doc_url.startsWith("http")) {
@@ -166,6 +185,7 @@ function downloadTextFile(filename: string, content: string, mime = "application
 
 export function RequirementsFeature({ api, projectId, permissions }: RequirementsFeatureProps) {
   const canEdit = permissions?.permissions.includes("requirements.edit") ?? false;
+  const canRead = permissions?.permissions.includes("requirements.read") ?? false;
 
   const [topTab, setTopTab] = useState<TopViewTab>("prds");
   const [prds, setPrds] = useState<PrdDocumentSummary[]>([]);
@@ -207,6 +227,17 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
   const [revision, setRevision] = useState("rev-1");
   const [importAgentId, setImportAgentId] = useState("");
   const [importing, setImporting] = useState(false);
+  const [importJobs, setImportJobs] = useState<RequirementImportJob[]>([]);
+  const [importJobsLoaded, setImportJobsLoaded] = useState(false);
+  const [importJobsError, setImportJobsError] = useState<string | null>(null);
+  const [importRefresh, setImportRefresh] = useState(0);
+  const submitImport = useRef<AbortController | null>(null);
+  const openImportResult = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    submitImport.current?.abort();
+    openImportResult.current?.abort();
+  }, []);
 
   // Baseline approval modal state
   const [approvingPrd, setApprovingPrd] = useState<PrdDocumentSummary | null>(null);
@@ -288,6 +319,50 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
     void loadAll(controller.signal);
     return () => controller.abort();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!canRead) {
+      setImportJobs([]);
+      setImportJobsLoaded(false);
+      setImportJobsError(null);
+      return;
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let completed = new Set<string>();
+    async function poll() {
+      let delay = 10000;
+      try {
+        const jobs = await api.listFeishuImports(projectId, controller.signal);
+        if (controller.signal.aborted) return;
+        setImportJobs(jobs);
+        setImportJobsLoaded(true);
+        setImportJobsError(null);
+        if (jobs.some(isImportActive)) delay = 2000;
+        const succeeded = new Set(jobs.filter((job) => job.state === "succeeded").map((job) => job.id));
+        if ([...succeeded].some((id) => !completed.has(id))) {
+          // Also refresh the drafts when a job finished while the user was on another tab.
+          const documents = await api.listPrdDocuments(projectId, controller.signal).catch(() => null);
+          if (!controller.signal.aborted && documents) {
+            setPrds(documents);
+            completed = succeeded;
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (err instanceof ApiClientError && [401, 403, 404].includes(err.status)) {
+          setImportJobs([]);
+        }
+        setImportJobsError(err instanceof ApiClientError ? err.message : "暂时无法刷新导入任务，稍后自动重试。");
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), delay);
+    }
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [api, canRead, projectId, importRefresh]);
 
   const activePrd = useMemo(
     () => prds.find((p) => p.prd_document_id === activePrdId) ?? null,
@@ -378,19 +453,54 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
 
   async function handleImport(e: FormEvent) {
     e.preventDefault();
+    if (submitImport.current) return;
+    const controller = new AbortController();
+    submitImport.current = controller;
     setImporting(true);
     setErrorMsg(null);
     setNotice(null);
     try {
-      await api.importFeishuDocx(projectId, docToken.trim(), revision.trim(), importAgentId || null);
+      const job = await api.queueFeishuImport(
+        projectId, docToken.trim(), revision.trim(), importAgentId || null, controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      setImportJobs((prev) => [job, ...prev.filter((item) => item.id !== job.id)]);
       setShowImport(false);
       setDocToken("");
-      setNotice("已由选定 Agent 完成飞书需求拆分，并同步生成思维导图与测试用例草案。");
-      await loadAll();
+      setActivePrdId(null);
+      setTopTab("imports");
+      setImportRefresh((value) => value + 1);
+      setNotice(isImportActive(job) ? "导入任务已受理。可以离开页面，后台会继续处理。" : null);
     } catch (err) {
-      setErrorMsg(err instanceof ApiClientError ? err.message : "导入飞书需求文档失败");
+      if (!controller.signal.aborted) {
+        setErrorMsg(err instanceof ApiClientError ? err.message : "提交飞书导入任务失败");
+      }
     } finally {
-      setImporting(false);
+      if (submitImport.current === controller) submitImport.current = null;
+      if (!controller.signal.aborted) setImporting(false);
+    }
+  }
+
+  async function handleOpenImportResult(prdId: string) {
+    openImportResult.current?.abort();
+    const controller = new AbortController();
+    openImportResult.current = controller;
+    setErrorMsg(null);
+    try {
+      const documents = await api.listPrdDocuments(projectId, controller.signal);
+      if (controller.signal.aborted) return;
+      setPrds(documents);
+      const prd = documents.find((item) => item.prd_document_id === prdId);
+      if (prd) {
+        setTopTab("prds");
+        enterPrdDetail(prd);
+      } else {
+        setErrorMsg("该需求草稿已不可访问。");
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setErrorMsg(err instanceof ApiClientError ? err.message : "无法打开需求草稿");
+      }
     }
   }
 
@@ -503,7 +613,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void loadAll()}
+            onClick={() => { void loadAll(); setImportRefresh((value) => value + 1); }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
           >
             <RefreshCw className="w-4 h-4" />
@@ -528,6 +638,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
           {(
             [
               ["prds", `飞书需求列表 (${prds.length})`],
+              ["imports", `导入任务${importJobs.some(isImportActive) ? ` (${importJobs.filter(isImportActive).length} 进行中)` : ""}`],
               ["cases", `跨端自动化用例库 (${standaloneDeviceCases.length})`],
               ["credentials", `加密测试账号库 (${credentials.length})`],
             ] as const
@@ -574,7 +685,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                 导入飞书文档并由 Agent 拆分为思维导图与用例
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                系统将调用选定 Agent 的系统提示词生成层级思维导图、同步创建飞书白板思维导图文档，并生成可映射至飞书多维表格的用例草稿。
+                提交后由后台读取飞书文档、拆分需求并保存用例草稿。你可以在「导入任务」中查看进度。
               </p>
             </div>
             <button
@@ -633,7 +744,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
               disabled={importing}
               className="rounded-lg bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             >
-              {importing ? "Agent 正在拆分思维导图..." : "拉取需求并由 Agent 拆分"}
+              {importing ? "正在提交…" : "提交导入任务"}
             </button>
           </div>
         </form>
@@ -1346,6 +1457,49 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
             </div>
           );
         })()
+      ) : topTab === "imports" ? (
+        <section className="space-y-3" aria-label="飞书需求导入任务">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm text-slate-500">显示当前项目中你提交的最近 50 条任务，进行中的任务优先显示。</p>
+            <button type="button" className="text-sm text-blue-700 hover:underline"
+              onClick={() => setImportRefresh((value) => value + 1)}>刷新进度</button>
+          </div>
+          <div className="text-sm text-slate-500" role="status">
+            {importJobsError ?? (!importJobsLoaded && importJobs.length === 0 ? "正在读取导入任务…" :
+              importJobs.length === 0 ? "暂无导入任务。" : "")}
+          </div>
+          <ul className="space-y-2">
+            {canRead && importJobs.map((job) => (
+              <li key={job.id} className="rounded-xl border border-slate-200 bg-white p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="break-all text-sm font-medium text-slate-900">{job.source_ref}</p>
+                    <p className="mt-1 text-xs text-slate-500">修订 {job.revision} · 更新于 {formatDateTime(job.updated_at)}</p>
+                  </div>
+                  <span className="rounded-md bg-slate-100 px-2 py-1 text-xs font-medium text-slate-700">
+                    {importStates[job.state]}
+                  </span>
+                </div>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <p className="text-slate-700">{importStages[job.stage]}</p>
+                  {job.state === "succeeded" && job.prd_document_id && (
+                    <button type="button" className="font-medium text-blue-700 hover:underline"
+                      onClick={() => { if (job.prd_document_id) void handleOpenImportResult(job.prd_document_id); }}>
+                      打开需求与用例
+                    </button>
+                  )}
+                  {job.state === "failed" && canEdit && (
+                    <button type="button" className="font-medium text-blue-700 hover:underline"
+                      onClick={() => { setDocToken(job.source_ref); setRevision(job.revision); setShowImport(true); }}>
+                      重新填写导入
+                    </button>
+                  )}
+                </div>
+                {job.error_message && <p className="mt-2 text-sm text-rose-700">{job.error_message}</p>}
+              </li>
+            ))}
+          </ul>
+        </section>
       ) : topTab === "prds" ? (
         /* ===================== LEVEL 1: 飞书需求分页列表 ===================== */
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -1881,7 +2035,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
         </div>
       )}
 
-      {/* 多设备 Agent 批量执行 + 加密测试凭据配置弹窗 */}
+      {/* 多设备 Agent 批量执行 */}
       {batchModal && (
         <AgentBatchRunModal
           api={api}
@@ -1891,7 +2045,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
           onClose={() => setBatchModal(null)}
           onDispatched={(res) => {
             setNotice(
-              `已成功启动 ${res.started.length} 个云端 Agent 设备自动化任务，请前往「测试运行与报告」查看实时进度与实拍证据。`,
+              `已提交 ${res.started.length} 个云端 Agent 设备测试任务，请前往「测试运行与报告」查看排队、执行进度与实拍证据。`,
             );
           }}
         />

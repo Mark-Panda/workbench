@@ -422,6 +422,7 @@ pub(crate) struct ScriptSandboxTool {
     authorized: Authorization,
     attempts: AtomicUsize,
     cancelled: Option<tokio::sync::watch::Receiver<bool>>,
+    device_evidence: Option<(sqlx::PgPool, TenantScope, String)>,
 }
 
 impl ScriptSandboxTool {
@@ -436,6 +437,7 @@ impl ScriptSandboxTool {
             authorized,
             attempts: AtomicUsize::new(prior_calls),
             cancelled: None,
+            device_evidence: None,
         }
     }
 
@@ -463,10 +465,17 @@ impl ScriptSandboxTool {
             RunKind::AgentOps => "SELECT EXISTS(SELECT 1 FROM agent_runs
                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND owner_user_id=$4
                   AND status='running' AND execution_mode='live' AND execution_deadline_at > clock_timestamp())",
-            RunKind::Device => "SELECT EXISTS(SELECT 1 FROM device_agent_runs
-                WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND owner_user_id=$4 AND status='running'
-                  AND execution_deadline_at > clock_timestamp())",
+            RunKind::Device => "SELECT EXISTS(
+                SELECT 1 FROM device_agent_runs r JOIN device_control_leases l
+                  ON l.id=r.control_lease_id AND l.tenant_id=r.tenant_id AND l.project_id=r.project_id
+                  AND l.lease_epoch=r.control_lease_epoch AND l.holder_user_id=r.owner_user_id
+                WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.id=$3 AND r.owner_user_id=$4
+                  AND r.status='running' AND r.cancel_requested_at IS NULL
+                  AND r.execution_deadline_at > clock_timestamp()
+                  AND l.purpose='test_execution' AND l.state='active' AND l.expires_at > clock_timestamp())",
         };
+        let device_evidence = matches!(kind, RunKind::Device)
+            .then(|| (pool.clone(), scope.clone(), run_id.to_owned()));
         let (pool, scope, run_id, user_id) = (
             pool.clone(),
             scope.clone(),
@@ -499,7 +508,9 @@ impl ScriptSandboxTool {
                 .unwrap_or(false)
             }) as futures_util::future::BoxFuture<'static, bool>
         });
-        Some(Self::new(sandbox, authorized, prior_calls))
+        let mut tool = Self::new(sandbox, authorized, prior_calls);
+        tool.device_evidence = device_evidence;
+        Some(tool)
     }
 
     async fn execute_script(&self, args: Value) -> Value {
@@ -513,7 +524,8 @@ impl ScriptSandboxTool {
         {
             return json!({"status": "invalid_source"});
         }
-        if self.attempts.fetch_add(1, Ordering::Relaxed) >= MAX_CALLS {
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+        if attempt >= MAX_CALLS {
             return json!({"status": "budget_exhausted"});
         }
         let mut workspace = self.workspace.lock().await;
@@ -536,6 +548,32 @@ impl ScriptSandboxTool {
         if !(self.authorized)().await || self.is_cancelled() {
             *workspace = WorkspaceSlot::Lost;
             return json!({"status": "forbidden"});
+        }
+        if let Some((pool, scope, run_id)) = &self.device_evidence {
+            let tenant = scope.tenant_id.clone();
+            let project = scope.project_id.clone();
+            let run = run_id.clone();
+            // Record results from the actual executor without keeping scripts,
+            // standard output, or anything supplied by the Agent as evidence.
+            let receipt = json!([{
+                "attempt": attempt + 1,
+                "status": result["status"],
+                "exit_code": result["exit_code"],
+                "workspace_state": result["workspace_state"]
+            }]);
+            if let Err(error) = run_in_tenant_tx(pool, scope, move |tx| Box::pin(async move {
+                sqlx::query(
+                    "UPDATE device_agent_runs SET evidence_summary=jsonb_set(
+                         evidence_summary,'{sandbox_calls}',
+                         COALESCE(evidence_summary->'sandbox_calls','[]'::jsonb) || $4)
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND status='running'
+                       AND cancel_requested_at IS NULL AND execution_deadline_at>clock_timestamp()",
+                ).bind(tenant).bind(project).bind(run).bind(receipt)
+                    .execute(&mut **tx).await?;
+                Ok(())
+            })).await {
+                tracing::warn!(%error, "could not record device sandbox receipt metadata");
+            }
         }
         result
     }

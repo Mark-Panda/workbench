@@ -5,6 +5,82 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// A Feishu resource identifier, never a URL to be fetched by the connector.
+pub(super) struct FeishuDocumentInput {
+    pub token: String,
+    pub is_wiki: bool,
+    web_host: Option<String>,
+}
+
+impl FeishuDocumentInput {
+    pub fn parse(input: &str) -> Result<Self, &'static str> {
+        const INVALID: &str =
+            "请输入飞书 Docx 文档链接、知识库链接、文档 Token 或 wiki:<节点 Token>";
+        let input = input.trim();
+        let (token, is_wiki, web_host) = if let Some(token) = input.strip_prefix("wiki:") {
+            (token.trim().to_owned(), true, None)
+        } else if let Ok(url) = reqwest::Url::parse(input) {
+            let Some(host) = url.host_str().filter(|host| {
+                ["feishu.cn", "larksuite.com"].iter().any(|suffix| {
+                    *host == *suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+                })
+            }) else {
+                return Err(INVALID);
+            };
+            if url.scheme() != "https"
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.port().is_some()
+            {
+                return Err(INVALID);
+            }
+            let (kind, token) = url
+                .path()
+                .strip_prefix('/')
+                .and_then(|path| path.trim_end_matches('/').split_once('/'))
+                .ok_or(INVALID)?;
+            let is_wiki = match kind {
+                "wiki" => true,
+                "docx" => false,
+                _ => return Err(INVALID),
+            };
+            (token.to_owned(), is_wiki, Some(host.to_owned()))
+        } else {
+            (input.to_owned(), false, None)
+        };
+        if !valid_feishu_token(&token) {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            token,
+            is_wiki,
+            web_host,
+        })
+    }
+
+    pub fn connector_token(&self) -> String {
+        if self.is_wiki {
+            format!("wiki:{}", self.token)
+        } else {
+            self.token.clone()
+        }
+    }
+
+    pub fn web_url(&self) -> String {
+        let host = self.web_host.as_deref().unwrap_or("my.feishu.cn");
+        let kind = if self.is_wiki { "wiki" } else { "docx" };
+        format!("https://{host}/{kind}/{}", self.token)
+    }
+}
+
+pub(super) fn valid_feishu_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocxRevisionSnapshot {
     pub doc_token: String,
@@ -63,6 +139,35 @@ pub struct PrdMindmapTree {
     pub root: String,
     #[serde(default)]
     pub modules: Vec<MindmapModule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_coverage: Option<PrdSourceCoverage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrdSourceCoverage {
+    pub section_count: usize,
+    pub sections_without_testable_requirements: usize,
+    pub points: Vec<PrdCoveragePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_versions: Vec<PrdCoverageSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_reference_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrdCoverageSkill {
+    pub id: String,
+    pub version: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrdCoveragePoint {
+    pub acceptance_id: String,
+    pub source_section: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<usize>,
+    pub source_excerpt: String,
+    pub source_acceptance_ids: Vec<String>,
 }
 
 impl PrdMindmapTree {
@@ -80,17 +185,17 @@ impl PrdMindmapTree {
             if !by_module.contains_key(&mod_name) {
                 module_order.push(mod_name.clone());
             }
-            by_module.entry(mod_name).or_default().push(MindmapLeafCase {
-                acceptance_id: c.acceptance_id.clone(),
-                title: c.title.clone(),
-                platform: c
-                    .platform
-                    .clone()
-                    .unwrap_or_else(|| "web".to_string()),
-                priority: "P1".to_string(),
-                test_case_id: None,
-                base_record_id: None,
-            });
+            by_module
+                .entry(mod_name)
+                .or_default()
+                .push(MindmapLeafCase {
+                    acceptance_id: c.acceptance_id.clone(),
+                    title: c.title.clone(),
+                    platform: c.platform.clone().unwrap_or_else(|| "web".to_string()),
+                    priority: "P1".to_string(),
+                    test_case_id: None,
+                    base_record_id: None,
+                });
         }
         let modules = module_order
             .into_iter()
@@ -105,6 +210,7 @@ impl PrdMindmapTree {
         Self {
             root: root_title.trim().to_string(),
             modules,
+            source_coverage: None,
         }
     }
 
@@ -201,6 +307,8 @@ pub trait FeishuDocxClient: Send + Sync {
     }
 }
 
+pub type DraftRequestGuard<'a> = dyn Fn() -> futures_util::future::BoxFuture<'a, Result<(), ConnectorError>> + Send + Sync + 'a;
+
 #[async_trait]
 pub trait CloudDraftAgent: Send + Sync {
     async fn draft_cases(
@@ -218,6 +326,19 @@ pub trait CloudDraftAgent: Send + Sync {
         let cases = self.draft_cases(snapshot).await?;
         let mindmap = PrdMindmapTree::from_flat_cases(&snapshot.title, &cases);
         Ok((mindmap, cases))
+    }
+
+    /// Full-document workflow used by requirements imports and re-splitting.
+    async fn draft_complete_mindmap(
+        &self,
+        snapshot: &DocxRevisionSnapshot,
+        agent_system_prompt: Option<&str>,
+        agent_temperature: Option<f32>,
+        _reference_context: &str,
+        guard: &DraftRequestGuard<'_>,
+    ) -> Result<(PrdMindmapTree, Vec<DraftCaseProposal>), ConnectorError> {
+        guard().await?;
+        self.draft_mindmap_and_cases(snapshot, agent_system_prompt, agent_temperature).await
     }
 }
 

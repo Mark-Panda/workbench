@@ -10,8 +10,8 @@ use tracing::{debug, warn};
 
 use crate::config::FeishuLiveConfig;
 use crate::modules::requirements::connectors::{
-    BaseRecordFields, BaseUpsertReceipt, ConnectorError, DocxRevisionSnapshot, DraftCaseProposal,
-    FeishuBaseClient, FeishuDocxClient, PrdMindmapTree,
+    valid_feishu_token, BaseRecordFields, BaseUpsertReceipt, ConnectorError, DocxRevisionSnapshot,
+    DraftCaseProposal, FeishuBaseClient, FeishuDocumentInput, FeishuDocxClient, PrdMindmapTree,
 };
 
 const REQUIRED_BASE_TEXT_FIELDS: &[&str] = &[
@@ -209,33 +209,17 @@ impl LiveFeishuDocxClient {
         Self { auth }
     }
 
-    async fn resolve_wiki_node_if_needed(
-        &self,
-        token: &str,
-        raw_input: &str,
-    ) -> Result<(String, String), ConnectorError> {
-        let trimmed = raw_input.trim();
-        let explicit_wiki = trimmed.strip_prefix("wiki:");
-        if let Some(wiki_tok) = explicit_wiki {
-            return self.resolve_wiki_node(token, wiki_tok.trim()).await;
-        }
-        Ok((trimmed.to_string(), "docx".to_string()))
-    }
-
     async fn resolve_wiki_node(
         &self,
         access_token: &str,
         wiki_token: &str,
     ) -> Result<(String, String), ConnectorError> {
-        let url = format!(
-            "{}/open-apis/wiki/v2/spaces/get_node?token={}",
-            self.auth.api_base(),
-            wiki_token
-        );
+        let url = format!("{}/open-apis/wiki/v2/spaces/get_node", self.auth.api_base());
         let resp = self
             .auth
             .http()
             .get(&url)
+            .query(&[("token", wiki_token)])
             .bearer_auth(access_token)
             .send()
             .await
@@ -248,8 +232,13 @@ impl LiveFeishuDocxClient {
             ))
         })?;
         if !status.is_success() || body.code != 0 {
+            if body.code == 99991672 {
+                return Err(ConnectorError::Unavailable(
+                    "飞书拒绝了工作台的应用身份（99991672）。请在飞书开放平台的「应用身份权限」中开通 wiki:node:read 或 wiki:wiki:readonly 并确认已生效；仅开通用户身份权限无法导入。".to_owned(),
+                ));
+            }
             return Err(ConnectorError::Unavailable(format!(
-                "feishu wiki get_node rejected (http {}, code {})",
+                "飞书知识库节点读取失败（HTTP {}，飞书错误码 {}）。请检查节点是否存在，以及应用是否有权访问该知识库。",
                 status.as_u16(),
                 body.code
             )));
@@ -258,6 +247,11 @@ impl LiveFeishuDocxClient {
             .data
             .and_then(|d| d.node)
             .ok_or_else(|| ConnectorError::Unavailable("feishu wiki node not found".to_string()))?;
+        if !valid_feishu_token(&node.obj_token) {
+            return Err(ConnectorError::Unavailable(
+                "飞书知识库节点未返回有效的文档标识".to_owned(),
+            ));
+        }
         if node.obj_type == "mindnote" {
             return Ok((node.obj_token, "wiki_mindnote".to_string()));
         }
@@ -440,6 +434,22 @@ impl LiveFeishuDocxClient {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if ids.len() != nodes.len() || ids.iter().any(|id| id.is_empty()) {
+            return Err(ConnectorError::Unavailable("feishu mindnote node receipt incomplete".into()));
+        }
+        Ok(ids)
+    }
+
+    async fn post_all_mindnote_nodes(
+        &self,
+        access_token: &str,
+        mindnote_token: &str,
+        nodes: &[Value],
+    ) -> Result<Vec<String>, ConnectorError> {
+        let mut ids = Vec::with_capacity(nodes.len());
+        for batch in nodes.chunks(40) {
+            ids.extend(self.post_mindnote_nodes(access_token, mindnote_token, batch.to_vec()).await?);
+        }
         Ok(ids)
     }
 }
@@ -451,10 +461,14 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
         doc_token: &str,
         revision: &str,
     ) -> Result<DocxRevisionSnapshot, ConnectorError> {
+        let input = FeishuDocumentInput::parse(doc_token)
+            .map_err(|detail| ConnectorError::Unavailable(detail.to_owned()))?;
         let access_token = self.auth.tenant_access_token().await?;
-        let (resolved_doc_id, source_kind) = self
-            .resolve_wiki_node_if_needed(&access_token, doc_token)
-            .await?;
+        let (resolved_doc_id, source_kind) = if input.is_wiki {
+            self.resolve_wiki_node(&access_token, &input.token).await?
+        } else {
+            (input.token, "docx".to_owned())
+        };
 
         if source_kind == "wiki_mindnote" {
             return self
@@ -572,18 +586,15 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             .ok()
             .filter(|resp| resp.status().is_success());
         let resolved_folder = if let Some(resp) = folder_token {
-            resp.json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.get("data")?
-                        .get("files")?
-                        .as_array()?
-                        .first()?
-                        .get("parent_token")?
-                        .as_str()
-                        .map(str::to_string)
-                })
+            resp.json::<Value>().await.ok().and_then(|v| {
+                v.get("data")?
+                    .get("files")?
+                    .as_array()?
+                    .first()?
+                    .get("parent_token")?
+                    .as_str()
+                    .map(str::to_string)
+            })
         } else {
             None
         };
@@ -596,7 +607,10 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
         let create_resp = self
             .auth
             .http()
-            .post(format!("{}/open-apis/docx/v1/documents", self.auth.api_base()))
+            .post(format!(
+                "{}/open-apis/docx/v1/documents",
+                self.auth.api_base()
+            ))
             .bearer_auth(&token)
             .json(&create_body)
             .send()
@@ -705,7 +719,9 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             .resolve_drive_folder_and_mindnote_template(&token)
             .await;
         let Some(tpl_token) = template_token else {
-            warn!("no feishu mindnote template token available; falling back to whiteboard plantuml");
+            warn!(
+                "no feishu mindnote template token available; falling back to whiteboard plantuml"
+            );
             return self.create_mindmap_board(title, &tree.to_plantuml()).await;
         };
 
@@ -742,7 +758,10 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             );
             return self.create_mindmap_board(title, &tree.to_plantuml()).await;
         }
-        let mindnote_token = match copy_json.pointer("/data/file/token").and_then(Value::as_str) {
+        let mindnote_token = match copy_json
+            .pointer("/data/file/token")
+            .and_then(Value::as_str)
+        {
             Some(t) if !t.is_empty() => t.to_string(),
             _ => return self.create_mindmap_board(title, &tree.to_plantuml()).await,
         };
@@ -821,9 +840,8 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             }));
         }
         let level1_ids = self
-            .post_mindnote_nodes(&token, &mindnote_token, level1_nodes)
-            .await
-            .unwrap_or_default();
+            .post_all_mindnote_nodes(&token, &mindnote_token, &level1_nodes)
+            .await?;
 
         // 5. 第 2 批：在各功能模块下创建全部「二级测试场景」节点
         let mut level2_nodes = Vec::new();
@@ -842,9 +860,8 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             }
         }
         let level2_ids = self
-            .post_mindnote_nodes(&token, &mindnote_token, level2_nodes)
-            .await
-            .unwrap_or_default();
+            .post_all_mindnote_nodes(&token, &mindnote_token, &level2_nodes)
+            .await?;
 
         // 6. 第 3 批：在各测试场景下创建全部「三级测试用例」节点（带优先级高亮与前置条件备注）
         let mut level3_nodes = Vec::new();
@@ -884,9 +901,8 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             }
         }
         let level3_ids = self
-            .post_mindnote_nodes(&token, &mindnote_token, level3_nodes)
-            .await
-            .unwrap_or_default();
+            .post_all_mindnote_nodes(&token, &mindnote_token, &level3_nodes)
+            .await?;
 
         // 7. 第 4 批：在每条测试用例下挂载「前置条件」与「测试步骤 + 预期结果」子节点，完整呈现测试思维导图细节
         let mut level4_nodes = Vec::new();
@@ -910,7 +926,7 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
                 }));
             }
             if let Some(steps) = prop.steps_spec.as_array() {
-                for (step_idx, step) in steps.iter().take(6).enumerate() {
+                for (step_idx, step) in steps.iter().enumerate() {
                     let step_no = step
                         .get("step")
                         .and_then(Value::as_u64)
@@ -938,11 +954,7 @@ impl FeishuDocxClient for LiveFeishuDocxClient {
             }
         }
         // 分批写入避免单次请求节点过多
-        for chunk in level4_nodes.chunks(40) {
-            let _ = self
-                .post_mindnote_nodes(&token, &mindnote_token, chunk.to_vec())
-                .await;
-        }
+        self.post_all_mindnote_nodes(&token, &mindnote_token, &level4_nodes).await?;
 
         debug!(
             mindnote_token = %mindnote_token,
@@ -1458,6 +1470,104 @@ struct BitableRecordItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        extract::Query,
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
+
+    #[test]
+    fn document_input_normalizes_links_without_using_their_host_as_an_api_endpoint() {
+        let wiki =
+            FeishuDocumentInput::parse(" https://test.feishu.cn/wiki/Node123/?from=copy#top ")
+                .unwrap();
+        assert_eq!(wiki.connector_token(), "wiki:Node123");
+        assert_eq!(wiki.web_url(), "https://test.feishu.cn/wiki/Node123");
+        assert_eq!(
+            FeishuDocumentInput::parse("wiki:Node123")
+                .unwrap()
+                .connector_token(),
+            wiki.connector_token()
+        );
+        assert_eq!(
+            FeishuDocumentInput::parse("https://test.larksuite.com/docx/Doc123")
+                .unwrap()
+                .connector_token(),
+            "Doc123"
+        );
+        assert_eq!(
+            FeishuDocumentInput::parse("Doc123")
+                .unwrap()
+                .connector_token(),
+            "Doc123"
+        );
+        for bad in [
+            "https://feishu.cn.example.com/wiki/Node123",
+            "http://test.feishu.cn/wiki/Node123",
+            "https://user@test.feishu.cn/wiki/Node123",
+            "https://test.feishu.cn/base/Node123",
+            "https://test.feishu.cn/wiki/Node123%2Fextra",
+            "https://test.feishu.cn/docx/",
+            "wiki:../../abc",
+        ] {
+            assert!(FeishuDocumentInput::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wiki_import_resolves_docx_and_explains_missing_application_scope() {
+        let app = Router::new()
+            .route("/open-apis/auth/v3/tenant_access_token/internal", post(|| async {
+                Json(json!({"code": 0, "tenant_access_token": "fixture-token", "expire": 7200}))
+            }))
+            .route("/open-apis/wiki/v2/spaces/get_node", get(|Query(query): Query<HashMap<String, String>>| async move {
+                match query.get("token").map(String::as_str) {
+                    Some("Node123") => (StatusCode::OK, Json(json!({"code":0,"data":{"node":{"obj_type":"docx","obj_token":"ResolvedDoc"}}}))),
+                    Some("Denied") => (StatusCode::BAD_REQUEST, Json(json!({"code":99991672}))),
+                    _ => (StatusCode::NOT_FOUND, Json(json!({"code":1}))),
+                }
+            }))
+            .route("/open-apis/docx/v1/documents/ResolvedDoc", get(|| async {
+                Json(json!({"code":0,"data":{"document":{"revision_id":4,"title":"验收需求"}}}))
+            }))
+            .route("/open-apis/docx/v1/documents/ResolvedDoc/raw_content", get(|| async {
+                Json(json!({"code":0,"data":{"content":"AC-01: 保存后提示成功"}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = LiveFeishuDocxClient::new(
+            FeishuAuthClient::new(&FeishuLiveConfig {
+                api_base: base,
+                app_id: "fixture-app".to_owned(),
+                app_secret: "fixture-only".to_owned(),
+                mindnote_template_token: None,
+            })
+            .unwrap(),
+        );
+
+        let snapshot = client
+            .fetch_revision("https://test.feishu.cn/wiki/Node123?from=copy", "latest")
+            .await
+            .unwrap();
+        assert_eq!(snapshot.doc_token, "ResolvedDoc");
+        assert_eq!(snapshot.source_kind, "wiki");
+        assert_eq!(snapshot.revision, "rev-4");
+        assert_eq!(snapshot.acceptance_ids, vec!["AC-01"]);
+        let error = client
+            .fetch_revision("wiki:Denied", "latest")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConnectorError::Unavailable(msg)
+                if msg.contains("99991672")
+                    && msg.contains("应用身份权限")
+                    && msg.contains("wiki:node:read")
+                    && msg.contains("仅开通用户身份权限无法导入"))
+        );
+        server.abort();
+    }
 
     #[test]
     fn extracts_deduplicated_acceptance_ids_in_order() {

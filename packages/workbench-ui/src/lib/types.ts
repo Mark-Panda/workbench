@@ -188,6 +188,18 @@ export interface DraftCaseSummary {
   feishu_record_url?: string | null;
 }
 
+export interface RequirementImportJob {
+  id: string;
+  source_ref: string;
+  revision: string;
+  state: "queued" | "running" | "succeeded" | "failed" | "needs_reconciliation";
+  stage: "queued" | "reading" | "drafting" | "publishing" | "saving" | "done";
+  error_message: string | null;
+  prd_document_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface PrdDocumentSummary {
   prd_document_id: string;
   title: string;
@@ -912,6 +924,8 @@ export interface DeviceTestCaseItem {
   visibility_scope: string;
   title: string;
   platform: string;
+  revision: number;
+  review_status: "draft" | "reviewed" | "archived";
   preconditions: string | null;
   steps_spec: unknown;
   tags: string[];
@@ -957,6 +971,17 @@ export interface DeviceAgentEvidenceProofFile {
 }
 
 export interface DeviceAgentEvidenceSummary {
+  purpose?: "trial" | "acceptance";
+  case_snapshot?: {
+    id: string;
+    title: string;
+    revision: number;
+    review_status: string;
+    preconditions?: string | null;
+    steps_spec: unknown;
+  } | null;
+  assertions?: { id: string; step_index: number; expected: string; verification: string }[];
+  credential_usage?: "historical_unverified";
   executor?: {
     user_id: string;
     display_name: string;
@@ -1047,6 +1072,7 @@ export interface CreateTestCredentialPayload {
 }
 
 export interface StartBatchDeviceAgentRunPayload {
+  purpose?: "trial" | "acceptance";
   agent_id?: string | null;
   test_case_ids: string[];
   device_ids: string[];

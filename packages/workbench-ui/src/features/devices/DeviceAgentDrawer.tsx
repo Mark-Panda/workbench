@@ -140,9 +140,11 @@ export function DeviceAgentDrawer({
     return () => controller.abort();
   }, [loadMetadata]);
 
-  // 轮询运行中任务轨迹
+  const runPending = activeRun?.status === "queued" || activeRun?.status === "running";
+
+  // 排队和执行共用同一运行 ID，持续查询直到终态。
   useEffect(() => {
-    if (!activeRun || activeRun.status !== "running") {
+    if (!activeRun || !runPending) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -150,7 +152,7 @@ export function DeviceAgentDrawer({
         .getDeviceAgentRun(projectId, activeRun.id)
         .then((updated) => {
           setActiveRun(updated);
-          if (updated.status !== "running") {
+          if (updated.status !== "queued" && updated.status !== "running") {
             void loadMetadata();
           }
         })
@@ -159,7 +161,7 @@ export function DeviceAgentDrawer({
         });
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [api, projectId, activeRun, loadMetadata]);
+  }, [api, projectId, activeRun, loadMetadata, runPending]);
 
   // 自动按授权接口拉取步骤截图 Blob
   useEffect(() => {
@@ -560,7 +562,7 @@ export function DeviceAgentDrawer({
               </div>
 
               <div className="flex items-center gap-2">
-                {activeRun?.status === "running" && (
+                {runPending && (
                   <button
                     type="button"
                     onClick={() => void handleCancel()}
@@ -572,7 +574,7 @@ export function DeviceAgentDrawer({
                 )}
                 <button
                   type="submit"
-                  disabled={busy || activeRun?.status === "running"}
+                  disabled={busy || runPending}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                 >
                   {busy ? (
@@ -621,15 +623,16 @@ export function DeviceAgentDrawer({
                     className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${badgeClass(
                       activeRun.acceptance_outcome === "passed"
                         ? "emerald"
-                        : activeRun.status === "running"
+                        : runPending
                           ? "blue"
                           : activeRun.acceptance_outcome === "failed" ? "rose" : "amber",
                     )}`}
                   >
-                    {activeRun.status === "running" && <Loader2 className="w-3 h-3 animate-spin" />}
+                    {runPending && <Loader2 className="w-3 h-3 animate-spin" />}
                     {activeRun.acceptance_outcome === "passed" && <CheckCircle2 className="w-3 h-3" />}
                     {activeRun.acceptance_outcome === "failed" && <AlertTriangle className="w-3 h-3" />}
                     {activeRun.status === "needs_reconciliation" ? "动作结果待核对"
+                      : activeRun.status === "queued" ? "排队中"
                       : activeRun.status === "running" ? "运行中"
                       : activeRun.status === "cancelled" ? "已取消"
                       : activeRun.acceptance_outcome === "passed" ? "验收通过"
@@ -659,7 +662,7 @@ export function DeviceAgentDrawer({
                   <div className="text-xs text-slate-400 text-center py-6">
                     {activeRun.status === "running"
                       ? "正在通过隧道采集真机/PC 画面并由云端 Agent 规划首步动作..."
-                      : "暂无步骤轨迹"}
+                      : activeRun.status === "queued" ? "等待设备空闲及上次使用洗消完成…" : "暂无步骤轨迹"}
                   </div>
                 ) : (
                   (activeRun.steps ?? []).map((st) => (

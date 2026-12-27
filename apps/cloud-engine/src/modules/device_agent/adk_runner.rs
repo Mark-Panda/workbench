@@ -84,7 +84,6 @@ struct DeviceAdkContext {
     lease: DeviceLeaseDto,
     platform: String,
     edge_ref: Option<String>,
-    bound: BoundAgentProfile,
     active_stream_id: Option<String>,
     cancel_rx: watch::Receiver<bool>,
     state: Mutex<DeviceAdkMutableState>,
@@ -241,6 +240,9 @@ impl Tool for DeviceControlTool {
                 return Ok(json!({ "status": "already_finished" }));
             }
         }
+        self.ctx.service.authorize_active_run(
+            &self.ctx.tenant_id, &self.ctx.project_id, &self.ctx.run_id, &self.ctx.lease,
+        ).await.map_err(AdkError::tool)?;
 
         let t0 = Instant::now();
 
@@ -379,7 +381,6 @@ impl Tool for DeviceControlTool {
                 &self.ctx.platform,
                 self.ctx.edge_ref.as_deref(),
                 &decision,
-                &self.ctx.bound.credential_secrets,
             )
             .await
             .map_err(|e| AdkError::tool(format!("边缘设备动作下发失败：{e}")))?;
@@ -393,6 +394,9 @@ impl Tool for DeviceControlTool {
         };
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
 
+        self.ctx.service.authorize_active_run(
+            &self.ctx.tenant_id, &self.ctx.project_id, &self.ctx.run_id, &self.ctx.lease,
+        ).await.map_err(AdkError::tool)?;
         let next_screen = capture_post_action_observation(
             &self.ctx,
             current_step_preview,
@@ -400,6 +404,9 @@ impl Tool for DeviceControlTool {
             action_done_ms + 250,
         )
         .await;
+        self.ctx.service.authorize_active_run(
+            &self.ctx.tenant_id, &self.ctx.project_id, &self.ctx.run_id, &self.ctx.lease,
+        ).await.map_err(AdkError::tool)?;
 
         let after_art_id = next_screen
             .as_ref()
@@ -507,6 +514,7 @@ pub(super) async fn run_device_agent_with_adk(
     model: Arc<dyn Llm>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<DeviceAdkRunOutcome, String> {
+    service.authorize_active_run(tenant_id, project_id, run_id, lease).await?;
     // 1. 若为 Skydive 模式，启动边缘实时帧流
     let active_stream_id = if req.mode == DeviceAgentMode::RealtimeStream {
         let sid = service
@@ -538,7 +546,15 @@ pub(super) async fn run_device_agent_with_adk(
         edge_ref,
         active_stream_id.as_deref(),
     )
-    .await?;
+    .await;
+    let active = service.authorize_active_run(tenant_id, project_id, run_id, lease).await;
+    if initial_screen.is_err() || active.is_err() {
+        if let Some(stream) = &active_stream_id {
+            let _ = service.stop_edge_stream(stream).await;
+        }
+    }
+    active?;
+    let initial_screen = initial_screen?;
 
     let initial_frames_observed = initial_screen.frame_seq.unwrap_or(0) as i32;
     let initial_ui_compact = compact_ui_tree(&initial_screen.ui_tree);
@@ -561,7 +577,6 @@ pub(super) async fn run_device_agent_with_adk(
         lease: lease.clone(),
         platform: platform.to_string(),
         edge_ref: edge_ref.map(ToString::to_string),
-        bound: bound.clone(),
         active_stream_id: active_stream_id.clone(),
         cancel_rx: cancel_rx.clone(),
         state: Mutex::new(DeviceAdkMutableState {
@@ -592,7 +607,10 @@ pub(super) async fn run_device_agent_with_adk(
         .model(Arc::clone(&model))
         .temperature(bound.temperature.unwrap_or(0.1).clamp(0.0, 1.0))
         .max_output_tokens(1536)
-        .max_iterations(u32::from(req.max_steps) + 2)
+        .max_iterations(
+            (u32::from(req.max_steps) + 2)
+                .min(bound.max_steps.unwrap_or(32).clamp(1, 32) as u32),
+        )
         .tool_execution_strategy(ToolExecutionStrategy::Sequential)
         .history_processor(Box::new(|_cb_ctx, mut contents| {
             Box::pin(async move {
@@ -733,7 +751,18 @@ pub(super) async fn run_device_agent_with_adk(
     let mut last_model_text = String::new();
     let mut stream_err: Option<String> = None;
 
-    while let Some(item) = stream.next().await {
+    let remaining = (lease.expires_at - chrono::Utc::now()).to_std().unwrap_or_default();
+    let timeout = tokio::time::sleep(remaining);
+    tokio::pin!(timeout);
+    loop {
+        let item = tokio::select! {
+            _ = &mut timeout => {
+                stream_err = Some("设备 Agent 执行期限已到".into());
+                break;
+            }
+            item = stream.next() => item,
+        };
+        let Some(item) = item else { break };
         match item {
             Ok(ev) => {
                 if ev.llm_response.partial {
@@ -768,6 +797,7 @@ pub(super) async fn run_device_agent_with_adk(
         }
     }
     cancel_task.abort();
+    drop(stream);
 
     // 7. 汇总最终状态与指标
     let st = ctx.state.lock().await;
@@ -776,7 +806,7 @@ pub(super) async fn run_device_agent_with_adk(
     } else if let Some((ref final_st, ref final_v)) = st.final_outcome {
         (final_st.clone(), final_v.clone())
     } else if let Some(err_msg) = stream_err {
-        return Err(err_msg);
+        ("failed".to_owned(), err_msg)
     } else if !last_model_text.is_empty() {
         ("completed".to_string(), format!("未提交结构化验收结论。Agent 摘要：{last_model_text}"))
     } else {

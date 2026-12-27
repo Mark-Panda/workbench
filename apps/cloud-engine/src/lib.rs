@@ -230,6 +230,7 @@ impl AppState {
                 .with_memories(memories.clone())
                 .with_feishu_bot(feishu_bot.clone());
         feishu_bot.set_approval_handler(Arc::new(agent_ops.clone()));
+        let requirements = requirements.with_agent_ops(agent_ops.clone());
         let workspace = WorkspaceSummaryService::new(pool.clone(), authz.clone());
         let test_runs = TestRunService::new(
             pool.clone(),

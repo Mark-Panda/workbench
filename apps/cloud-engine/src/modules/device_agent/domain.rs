@@ -34,9 +34,19 @@ impl DeviceAgentMode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRunPurpose {
+    #[default]
+    Trial,
+    Acceptance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartDeviceAgentRunRequest {
     pub device_id: String,
+    #[serde(default)]
+    pub purpose: DeviceRunPurpose,
     #[serde(default)]
     pub goal: String,
     #[serde(default)]
@@ -65,6 +75,8 @@ pub struct StartDeviceAgentRunRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartBatchDeviceAgentRunRequest {
+    #[serde(default)]
+    pub purpose: DeviceRunPurpose,
     #[serde(default)]
     pub agent_id: Option<String>,
     #[serde(default)]
@@ -160,6 +172,8 @@ pub struct DeviceTestCaseDto {
     pub visibility_scope: String,
     pub title: String,
     pub platform: String,
+    pub revision: i32,
+    pub review_status: String,
     pub preconditions: Option<String>,
     pub steps_spec: Value,
     pub tags: Vec<String>,

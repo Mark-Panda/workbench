@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue};
@@ -13,7 +14,9 @@ use cloud_engine::infra::mail::InMemoryMailDelivery;
 use cloud_engine::infra::seed::{run_idempotent_dev_seed, LocalScenarioIds};
 use cloud_engine::infra::storage::ObjectStorage;
 use cloud_engine::modules::requirements::connectors::{
-    StubBaseFaultMode, StubCloudDraftAgent, StubFeishuBaseClient, StubFeishuDocxClient,
+    CloudDraftAgent, ConnectorError, DocxRevisionSnapshot, DraftCaseProposal,
+    DraftRequestGuard, PrdMindmapTree, StubBaseFaultMode, StubCloudDraftAgent,
+    StubFeishuBaseClient, StubFeishuDocxClient,
 };
 use cloud_engine::modules::test_runs::executor::PlaywrightWebExecutor;
 use cloud_engine::modules::test_runs::service::StepDispatchResult;
@@ -44,6 +47,10 @@ impl Drop for P0305Harness {
 }
 
 async fn setup_harness() -> P0305Harness {
+    setup_harness_with_agent(None).await
+}
+
+async fn setup_harness_with_agent(agent: Option<Arc<dyn CloudDraftAgent>>) -> P0305Harness {
     let config = AppConfig::from_env().expect("load config");
     let admin_pool = connect_pool(&config.database_admin_url, 4)
         .await
@@ -77,7 +84,7 @@ async fn setup_harness() -> P0305Harness {
         mail,
         clock,
         docx_stub.clone(),
-        draft_stub.clone(),
+        agent.unwrap_or_else(|| draft_stub.clone()),
         base_stub.clone(),
     );
     let router = build_api_router(state.clone());
@@ -109,6 +116,147 @@ async fn login_user(client: &Client, base_url: &str, email: &str) -> String {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
     body["data"]["access_token"].as_str().unwrap().to_string()
+}
+
+#[derive(Default)]
+struct PausedDraftAgent {
+    drafting: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    malformed: AtomicBool,
+    received_skill: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CloudDraftAgent for PausedDraftAgent {
+    async fn draft_cases(
+        &self,
+        snapshot: &DocxRevisionSnapshot,
+    ) -> Result<Vec<DraftCaseProposal>, ConnectorError> {
+        self.drafting.notify_one();
+        self.resume.notified().await;
+        if self.malformed.load(Ordering::Relaxed) {
+            return Err(ConnectorError::Unavailable("cloud mindmap model output was not valid json".to_owned()));
+        }
+        StubCloudDraftAgent::default().draft_cases(snapshot).await
+    }
+
+    async fn draft_complete_mindmap(
+        &self,
+        snapshot: &DocxRevisionSnapshot,
+        _agent_system_prompt: Option<&str>,
+        _agent_temperature: Option<f32>,
+        reference_context: &str,
+        guard: &DraftRequestGuard<'_>,
+    ) -> Result<(PrdMindmapTree, Vec<DraftCaseProposal>), ConnectorError> {
+        guard().await?;
+        let context: Value = serde_json::from_str(reference_context).unwrap();
+        self.received_skill.store(
+            context["skills"][0]["content"] == "验证状态变更后刷新页面"
+                && context["skills"][0]["version"] == 2,
+            Ordering::Relaxed,
+        );
+        let mut cases = self.draft_cases(snapshot).await?;
+        let template = cases[0].clone();
+        for i in cases.len()..12 {
+            let mut case = template.clone();
+            case.acceptance_id = format!("AC-{}", 100 + i);
+            case.title = format!("保存第 {i} 个用例");
+            case.module_path = Some(if i % 2 == 0 { "模块 A / 场景" } else { "模块 B / 场景" }.to_owned());
+            cases.push(case);
+        }
+        Ok((PrdMindmapTree::from_flat_cases(&snapshot.title, &cases), cases))
+    }
+}
+
+#[tokio::test]
+async fn feishu_import_job_queue_progress_privacy_and_interruption() {
+    let agent = Arc::new(PausedDraftAgent::default());
+    let h = setup_harness_with_agent(Some(agent.clone())).await;
+    let api = Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build().unwrap();
+    let owner = login_user(&api, &h.base_url, LocalScenarioIds::EMAIL_MAINTAINER).await;
+    let another_member = login_user(&api, &h.base_url, LocalScenarioIds::EMAIL_A).await;
+    let url = format!("{}/api/v1/prd/import-jobs", h.base_url);
+    let project = LocalScenarioIds::PROJECT_WEB_PILOT;
+    let key = format!("doc_async_{}", ulid::Ulid::generate());
+    let skill_id = format!("{key}_skill");
+    let agent_id = format!("{key}_agent");
+    sqlx::query("INSERT INTO skills (id, tenant_id, project_id, visibility_scope, name, category, description, content_md, version)
+                 VALUES ($1,$2,$3,'project',$1,'testing','合成技能','验证状态变更后刷新页面',2)")
+        .bind(&skill_id).bind(LocalScenarioIds::TENANT_PILOT).bind(project)
+        .execute(&h.admin_pool).await.unwrap();
+    sqlx::query("INSERT INTO agents (id, tenant_id, project_id, visibility_scope, name, category, system_prompt, bound_skill_ids)
+                 VALUES ($1,$2,$3,'project',$1,'prd','合成 Agent',$4)")
+        .bind(&agent_id).bind(LocalScenarioIds::TENANT_PILOT).bind(project).bind(json!([skill_id]))
+        .execute(&h.admin_pool).await.unwrap();
+    let queue = async |doc: String| {
+        let response = api.post(&url)
+            .bearer_auth(&owner).header("x-project-id", project)
+            .json(&json!({"doc_token":doc,"revision":"rev-1","agent_id":agent_id}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()["data"].clone()
+    };
+    let jobs = async |bearer: String| {
+        let response = api.get(&url).bearer_auth(bearer)
+            .header("x-project-id", project).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<Value>().await.unwrap()["data"].as_array().unwrap().clone()
+    };
+    let queued = queue(key.clone()).await;
+    let job_id = queued["id"].as_str().unwrap();
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queue(format!("https://test.feishu.cn/docx/{key}?from=copy")).await["id"], job_id);
+    assert!(!jobs(another_member).await.iter().any(|row| row["id"] == job_id));
+
+    let worker = h.state.requirements.clone();
+    let processing = tokio::spawn(async move { worker.process_import_job().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent.drafting.notified())
+        .await.expect("worker reached the model without holding the HTTP request");
+    let current = jobs(owner.clone()).await.into_iter().find(|row| row["id"] == job_id).unwrap();
+    assert_eq!(current["state"], "running");
+    assert_eq!(current["stage"], "drafting");
+    agent.resume.notify_one();
+    processing.await.unwrap();
+    let done = jobs(owner.clone()).await.into_iter().find(|row| row["id"] == job_id).unwrap();
+    assert_eq!(done["state"], "succeeded");
+    assert_eq!(done["stage"], "done");
+    assert!(done["prd_document_id"].is_string());
+    assert!(agent.received_skill.load(Ordering::Relaxed));
+    let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_cases WHERE prd_id=$1")
+        .bind(done["prd_document_id"].as_str().unwrap()).fetch_one(&h.admin_pool).await.unwrap();
+    assert_eq!(saved, 12);
+
+    h.docx_stub.set_unavailable(true);
+    let failing = queue(format!("{key}_failure")).await;
+    h.state.requirements.process_import_job().await.unwrap();
+    let failed = jobs(owner.clone()).await.into_iter().find(|row| row["id"] == failing["id"]).unwrap();
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["stage"], "reading");
+    assert!(failed["error_message"].is_string());
+    assert!(failed["prd_document_id"].is_null());
+
+    h.docx_stub.set_unavailable(false);
+    agent.malformed.store(true, Ordering::Relaxed);
+    let malformed = queue(format!("{key}_malformed")).await;
+    agent.resume.notify_one();
+    h.state.requirements.process_import_job().await.unwrap();
+    let failed = jobs(owner.clone()).await.into_iter().find(|row| row["id"] == malformed["id"]).unwrap();
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["stage"], "drafting");
+    assert!(failed["error_message"].as_str().unwrap().contains("格式无效"));
+    assert!(failed["prd_document_id"].is_null());
+
+    let interrupted = queue(format!("{key}_interrupted")).await;
+    sqlx::query("UPDATE requirement_import_jobs SET state='running', stage='publishing',
+                 deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(interrupted["id"].as_str().unwrap()).execute(&h.admin_pool).await.unwrap();
+    h.state.requirements.process_import_job().await.unwrap();
+    let history = jobs(owner.clone()).await;
+    let reconciled = history.iter().find(|row| row["id"] == interrupted["id"]).unwrap();
+    assert_eq!(reconciled["state"], "needs_reconciliation");
+    assert_eq!(queue(format!("{key}_interrupted")).await["id"], interrupted["id"]);
 }
 
 async fn spawn_web_target_with_fingerprint(
@@ -265,12 +413,16 @@ async fn p0_03_ac03_docx_drafts_base_sync_dedup_frozen_isolation_and_timeout_rec
         .map(|c| c["test_case_id"].as_str().unwrap().to_string())
         .collect();
 
-    // 3. 入站事件重放 -> 去重不新建用例
+    // 3. 同一文档从完整链接重放 -> 去重不新建用例
     let replay_import: Value = client
         .post(format!("{}/api/v1/prd/import-feishu", h.base_url))
         .header(AUTHORIZATION, format!("Bearer {token_maint}"))
         .header("X-Project-Id", LocalScenarioIds::PROJECT_WEB_PILOT)
-        .json(&json!({ "doc_token": doc_token, "revision": "rev-1", "event_id": "evt_1_replay" }))
+        .json(&json!({
+            "doc_token": format!("https://test.feishu.cn/docx/{doc_token}?from=copy"),
+            "revision": "rev-1",
+            "event_id": "evt_1_replay"
+        }))
         .send()
         .await
         .unwrap()

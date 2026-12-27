@@ -427,16 +427,55 @@ impl DeviceLeaseService {
         device_id: &str,
         req: AcquireLeaseRequest,
     ) -> Result<LeaseWithTicketDto, AppError> {
+        let (lease, viewport, _, _) = self.acquire_lease_for(actor, project_id, device_id, req, None).await?;
+        Ok(LeaseWithTicketDto {
+            lease,
+            viewport: viewport.ok_or_else(|| AppError::Internal(anyhow::anyhow!("missing manual viewport ticket")))?,
+        })
+    }
+
+    pub(crate) async fn acquire_test_lease(
+        &self,
+        actor: &ActorContext,
+        project_id: &str,
+        device_id: &str,
+        run_id: &str,
+        duration_seconds: i64,
+    ) -> Result<(DeviceLeaseDto, String, Option<String>), AppError> {
+        let (lease, _, platform, edge_ref) = self.acquire_lease_for(
+            actor, project_id, device_id, AcquireLeaseRequest { duration_minutes: 30 }, Some((run_id, duration_seconds)),
+        ).await?;
+        Ok((lease, platform, edge_ref))
+    }
+
+    pub(crate) async fn edge_connected(&self, tenant_id: &str, edge_agent_id: &str) -> bool {
+        self.events.is_edge_agent_online(tenant_id, edge_agent_id).await
+    }
+
+    async fn acquire_lease_for(
+        &self,
+        actor: &ActorContext,
+        project_id: &str,
+        device_id: &str,
+        req: AcquireLeaseRequest,
+        test_run: Option<(&str, i64)>,
+    ) -> Result<(DeviceLeaseDto, Option<ViewportTicketDto>, String, Option<String>), AppError> {
+        let test_run_id = test_run.map(|(run_id, _)| run_id.to_owned());
+        let test_execution = test_run_id.is_some();
         let user = actor
             .as_user()
             .ok_or_else(|| AppError::Forbidden("user identity required".to_string()))?;
         let authz = self.authz.authorize_project(actor, project_id).await?;
         authz.require_action(PermissionKey::TestRead)?;
+        if test_execution {
+            authz.require_action(PermissionKey::TestRun)?;
+        }
         let has_takeover = authz.has_action(PermissionKey::DeviceTakeover);
         let has_test_run = authz.has_action(PermissionKey::TestRun);
         let duration_mins = req.duration_minutes.clamp(1, 60);
         let now = self.clock.now();
-        let expires_at = now + Duration::minutes(duration_mins);
+        let duration_seconds = test_run.map_or(duration_mins * 60, |(_, seconds)| seconds.clamp(1, 3600));
+        let expires_at = now + Duration::seconds(duration_seconds);
 
         let scope = TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
         let tid = authz.tenant_id.clone();
@@ -517,10 +556,12 @@ impl DeviceLeaseService {
                 #[derive(sqlx::FromRow)]
                 struct ExistingLeaseRow {
                     id: String,
+                    project_id: String,
                     edge_agent_id: String,
                     binding_generation: i64,
                     lease_epoch: i64,
                     holder_user_id: String,
+                    purpose: String,
                     state: String,
                     acquired_at: DateTime<Utc>,
                     expires_at: DateTime<Utc>,
@@ -529,8 +570,8 @@ impl DeviceLeaseService {
                     hygiene_detail: Option<String>,
                 }
                 let existing: Option<ExistingLeaseRow> = sqlx::query_as(
-                    "SELECT id, edge_agent_id, binding_generation, lease_epoch, holder_user_id,
-                            state, acquired_at, expires_at, released_at, hygiene_confirmed_at, hygiene_detail
+                    "SELECT id, project_id, edge_agent_id, binding_generation, lease_epoch, holder_user_id,
+                            purpose, state, acquired_at, expires_at, released_at, hygiene_confirmed_at, hygiene_detail
                      FROM device_control_leases
                      WHERE tenant_id = $1 AND device_id = $2
                        AND state IN ('active', 'releasing', 'quarantined')
@@ -543,23 +584,15 @@ impl DeviceLeaseService {
 
                 if let Some(ex) = existing {
                     if ex.state == "active" && ex.expires_at <= now {
-                        // 租约过期且尚未收到边缘洗消确认：转入 quarantined，禁止直接借给他人（08 / runtime-integrations）
-                        sqlx::query(
-                            "UPDATE device_control_leases
-                             SET state = 'quarantined', hygiene_detail = 'lease_expired_awaiting_hygiene', updated_at = $3
-                             WHERE tenant_id = $1 AND id = $2",
-                        )
-                        .bind(&tid)
-                        .bind(&ex.id)
-                        .bind(now)
-                        .execute(&mut **tx)
-                        .await?;
+                        // Keep the exclusive slot closed until edge hygiene is confirmed.
                         return Err(AppError::DeviceLockConflict(
                             "previous lease expired and awaits edge hygiene confirmation"
                                 .to_string(),
                         ));
                     }
-                    if ex.state == "active" && ex.holder_user_id == uid {
+                    if !test_execution && ex.purpose == "manual_takeover"
+                        && ex.state == "active" && ex.holder_user_id == uid && ex.project_id == pid
+                    {
                         return Ok((
                             DeviceLeaseDto {
                                 etag: format_lease_etag(&ex.id, ex.lease_epoch),
@@ -604,7 +637,7 @@ impl DeviceLeaseService {
                     "INSERT INTO device_control_leases
                         (id, tenant_id, project_id, device_id, edge_agent_id, binding_generation,
                          lease_epoch, holder_user_id, purpose, state, acquired_at, expires_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'manual_takeover', 'active', $9, $10, $9)",
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11, $10)",
                 )
                 .bind(&lease_id)
                 .bind(&tid)
@@ -614,10 +647,56 @@ impl DeviceLeaseService {
                 .bind(dev.binding_generation)
                 .bind(next_epoch)
                 .bind(&uid)
+                .bind(if test_execution { "test_execution" } else { "manual_takeover" })
                 .bind(now)
                 .bind(expires_at)
                 .execute(&mut **tx)
                 .await?;
+
+                if let Some(run_id) = test_run_id {
+                    // This transaction already holds the device row lock. Claim and bind
+                    // the run with the lease, or roll back both together.
+                    let current = AuthzService::authorize_user_in_project_tx(tx, &tid, &pid, &uid).await?;
+                    current.require_action(PermissionKey::TestRead)?;
+                    current.require_action(PermissionKey::TestRun)?;
+                    if !(current.has_action(PermissionKey::DeviceTakeover) || is_owner) {
+                        return Err(AppError::Forbidden("missing device.takeover permission".to_owned()));
+                    }
+                    let claimed = sqlx::query(
+                        "UPDATE device_agent_runs r
+                         SET status = 'running', edge_agent_id = $6, control_lease_id = $7,
+                             control_lease_epoch = $8, execution_deadline_at = $9,
+                             started_at = $10, updated_at = $10,
+                             evidence_summary = jsonb_set(
+                                 jsonb_set(evidence_summary, '{target_device,edge_agent_id}', to_jsonb($6::text)),
+                                 '{target_device,lease_id}', to_jsonb($7::text))
+                         WHERE r.tenant_id = $1 AND r.project_id = $2 AND r.device_id = $3
+                           AND r.owner_user_id = $4 AND r.id = $5 AND r.status = 'queued'
+                           AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.owner_user_id AND u.status = 'active')
+                           AND (r.agent_id IS NULL OR EXISTS (
+                             SELECT 1 FROM agents a WHERE a.tenant_id=r.tenant_id AND a.id=r.agent_id
+                               AND a.enabled AND (a.project_id IS NULL OR a.project_id=r.project_id)
+                               AND (a.visibility_scope IN ('project','tenant') OR a.is_builtin OR a.created_by=r.owner_user_id)
+                           ))
+                           AND (r.test_case_id IS NULL OR EXISTS (
+                             SELECT 1 FROM test_cases c WHERE c.tenant_id=r.tenant_id AND c.project_id=r.project_id
+                               AND c.id=r.test_case_id AND c.platform=$11 AND c.review_status<>'archived'
+                               AND (c.visibility_scope='project' OR c.owner_user_id=r.owner_user_id)
+                           ))
+                           AND NOT EXISTS (
+                             SELECT 1 FROM device_agent_runs prev
+                             WHERE prev.tenant_id = r.tenant_id AND prev.device_id = r.device_id
+                               AND (prev.status = 'running' OR
+                                 (prev.status = 'queued' AND (prev.created_at, prev.id) < (r.created_at, r.id)))
+                           )",
+                    )
+                    .bind(&tid).bind(&pid).bind(&did).bind(&uid).bind(&run_id)
+                    .bind(&dev.edge_agent_id).bind(&lease_id).bind(next_epoch).bind(expires_at).bind(now).bind(&dev.platform)
+                    .execute(&mut **tx).await?.rows_affected();
+                    if claimed != 1 {
+                        return Err(AppError::DeviceLockConflict("device run is no longer next in the queue".to_owned()));
+                    }
+                }
 
                 append_audit_log(
                     tx,
@@ -633,7 +712,7 @@ impl DeviceLeaseService {
                             "lease_id": lease_id,
                             "lease_epoch": next_epoch,
                             "binding_generation": dev.binding_generation,
-                            "duration_minutes": duration_mins
+                            "duration_seconds": duration_seconds
                         }),
                         client_ip: None,
                     },
@@ -681,6 +760,9 @@ impl DeviceLeaseService {
             })
             .await;
 
+        if test_execution {
+            return Ok((lease, None, dev_platform, dev_edge_ref));
+        }
         let ticket_exp = now + Duration::seconds(60);
         let claims = ViewportTicketClaims {
             ticket_id: format!("vpt_{}", ulid::Ulid::generate()),
@@ -696,8 +778,8 @@ impl DeviceLeaseService {
             lease_id: Some(lease.lease_id.clone()),
             lease_epoch: Some(lease.lease_epoch),
             exp: ticket_exp.timestamp(),
-            platform: Some(dev_platform),
-            edge_ref: dev_edge_ref,
+            platform: Some(dev_platform.clone()),
+            edge_ref: dev_edge_ref.clone(),
         };
         let ticket = sign_viewport_ticket(&claims, &self.config.jwt_secret)?;
         let ws_url = format!(
@@ -706,19 +788,21 @@ impl DeviceLeaseService {
             lease.device_id
         );
 
-        Ok(LeaseWithTicketDto {
-            viewport: ViewportTicketDto {
+        Ok((
+            lease.clone(),
+            Some(ViewportTicketDto {
                 ticket,
                 tunnel_ws_url: ws_url,
                 device_id: lease.device_id.clone(),
                 binding_generation: lease.binding_generation,
-                can_control: true,
-                lease_id: Some(lease.lease_id.clone()),
-                lease_epoch: Some(lease.lease_epoch),
+                can_control: claims.can_control,
+                lease_id: claims.lease_id,
+                lease_epoch: claims.lease_epoch,
                 expires_at: ticket_exp,
-            },
-            lease,
-        })
+            }),
+            dev_platform,
+            dev_edge_ref,
+        ))
     }
 
     /// `POST /api/v1/test/devices/{id}/lease/renew`：续租前复核实时权限与版本。
@@ -781,10 +865,12 @@ impl DeviceLeaseService {
                     "SELECT id, edge_agent_id, binding_generation, lease_epoch, holder_user_id, acquired_at, expires_at
                      FROM device_control_leases
                      WHERE tenant_id = $1 AND device_id = $2 AND state = 'active'
+                       AND project_id = $3 AND purpose = 'manual_takeover'
                      FOR UPDATE",
                 )
                 .bind(&tid)
                 .bind(&did)
+                .bind(&pid)
                 .fetch_optional(&mut **tx)
                 .await?;
                 let Some(cur) = row else {
@@ -867,13 +953,45 @@ impl DeviceLeaseService {
             .as_user()
             .ok_or_else(|| AppError::Forbidden("user identity required".to_string()))?;
         let authz = self.authz.authorize_project(actor, project_id).await?;
-        let has_takeover = authz.has_action(PermissionKey::DeviceTakeover);
+        self.release_lease_for(
+            &authz.tenant_id, &authz.project_id, &user.user_id, device_id,
+            authz.has_action(PermissionKey::DeviceTakeover), force_clear_quarantine, None,
+        ).await
+    }
+
+    pub(crate) async fn release_test_lease(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        owner_id: &str,
+        device_id: &str,
+        lease_id: &str,
+        lease_epoch: i64,
+    ) -> Result<DeviceLeaseDto, AppError> {
+        // The caller supplies the persisted/claimed run's binding. Cleanup must
+        // still run if the original user's project membership has been revoked.
+        self.release_lease_for(
+            tenant_id, project_id, owner_id, device_id, false, false, Some((lease_id.to_owned(), lease_epoch)),
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn release_lease_for(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        owner_id: &str,
+        device_id: &str,
+        has_takeover: bool,
+        force_clear_quarantine: bool,
+        test_lease: Option<(String, i64)>,
+    ) -> Result<DeviceLeaseDto, AppError> {
         let now = self.clock.now();
 
-        let scope = TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
-        let tid = authz.tenant_id.clone();
-        let pid = authz.project_id;
-        let uid = user.user_id.clone();
+        let scope = TenantScope::with_project(tenant_id, project_id);
+        let tid = tenant_id.to_owned();
+        let pid = project_id.to_owned();
+        let uid = owner_id.to_owned();
         let did = device_id.to_string();
 
         let (dto, privacy_policy, dev_platform, dev_edge_ref) =
@@ -906,6 +1024,7 @@ impl DeviceLeaseService {
                     lease_epoch: i64,
                     holder_user_id: String,
                     holder_name: Option<String>,
+                    purpose: String,
                     state: String,
                     acquired_at: DateTime<Utc>,
                     expires_at: DateTime<Utc>,
@@ -913,20 +1032,34 @@ impl DeviceLeaseService {
                 let row: Option<LeaseRow> = sqlx::query_as(
                     "SELECT l.id, l.edge_agent_id, l.binding_generation, l.lease_epoch,
                             l.holder_user_id, u.display_name AS holder_name,
-                            l.state, l.acquired_at, l.expires_at
+                            l.purpose, l.state, l.acquired_at, l.expires_at
                      FROM device_control_leases l
                      LEFT JOIN users u ON u.id = l.holder_user_id
                      WHERE l.tenant_id = $1 AND l.device_id = $2
                        AND l.state IN ('active', 'releasing', 'quarantined')
+                       AND l.project_id = $3
                      FOR UPDATE OF l",
                 )
                 .bind(&tid)
                 .bind(&did)
+                .bind(&pid)
                 .fetch_optional(&mut **tx)
                 .await?;
                 let Some(cur) = row else {
                     return Err(AppError::NotFound);
                 };
+
+                match &test_lease {
+                    Some((id, epoch)) if cur.purpose == "test_execution"
+                        && cur.id == *id && cur.lease_epoch == *epoch
+                        && cur.holder_user_id == uid
+                        && cur.state != "releasing" => {}
+                    None if cur.purpose == "manual_takeover"
+                        || (force_clear_quarantine && cur.state == "quarantined") => {}
+                    _ => return Err(AppError::DeviceLockConflict(
+                        "当前租约不属于本次操作；不会释放其它运行的租约".into(),
+                    )),
+                }
 
                 let is_holder = cur.holder_user_id == uid;
                 if !(is_holder || is_owner || has_takeover) {
@@ -1020,7 +1153,7 @@ impl DeviceLeaseService {
 
         self.events
             .publish_tunnel_control(TunnelControlEvent {
-                tenant_id: authz.tenant_id,
+                tenant_id: tenant_id.to_owned(),
                 kind: "lease_released".to_string(),
                 agent_id: Some(dto.edge_agent_id.clone()),
                 device_id: Some(dto.device_id.clone()),
@@ -1275,10 +1408,12 @@ impl DeviceLeaseService {
                     let active: Option<(String, i64, i64, String, DateTime<Utc>)> = sqlx::query_as(
                         "SELECT id, lease_epoch, binding_generation, holder_user_id, expires_at
                          FROM device_control_leases
-                         WHERE tenant_id = $1 AND device_id = $2 AND state = 'active'",
+                         WHERE tenant_id = $1 AND device_id = $2 AND state = 'active'
+                           AND project_id = $3 AND purpose = 'manual_takeover'",
                     )
                     .bind(&tid)
                     .bind(&did)
+                    .bind(&pid)
                     .fetch_optional(&mut **tx)
                     .await?;
                     let Some((lid, epoch, bgen, holder, exp)) = active else {
@@ -1417,7 +1552,7 @@ impl DeviceLeaseService {
                 let lease: Option<(String, String, i64, DateTime<Utc>)> = sqlx::query_as(
                     "SELECT state, holder_user_id, lease_epoch, expires_at
                      FROM device_control_leases
-                     WHERE tenant_id = $1 AND id = $2 AND device_id = $3",
+                     WHERE tenant_id = $1 AND id = $2 AND device_id = $3 AND purpose = 'manual_takeover'",
                 )
                 .bind(&tid)
                 .bind(&lid)

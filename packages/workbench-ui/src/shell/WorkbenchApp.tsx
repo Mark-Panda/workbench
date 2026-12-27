@@ -1195,7 +1195,10 @@ export function WorkbenchApp() {
             )}
           </div>
         ) : section === "requirements" ? (
-          <RequirementsFeature api={api} projectId={activeProject.id} permissions={permissions} />
+          <RequirementsFeature
+            key={`${account.user.id}:${activeProject.id}`}
+            api={api} projectId={activeProject.id} permissions={permissions}
+          />
         ) : section === "delivery" ? (
           <DeliveryFeature api={api} projectId={activeProject.id} />
         ) : (

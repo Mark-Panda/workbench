@@ -204,6 +204,8 @@ Agent 的 `model_binding` 接受 `{ mode: "default" }` 或 `{ mode: "explicit", 
 | :--- | :--- | :--- | :--- |
 | `GET` | `/prd` | Viewer+ | **分页查询飞书需求拆解任务列表**（返回每份需求的飞书修订号、当前拆解/同步阶段百分比 `progress_pct`、`stage_label`、飞书用例数与最近通过率） |
 | `POST` | `/prd/import-feishu` | Developer/QA+ | 传入飞书云文档 (`/docx/`) 或飞书知识库 (`/wiki/`) 链接，云端预检飞书阅读权限、拉取全量 Block 树与原型图并开启 `drive.file.edit_v1` 修订变更订阅 |
+| `POST` | `/prd/import-jobs` | `requirements.edit` | 工作台异步入口。接收 `doc_token`、`revision`、可选 `agent_id`；入队持久化后返回 `202` 和任务快照。相同用户重复提交同一文档和修订时复用进行中的任务。 |
+| `GET` | `/prd/import-jobs` | `requirements.read` | 读取当前项目中调用者本人提交的最近 50 条导入任务，进行中的任务优先。返回 `id`、`source_ref`、`revision`、`state`、`stage`、`error_message`、`prd_document_id`、`created_at` 和 `updated_at`。 |
 | `GET` | `/prd/{prd_id}/feishu-conflicts` | QA/Dev+ | **飞书双向冲突检测**：检测绑定的飞书多维表格/飞书项目是否存在外部人工修订差异，供前端「暂存审核台」展示合并提示横幅 |
 | `POST` | `/prd/{prd_id}/generate-spec` | Developer+ | **100% 云端 Agent 推理**：结合关联仓库 `Repo-Map` 与长期记忆流式生成技术方案与结构化测试用例草案 |
 | `POST` | `/prd/{prd_id}/publish-feishu-doc` | Developer+ | 将协同定稿的技术方案（含 Mermaid 图与增量 DDL）一键发布为新的飞书知识库子文档并回填飞书项目需求卡 |

@@ -67,6 +67,7 @@ import type {
   ProjectSummary,
   RegisteredDevice,
   RequirementBaselineSummary,
+  RequirementImportJob,
   ReviewedCaseListItem,
   RunListResponse,
   RunReport,
@@ -102,6 +103,22 @@ export class ApiClientError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function parseRequirementImportJob(data: unknown, status: number): RequirementImportJob {
+  const invalid = () =>
+    new ApiClientError(status, "INVALID_RESPONSE", "无法读取服务端返回的导入任务", "");
+  if (!isRecord(data)) throw invalid();
+  const { id, source_ref, revision, state, stage, error_message, prd_document_id, created_at, updated_at } = data;
+  if (
+    typeof id !== "string" || typeof source_ref !== "string" || typeof revision !== "string" ||
+    (state !== "queued" && state !== "running" && state !== "succeeded" && state !== "failed" && state !== "needs_reconciliation") ||
+    (stage !== "queued" && stage !== "reading" && stage !== "drafting" && stage !== "publishing" && stage !== "saving" && stage !== "done") ||
+    (error_message !== null && typeof error_message !== "string") ||
+    (prd_document_id !== null && typeof prd_document_id !== "string") ||
+    typeof created_at !== "string" || typeof updated_at !== "string"
+  ) throw invalid();
+  return { id, source_ref, revision, state, stage, error_message, prd_document_id, created_at, updated_at };
 }
 
 function unwrapEnvelope<T>(raw: unknown, status: number): T {
@@ -147,7 +164,7 @@ export class WorkbenchApiClient {
       authenticated?: boolean;
       retriedAfterRefresh?: boolean;
     } = {},
-  ): Promise<{ data: T; etag: string | null }> {
+  ): Promise<{ data: T; etag: string | null; status: number }> {
     const headers: Record<string, string> = {
       ...(opts.headers ?? {}),
     };
@@ -213,7 +230,7 @@ export class WorkbenchApiClient {
       throw new ApiClientError(resp.status, "HTTP_ERROR", `HTTP ${resp.status}`, "");
     }
 
-    return { data: unwrapEnvelope<T>(parsed, resp.status), etag };
+    return { data: unwrapEnvelope<T>(parsed, resp.status), etag, status: resp.status };
   }
 
   async register(email: string, displayName: string, password: string): Promise<void> {
@@ -310,22 +327,35 @@ export class WorkbenchApiClient {
     return data;
   }
 
-  async importFeishuDocx(
+  async queueFeishuImport(
     projectId: string,
     docToken: string,
     revision: string,
     agentId?: string | null,
-  ): Promise<unknown> {
-    const { data } = await this.request<unknown>("/api/v1/prd/import-feishu", {
+    signal?: AbortSignal,
+  ): Promise<RequirementImportJob> {
+    const { data, status } = await this.request<unknown>("/api/v1/prd/import-jobs", {
       method: "POST",
       headers: { "X-Project-Id": projectId },
+      signal,
       body: {
         doc_token: docToken,
         revision,
         ...(agentId ? { agent_id: agentId } : {}),
       },
     });
-    return data;
+    return parseRequirementImportJob(data, status);
+  }
+
+  async listFeishuImports(projectId: string, signal?: AbortSignal): Promise<RequirementImportJob[]> {
+    const { data, status } = await this.request<unknown>("/api/v1/prd/import-jobs", {
+      headers: { "X-Project-Id": projectId },
+      signal,
+    });
+    if (!Array.isArray(data)) {
+      throw new ApiClientError(status, "INVALID_RESPONSE", "无法读取服务端返回的导入任务", "");
+    }
+    return data.map((item: unknown) => parseRequirementImportJob(item, status));
   }
 
   async resplitFeishuPrd(

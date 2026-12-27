@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shared_protocol::ViewportControlAction;
 use sqlx::PgPool;
@@ -27,17 +27,17 @@ use crate::modules::authz::domain::PermissionKey;
 use crate::modules::authz::service::AuthzService;
 use crate::modules::device_agent::adk_runner::run_device_agent_with_adk;
 use crate::modules::device_agent::domain::{
-    build_step_input_payload, build_step_output_payload, mask_account_identifier,
+    build_step_input_payload, build_step_output_payload,
     render_evidence_markdown, validate_start_request, BatchRunDispatchDto, BatchRunErrorDto,
-    BudgetCheck, CreateDeviceTestCaseRequest, CreateTestCredentialRequest, DeviceAgentMode,
+    BudgetCheck, CreateDeviceTestCaseRequest, CreateTestCredentialRequest, DeviceAgentMode, DeviceRunPurpose,
     DeviceAgentRunDto, DeviceAgentStepDto, DeviceTestCaseDto, RunBudgetGuard,
     StartBatchDeviceAgentRunRequest, StartDeviceAgentRunRequest, TestCredentialDto,
     VlmAgentDecision,
 };
 use crate::modules::device_agent::planner::{DeviceAgentPlanner, PlannerContext};
-use crate::modules::edge::leases::{AcquireLeaseRequest, DeviceLeaseService};
+use crate::modules::edge::leases::DeviceLeaseService;
 use crate::modules::feishu_bot::service::PersonalFeishuBotService;
-use crate::modules::identity::domain::{sha256_hex, ActorContext};
+use crate::modules::identity::domain::{sha256_hex, ActorContext, UserActor};
 use crate::modules::memories::service::MemoryService;
 use crate::modules::models::domain::RouteEntry;
 use crate::modules::tunnel::{
@@ -54,7 +54,7 @@ struct StreamStartData {
     stream_id: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct BoundAgentProfile {
     pub(super) agent_id: Option<String>,
     pub(super) agent_name: Option<String>,
@@ -64,10 +64,42 @@ pub(super) struct BoundAgentProfile {
     pub(super) temperature: Option<f32>,
     pub(super) model_mode: Option<String>,
     pub(super) primary_model_id: Option<String>,
+    pub(super) max_steps: Option<i32>,
+    pub(super) timeout_seconds: Option<i32>,
     pub(super) test_case_id: Option<String>,
     pub(super) test_case_title: Option<String>,
-    /// 仅在云端内存驻留的加密凭据解密映射（cred_id -> (username, plaintext_password)），严禁进入日志/模型上下文/DB。
-    pub(super) credential_secrets: HashMap<String, (String, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DeviceExecutionSpec {
+    request: StartDeviceAgentRunRequest,
+    profile: BoundAgentProfile,
+    route: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct QueuedDeviceRun {
+    id: String,
+    owner_user_id: String,
+    display_name: String,
+    email: String,
+    online_edge_id: Option<String>,
+    execution_spec: sqlx::types::Json<DeviceExecutionSpec>,
+}
+
+#[derive(sqlx::FromRow, Serialize)]
+struct FrozenDeviceCase {
+    id: String,
+    title: String,
+    platform: String,
+    preconditions: Option<String>,
+    steps_spec: Value,
+    prd_id: Option<String>,
+    prd_version: Option<i32>,
+    source_revision: Option<String>,
+    revision: i32,
+    review_status: String,
+    acceptance_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +109,16 @@ struct ResolvedDeviceLlmTarget {
     api_key: Option<String>,
     upstream_model: String,
     display_label: String,
+    config_pin: Option<(String, i64, i64)>,
+}
+
+impl ResolvedDeviceLlmTarget {
+    fn route_pin(&self) -> String {
+        sha256_hex(
+            &serde_json::to_string(&(&self.provider_type, &self.base_url, &self.upstream_model, &self.config_pin))
+                .expect("model route can be serialized"),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -401,13 +443,14 @@ impl DeviceAgentService {
                     errors.push(BatchRunErrorDto {
                         device_id: device_id.clone(),
                         test_case_id: case_id.clone(),
-                        reason: "单次批量调度上限为 20 个并发任务".to_string(),
+                        reason: "单次批量调度上限为 20 个任务".to_string(),
                     });
                     continue;
                 }
                 dispatched += 1;
                 let single = StartDeviceAgentRunRequest {
                     device_id: device_id.clone(),
+                    purpose: req.purpose,
                     goal: req.goal.clone(),
                     agent_id: req.agent_id.clone(),
                     test_case_id: case_id.clone(),
@@ -461,6 +504,8 @@ impl DeviceAgentService {
                     visibility_scope: String,
                     title: String,
                     platform: String,
+                    revision: i32,
+                    review_status: String,
                     preconditions: Option<String>,
                     steps_spec: Value,
                     tags: Value,
@@ -468,7 +513,7 @@ impl DeviceAgentService {
                 }
                 let rows: Vec<Row> = sqlx::query_as(
                     "SELECT id, project_id, prd_id, owner_user_id, visibility_scope, title, platform,
-                            preconditions, steps_spec, tags, updated_at
+                            revision, review_status, preconditions, steps_spec, tags, updated_at
                      FROM test_cases
                      WHERE tenant_id = $1 AND project_id = $2
                        AND (visibility_scope = 'project' OR owner_user_id = $3)
@@ -491,6 +536,8 @@ impl DeviceAgentService {
                         visibility_scope: r.visibility_scope,
                         title: r.title,
                         platform: r.platform,
+                        revision: r.revision,
+                        review_status: r.review_status,
                         preconditions: r.preconditions,
                         steps_spec: r.steps_spec,
                         tags: serde_json::from_value(r.tags).unwrap_or_default(),
@@ -604,6 +651,8 @@ impl DeviceAgentService {
             visibility_scope: vis,
             title,
             platform,
+            revision: 1,
+            review_status: "draft".to_owned(),
             preconditions: req.preconditions,
             steps_spec: req.steps_spec,
             tags: req.tags,
@@ -616,7 +665,7 @@ impl DeviceAgentService {
         &self,
         actor: &ActorContext,
         project_id: &str,
-        req: StartDeviceAgentRunRequest,
+        mut req: StartDeviceAgentRunRequest,
     ) -> Result<DeviceAgentRunDto, AppError> {
         validate_start_request(&req)?;
         let user = actor
@@ -624,6 +673,7 @@ impl DeviceAgentService {
             .ok_or_else(|| AppError::Forbidden("user identity required".to_string()))?;
         let authz = self.authz.authorize_project(actor, project_id).await?;
         authz.require_action(PermissionKey::TestRun)?;
+        authz.require_action(PermissionKey::TestRead)?;
 
         let scope = TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
 
@@ -636,13 +686,15 @@ impl DeviceAgentService {
                 let pid = authz.project_id.clone();
                 let uid = user.user_id.clone();
                 let aid_q = aid.clone();
-                let (aname, aprompt, atemp, amode, aprimary, askills): (
+                let (aname, aprompt, atemp, amode, aprimary, askills, max_steps, timeout_seconds): (
                     String,
                     String,
                     f32,
                     String,
                     Option<String>,
                     Option<String>,
+                    i32,
+                    i32,
                 ) = run_in_tenant_tx(&self.pool, &scope, move |tx| {
                     Box::pin(async move {
                         #[derive(sqlx::FromRow)]
@@ -653,9 +705,12 @@ impl DeviceAgentService {
                             model_mode: String,
                             primary_model_id: Option<String>,
                             bound_skill_ids: Value,
+                            max_steps: i32,
+                            timeout_seconds: i32,
                         }
                         let row: Option<AgtRow> = sqlx::query_as(
-                            "SELECT name, system_prompt, temperature, model_mode, primary_model_id, bound_skill_ids
+                            "SELECT name, system_prompt, temperature, model_mode, primary_model_id, bound_skill_ids,
+                                    max_steps, timeout_seconds
                              FROM agents
                              WHERE tenant_id = $1 AND id = $2 AND enabled = TRUE
                                AND (project_id IS NULL OR project_id = $3)
@@ -678,11 +733,14 @@ impl DeviceAgentService {
                             let srows: Vec<(String, String)> = sqlx::query_as(
                                 "SELECT name, content_md FROM skills
                                  WHERE tenant_id = $1 AND enabled = TRUE AND id = ANY($2)
-                                   AND (visibility_scope IN ('project', 'tenant') OR owner_user_id = $3)",
+                                   AND (project_id IS NULL OR project_id=$4)
+                                   AND (visibility_scope IN ('project', 'tenant') OR owner_user_id = $3)
+                                 ORDER BY id",
                             )
                             .bind(&tid)
                             .bind(&skill_ids)
                             .bind(&uid)
+                            .bind(&pid)
                             .fetch_all(&mut **tx)
                             .await?;
                             if srows.is_empty() {
@@ -707,6 +765,8 @@ impl DeviceAgentService {
                             r.model_mode,
                             r.primary_model_id,
                             skills_ctx,
+                            r.max_steps,
+                            r.timeout_seconds,
                         ))
                     })
                 })
@@ -718,11 +778,15 @@ impl DeviceAgentService {
                 bound.model_mode = Some(amode);
                 bound.primary_model_id = aprimary;
                 bound.skills_context = askills;
+                bound.max_steps = Some(max_steps);
+                bound.timeout_seconds = Some(timeout_seconds);
+                req.max_steps = req.max_steps.min(max_steps.clamp(1, 30) as u8);
             }
         }
 
         let mut effective_goal = req.goal.trim().to_string();
-        let mut effective_prd_document_id = req.prd_document_id.clone();
+        let mut effective_prd_document_id = None;
+        let mut case_snapshot = None;
         if let Some(ref tcid_raw) = req.test_case_id {
             let tcid = tcid_raw.trim().to_string();
             if !tcid.is_empty() {
@@ -730,15 +794,25 @@ impl DeviceAgentService {
                 let pid = authz.project_id.clone();
                 let uid = user.user_id.clone();
                 let tcid_q = tcid.clone();
-                let (ctitle, cpre, csteps, cprd_id): (String, Option<String>, Value, Option<String>) =
+                let frozen: FrozenDeviceCase =
                     run_in_tenant_tx(&self.pool, &scope, move |tx| {
                         Box::pin(async move {
-                            let row: Option<(String, Option<String>, Value, Option<String>)> =
+                            let row: Option<FrozenDeviceCase> =
                                 sqlx::query_as(
-                                    "SELECT title, preconditions, steps_spec, prd_id
-                                     FROM test_cases
-                                     WHERE tenant_id = $1 AND project_id = $2 AND id = $3
-                                       AND (visibility_scope = 'project' OR owner_user_id = $4)",
+                                    "SELECT c.id, c.title, c.platform, c.preconditions, c.steps_spec,
+                                            c.prd_id, p.version AS prd_version,
+                                            (SELECT f.last_synced_revision FROM feishu_bindings f
+                                             WHERE f.tenant_id=p.tenant_id AND f.local_entity_id=p.id
+                                               AND f.local_entity_type='prd_document'
+                                               AND f.feishu_carrier_type='docx') AS source_revision,
+                                            c.revision, c.review_status, c.acceptance_id
+                                     FROM test_cases c
+                                     LEFT JOIN prd_documents p
+                                       ON p.tenant_id=c.tenant_id AND p.project_id=c.project_id AND p.id=c.prd_id
+                                       AND (p.visibility_scope='project' OR p.owner_user_id=$4)
+                                     WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3
+                                       AND (c.visibility_scope='project' OR c.owner_user_id=$4)
+                                       AND (c.prd_id IS NULL OR p.id IS NOT NULL)",
                                 )
                                 .bind(&tid)
                                 .bind(&pid)
@@ -751,153 +825,108 @@ impl DeviceAgentService {
                     })
                     .await?;
                 bound.test_case_id = Some(tcid);
-                bound.test_case_title = Some(ctitle.clone());
-                if effective_prd_document_id.is_none() {
-                    effective_prd_document_id = cprd_id;
+                bound.test_case_title = Some(frozen.title.clone());
+                effective_prd_document_id = frozen.prd_id.clone();
+                if frozen.review_status == "archived"
+                    || (req.purpose == DeviceRunPurpose::Acceptance && frozen.review_status != "reviewed")
+                {
+                    return Err(AppError::BadRequest("正式验收必须使用已评审用例，已归档用例不能执行".into()));
                 }
-                if effective_goal.is_empty() {
-                    effective_goal = synthesize_goal_from_test_case(&ctitle, cpre.as_deref(), &csteps);
-                }
+                effective_goal = synthesize_goal_from_test_case(
+                    &frozen.title, frozen.preconditions.as_deref(), &frozen.steps_spec,
+                );
+                case_snapshot = Some(frozen);
             }
         }
+        if req.purpose == DeviceRunPurpose::Acceptance && case_snapshot.is_none() {
+            return Err(AppError::BadRequest("正式验收必须绑定已评审用例".into()));
+        }
+        let assertions = case_snapshot
+            .as_ref()
+            .map(|case| frozen_assertions(&case.steps_spec))
+            .unwrap_or_default();
+        if req.purpose == DeviceRunPurpose::Acceptance && assertions.is_empty() {
+            return Err(AppError::BadRequest("正式验收用例必须包含可逐项核对的预期结果".into()));
+        }
+        if req.prd_document_id.is_some() && req.prd_document_id != effective_prd_document_id {
+            return Err(AppError::BadRequest("需求文档必须与用例所属需求一致".into()));
+        }
 
-        // 加载本次授权挂载的加密测试账号凭据：仅将安全占位符注入 Agent 提示词，明文仅驻留云端内存供物理下发瞬间替换
-        let mut used_credentials_meta: Vec<Value> = Vec::new();
+        // The current device control protocol cannot bind an input to a trusted
+        // foreground app/origin and prevent subsequent capture of the secret.
         if !req.credential_ids.is_empty() {
-            let tid = authz.tenant_id.clone();
-            let pid = authz.project_id.clone();
-            let uid = user.user_id.clone();
-            let cred_ids = req.credential_ids.clone();
-            #[derive(sqlx::FromRow)]
-            struct CredRow {
-                id: String,
-                label: String,
-                target_scope: String,
-                username: String,
-                password_encrypted: String,
-                notes: String,
-            }
-            let creds: Vec<CredRow> = run_in_tenant_tx(&self.pool, &scope, move |tx| {
-                Box::pin(async move {
-                    let rows: Vec<CredRow> = sqlx::query_as(
-                        "SELECT id, label, target_scope, username, password_encrypted, notes
-                         FROM project_test_credentials
-                         WHERE tenant_id = $1 AND project_id = $2 AND id = ANY($3)
-                           AND (visibility_scope = 'project' OR owner_user_id = $4)",
-                    )
-                    .bind(&tid)
-                    .bind(&pid)
-                    .bind(&cred_ids)
-                    .bind(&uid)
-                    .fetch_all(&mut **tx)
-                    .await?;
-                    Ok(rows)
-                })
-            })
-            .await?;
-
-            if !creds.is_empty() {
-                let mut cred_lines = vec![
-                    "【已授权加密测试账号（云端安全代填协议，严禁猜测明文密码）】".to_string(),
-                    "当界面需要输入账号或密码登录时，请直接在 input_text 的 text 字段中输出下方占位符，云端安全网关将在物理输入瞬间解密替换，且绝不向日志与模型暴露明文：".to_string(),
-                ];
-                for c in creds {
-                    if let Ok(plain_pwd) = self.cipher.decrypt(&c.password_encrypted) {
-                        let user_hint: String = c.username.chars().take(3).collect();
-                        let masked_user = mask_account_identifier(&c.username);
-                        cred_lines.push(format!(
-                            "- 账号标签「{}」(适用目标: {} | 备注: {}): 用户名占位符=`{{{{CRED:{}:username}}}}`(前缀提示 {}***), 密码占位符=`{{{{CRED:{}:password}}}}`",
-                            c.label,
-                            if c.target_scope.is_empty() { "当前被测应用" } else { &c.target_scope },
-                            if c.notes.is_empty() { "无" } else { &c.notes },
-                            c.id,
-                            user_hint,
-                            c.id
-                        ));
-                        used_credentials_meta.push(json!({
-                            "credential_id": c.id,
-                            "label": c.label,
-                            "target_scope": if c.target_scope.is_empty() { "当前被测应用" } else { &c.target_scope },
-                            "username_masked": masked_user,
-                            "injection_protocol": "cloud_vault_placeholder_substitution"
-                        }));
-                        bound
-                            .credential_secrets
-                            .insert(c.id, (c.username, plain_pwd));
-                    }
-                }
-                let block = cred_lines.join("\n");
-                bound.skills_context = Some(match bound.skills_context.take() {
-                    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{block}"),
-                    _ => block,
-                });
-            }
+            return Err(AppError::BadRequest("设备控制通道暂不支持校验凭据输入目标及隔离后续画面，无法挂载测试凭据".into()));
         }
 
-        // 1. 先申请独占控制租约（自动复核设备可见性、device.takeover/机主权限、无冲突租约并获取绑定代）
-        let lease_res = self
-            .leases
-            .acquire_lease(
-                actor,
-                project_id,
-                &req.device_id,
-                AcquireLeaseRequest {
-                    duration_minutes: 15,
-                },
-            )
-            .await?;
-        let lease = lease_res.lease;
-
-        // 2. 读取设备平台、型号、边缘节点名与 edge_ref 路由元数据
+        // 读取设备平台、型号、边缘节点名与 edge_ref 路由元数据。
         let tid = authz.tenant_id.clone();
+        let pid = authz.project_id.clone();
+        let uid = user.user_id.clone();
+        let has_takeover = authz.has_action(PermissionKey::DeviceTakeover);
         let did = req.device_id.clone();
         #[derive(sqlx::FromRow)]
         struct DeviceMetaRow {
+            edge_agent_id: String,
             platform: String,
             display_name: String,
             model: String,
             edge_hostname: Option<String>,
-            edge_ref: Option<String>,
+            owner_user_id: Option<String>,
         }
         let dev_meta: DeviceMetaRow = run_in_tenant_tx(&self.pool, &scope, move |tx| {
             Box::pin(async move {
                 let row: Option<DeviceMetaRow> = sqlx::query_as(
-                    "SELECT d.platform, d.name AS display_name,
+                    "SELECT d.edge_agent_id, d.platform, d.name AS display_name, d.owner_user_id,
                             COALESCE(d.specs->>'model', d.os_version, '') AS model,
-                            ea.hostname AS edge_hostname,
-                            (SELECT o.edge_ref FROM edge_device_observations o
-                             WHERE o.tenant_id = d.tenant_id AND o.edge_agent_id = d.edge_agent_id
-                               AND o.device_uid = d.device_uid
-                             ORDER BY o.seen_at DESC LIMIT 1) AS edge_ref
+                            ea.hostname AS edge_hostname
                      FROM devices d
                      LEFT JOIN edge_agents ea
                        ON ea.tenant_id = d.tenant_id AND ea.id = d.edge_agent_id
-                     WHERE d.tenant_id = $1 AND d.id = $2",
+                     WHERE d.tenant_id = $1 AND d.id = $2 AND d.registry_state = 'registered'
+                       AND (d.owner_user_id = $4 OR d.visibility_scope = 'tenant'
+                            OR (d.visibility_scope = 'project' AND d.project_id = $3))",
                 )
                 .bind(&tid)
                 .bind(&did)
+                .bind(&pid)
+                .bind(&uid)
                 .fetch_optional(&mut **tx)
                 .await?;
-                row.ok_or(AppError::NotFound)
+                let row = row.ok_or(AppError::NotFound)?;
+                if !has_takeover && row.owner_user_id.as_deref() != Some(uid.as_str()) {
+                    return Err(AppError::Forbidden("missing device.takeover permission".to_owned()));
+                }
+                Ok(row)
             })
         })
         .await?;
         let platform = dev_meta.platform;
-        let edge_ref = dev_meta.edge_ref;
+        if case_snapshot.as_ref().is_some_and(|case| case.platform != platform) {
+            return Err(AppError::BadRequest("用例平台与目标设备不一致".into()));
+        }
 
         // 3. 解析云端 ADK-Rust 视觉/对话模型目标并持久化 device_agent_runs（默认私有 visibility_scope='private'）
         let run_id = format!("dar_{}", ulid::Ulid::generate());
         let now = self.clock.now();
         let resolved_llm = self
             .resolve_device_llm_target(&scope, &authz.tenant_id, &authz.project_id, &bound)
-            .await
-            .ok()
-            .flatten();
+            .await?;
         let model_name = match &resolved_llm {
             Some(target) => format!("{} (adk-rust)", target.display_label),
             None => self.planner.model_label(),
         };
+        let mut execution_request = req.clone();
+        execution_request.goal = effective_goal.clone();
+        let execution_spec = sqlx::types::Json(DeviceExecutionSpec {
+            request: execution_request,
+            profile: bound.clone(),
+            route: resolved_llm.as_ref().map(ResolvedDeviceLlmTarget::route_pin),
+        });
         let initial_evidence_summary = json!({
+            "purpose": req.purpose,
+            "case_snapshot": case_snapshot,
+            "assertions": assertions,
+            "artifact_verification": "unverified",
             "executor": {
                 "user_id": user.user_id,
                 "display_name": user.display_name,
@@ -909,17 +938,17 @@ impl DeviceAgentService {
                 "device_name": dev_meta.display_name,
                 "platform": platform,
                 "model": dev_meta.model,
-                "edge_agent_id": lease.edge_agent_id,
-                "edge_hostname": dev_meta.edge_hostname.unwrap_or_else(|| lease.edge_agent_id.clone()),
-                "lease_id": lease.lease_id
+                "edge_agent_id": dev_meta.edge_agent_id,
+                "edge_hostname": dev_meta.edge_hostname.unwrap_or_else(|| dev_meta.edge_agent_id.clone())
             },
-            "used_credentials": used_credentials_meta,
+            "used_credentials": [],
             "agent_and_model": {
                 "agent_id": bound.agent_id,
                 "agent_name": bound.agent_name,
                 "model_name": model_name,
                 "mode": req.mode.as_str(),
-                "max_steps": req.max_steps
+                "max_steps": req.max_steps,
+                "timeout_seconds": bound.timeout_seconds.unwrap_or(1800).clamp(1, 3600)
             },
             "proof_files": []
         });
@@ -928,30 +957,41 @@ impl DeviceAgentService {
         let uid_ins = user.user_id.clone();
         let run_id_ins = run_id.clone();
         let dev_id_ins = req.device_id.clone();
-        let edge_id_ins = lease.edge_agent_id.clone();
+        let edge_id_ins = dev_meta.edge_agent_id.clone();
         let mode_str = req.mode.as_str().to_string();
         let goal_trimmed = effective_goal.clone();
         let max_steps_i32 = i32::from(req.max_steps);
         let model_ins = model_name.clone();
-        let lease_id_ins = lease.lease_id.clone();
         let aid_ins = bound.agent_id.clone();
         let aname_ins = bound.agent_name.clone();
         let tcid_ins = bound.test_case_id.clone();
         let tctitle_ins = bound.test_case_title.clone();
+        let case_revision = initial_evidence_summary["case_snapshot"]["revision"].as_i64().map(|r| r as i32);
         let prd_id_ins = effective_prd_document_id.clone();
         let cred_ids_ins = json!(req.credential_ids);
         let ev_summary_ins = initial_evidence_summary.clone();
 
         run_in_tenant_tx(&self.pool, &scope, move |tx| {
             Box::pin(async move {
+                if let (Some(case_id), Some(revision)) = (&tcid_ins, case_revision) {
+                    let case: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM test_cases WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+                           AND revision=$4 AND review_status<>'archived'
+                           AND (visibility_scope='project' OR owner_user_id=$5) FOR SHARE",
+                    ).bind(&tid_ins).bind(&pid_ins).bind(case_id).bind(revision).bind(&uid_ins)
+                     .fetch_optional(&mut **tx).await?;
+                    if case.is_none() {
+                        return Err(AppError::Conflict("用例已发生变化，请重新选择".into()));
+                    }
+                }
                 sqlx::query(
                     "INSERT INTO device_agent_runs
                         (id, tenant_id, project_id, device_id, edge_agent_id, owner_user_id,
                          visibility_scope, agent_id, agent_name, test_case_id, test_case_title,
                          prd_document_id, credential_ids, evidence_summary,
                          mode, goal, max_steps, status, model_name,
-                         started_at, created_at, updated_at, execution_deadline_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, 'private', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'running', $17, $18, $18, $18, clock_timestamp() + INTERVAL '30 minutes')",
+                         started_at, created_at, updated_at, execution_spec)
+                     VALUES ($1, $2, $3, $4, $5, $6, 'private', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'queued', $17, $18, clock_timestamp(), $18, $19)",
                 )
                 .bind(&run_id_ins)
                 .bind(&tid_ins)
@@ -971,6 +1011,7 @@ impl DeviceAgentService {
                 .bind(max_steps_i32)
                 .bind(&model_ins)
                 .bind(now)
+                .bind(execution_spec)
                 .execute(&mut **tx)
                 .await?;
 
@@ -981,7 +1022,7 @@ impl DeviceAgentService {
                         project_id: Some(&pid_ins),
                         actor_id: &uid_ins,
                         actor_type: "user",
-                        action: "device_agent.run.started",
+                        action: "device_agent.run.queued",
                         target_type: "device_agent_run",
                         target_id: &run_id_ins,
                         detail: json!({
@@ -992,8 +1033,7 @@ impl DeviceAgentService {
                             "test_case_title": tctitle_ins,
                             "mode": mode_str,
                             "max_steps": max_steps_i32,
-                            "model": model_ins,
-                            "lease_id": lease_id_ins
+                            "model": model_ins
                         }),
                         client_ip: None,
                     },
@@ -1004,40 +1044,11 @@ impl DeviceAgentService {
         })
         .await?;
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_cancels
-            .write()
-            .await
-            .insert(run_id.clone(), cancel_tx);
-
-        // 4. 在云端后台 Tokio 任务启动闭环推理与真机驱动（结束后强制释放独占租约与 Skydive 流）
-        let svc = self.clone();
-        let actor_bg = actor.clone();
-        let tid_bg = authz.tenant_id.clone();
-        let pid_bg = authz.project_id.clone();
-        let uid_bg = user.user_id.clone();
-        let run_id_bg = run_id.clone();
-        let mut req_bg = req.clone();
-        req_bg.goal = effective_goal.clone();
-        let lease_bg = lease.clone();
-        let plat_bg = platform.clone();
-        let eref_bg = edge_ref.clone();
-        let bound_bg = bound.clone();
-        let llm_bg = resolved_llm.clone();
-
-        tokio::spawn(async move {
-            svc.execute_run_loop(
-                actor_bg, tid_bg, pid_bg, uid_bg, run_id_bg, req_bg, lease_bg, plat_bg, eref_bg,
-                bound_bg, llm_bg, cancel_rx,
-            )
-            .await;
-        });
-
         Ok(DeviceAgentRunDto {
             id: run_id,
             project_id: authz.project_id,
             device_id: req.device_id,
-            edge_agent_id: lease.edge_agent_id,
+            edge_agent_id: dev_meta.edge_agent_id,
             owner_user_id: user.user_id.clone(),
             visibility_scope: "private".to_string(),
             agent_id: bound.agent_id,
@@ -1048,7 +1059,7 @@ impl DeviceAgentService {
             mode: req.mode.as_str().to_string(),
             goal: effective_goal,
             max_steps: max_steps_i32,
-            status: "running".to_string(),
+            status: "queued".to_string(),
             acceptance_outcome: "pending".to_string(),
             verdict: None,
             model_name: Some(model_name),
@@ -1162,6 +1173,172 @@ impl DeviceAgentService {
         .await
     }
 
+    /// Runs on the API role, which has the device Agent's sandbox and provider
+    /// configuration. Only queued rows can be taken by another scheduler.
+    pub fn spawn_dispatcher(&self) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let scopes: Result<Vec<(String, String)>, _> =
+                    sqlx::query_as("SELECT tenant_id, project_id FROM public.device_agent_scheduler_scopes()")
+                        .fetch_all(&service.pool).await;
+                match scopes {
+                    Ok(scopes) => {
+                        for (tenant, project) in scopes {
+                            if let Err(error) = service.dispatch_device_queue(&tenant, &project).await {
+                                warn!(%tenant, %project, %error, "device agent scheduler iteration failed");
+                            }
+                        }
+                    }
+                    Err(error) => warn!(%error, "could not discover device agent scheduler scopes"),
+                }
+            }
+        });
+    }
+
+    async fn dispatch_device_queue(&self, tenant: &str, project: &str) -> Result<(), AppError> {
+        crate::modules::agent_ops::reconciliation::mark_expired_agent_runs(&self.pool, tenant, project).await?;
+        let scope = TenantScope::with_project(tenant, project);
+        let tid = tenant.to_owned();
+        let pid = project.to_owned();
+        let local_runs: Vec<String> = self.active_cancels.read().await.keys().cloned().collect();
+        let (candidates, cancelled, cleanup) = run_in_tenant_tx(&self.pool, &scope, move |tx| {
+            Box::pin(async move {
+                sqlx::query(
+                    "UPDATE device_agent_runs SET status='failed',
+                            verdict='未在排队期限内取得设备，未执行任何动作',
+                            finished_at=clock_timestamp(), updated_at=clock_timestamp()
+                     WHERE tenant_id=$1 AND project_id=$2 AND status='queued'
+                       AND created_at <= clock_timestamp() - interval '12 hours'",
+                ).bind(&tid).bind(&pid).execute(&mut **tx).await?;
+                sqlx::query(
+                    "UPDATE device_control_leases
+                     SET state='quarantined', hygiene_detail='edge_hygiene_ack_timeout', updated_at=clock_timestamp()
+                     WHERE tenant_id=$1 AND project_id=$2 AND purpose='test_execution' AND state='releasing'
+                       AND updated_at <= clock_timestamp() - interval '90 seconds'",
+                ).bind(&tid).bind(&pid).execute(&mut **tx).await?;
+                let cancelled: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM device_agent_runs
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=ANY($3)
+                       AND (status<>'running' OR cancel_requested_at IS NOT NULL)",
+                ).bind(&tid).bind(&pid).bind(local_runs).fetch_all(&mut **tx).await?;
+                let cleanup: Vec<(String, String, String, i64)> = sqlx::query_as(
+                    "SELECT r.owner_user_id, r.device_id, l.id, l.lease_epoch
+                     FROM device_agent_runs r JOIN device_control_leases l ON l.id=r.control_lease_id
+                       AND l.tenant_id=r.tenant_id AND l.project_id=r.project_id
+                       AND l.device_id=r.device_id AND l.lease_epoch=r.control_lease_epoch
+                     WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.status NOT IN ('running','queued')
+                       AND l.state='active' AND l.purpose='test_execution'",
+                ).bind(&tid).bind(&pid).fetch_all(&mut **tx).await?;
+                let rows: Vec<QueuedDeviceRun> = sqlx::query_as(
+                    "SELECT r.id, r.owner_user_id, u.display_name, u.email, r.execution_spec,
+                            d.edge_agent_id AS online_edge_id
+                     FROM device_agent_runs r
+                     JOIN users u ON u.id=r.owner_user_id
+                     LEFT JOIN devices d ON d.tenant_id=r.tenant_id AND d.id=r.device_id
+                     WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.status='queued'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM device_control_leases l
+                         WHERE l.tenant_id=r.tenant_id AND l.device_id=r.device_id
+                           AND l.state IN ('active', 'releasing', 'quarantined'))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM workflow_resource_leases w
+                         WHERE w.tenant_id=r.tenant_id AND w.resource_key=r.device_id
+                           AND w.state IN ('held', 'releasing', 'quarantined'))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM device_agent_runs prev
+                         WHERE prev.tenant_id=r.tenant_id AND prev.device_id=r.device_id
+                           AND (prev.status='running' OR
+                             (prev.status='queued' AND (prev.created_at, prev.id) < (r.created_at, r.id))))
+                     ORDER BY r.created_at, r.id LIMIT 16",
+                ).bind(tid).bind(pid).fetch_all(&mut **tx).await?;
+                Ok((rows, cancelled, cleanup))
+            })
+        }).await?;
+        if !cancelled.is_empty() {
+            let local = self.active_cancels.read().await;
+            for id in cancelled {
+                if let Some(sender) = local.get(&id) {
+                    let _ = sender.send(true);
+                }
+            }
+        }
+        for (owner, device, lease, epoch) in cleanup {
+            match self.leases.release_test_lease(tenant, project, &owner, &device, &lease, epoch).await {
+                Ok(_) | Err(AppError::NotFound | AppError::DeviceLockConflict(_)) => {}
+                Err(error) => warn!(%lease, %error, "device agent scheduler could not release expired run lease"),
+            }
+        }
+        for candidate in candidates {
+            let run_id = candidate.id.clone();
+            if let Err(error) = self.launch_queued_run(tenant, project, candidate).await {
+                match error {
+                    AppError::DeviceLockConflict(_) => {}
+                    AppError::NotFound | AppError::Forbidden(_) | AppError::BadRequest(_) => {
+                        let (tid, pid) = (tenant.to_owned(), project.to_owned());
+                        let detail = match error {
+                            AppError::BadRequest(detail) => detail,
+                            _ => "运行所有者、Agent、模型或设备已不再满足执行授权".to_owned(),
+                        };
+                        run_in_tenant_tx(&self.pool, &scope, move |tx| Box::pin(async move {
+                            sqlx::query(
+                                "UPDATE device_agent_runs SET status='failed', verdict=$4,
+                                         finished_at=clock_timestamp(), updated_at=clock_timestamp()
+                                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND status='queued'",
+                            ).bind(tid).bind(pid).bind(run_id).bind(detail)
+                                .execute(&mut **tx).await?;
+                            Ok(())
+                        })).await?;
+                    }
+                    _ => warn!(%run_id, %error, "could not start queued device agent run"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn launch_queued_run(
+        &self, tenant: &str, project: &str, queued: QueuedDeviceRun,
+    ) -> Result<(), AppError> {
+        let actor = ActorContext::User(UserActor {
+            user_id: queued.owner_user_id.clone(),
+            display_name: queued.display_name,
+            email: queued.email,
+            session_id: String::new(),
+            family_id: String::new(),
+        });
+        let scope = TenantScope::with_project(tenant, project);
+        let DeviceExecutionSpec { request, profile, route } = queued.execution_spec.0;
+        if let Some(edge) = queued.online_edge_id {
+            if !self.leases.edge_connected(tenant, &edge).await {
+                return Err(AppError::DeviceLockConflict("等待边缘节点连接".into()));
+            }
+        } else {
+            return Err(AppError::NotFound);
+        }
+        let resolved = self.resolve_device_llm_target(&scope, tenant, project, &profile).await?;
+        if resolved.as_ref().map(ResolvedDeviceLlmTarget::route_pin) != route {
+            return Err(AppError::BadRequest("排队期间模型路由已变化，请重新发起运行".into()));
+        }
+        let timeout_seconds = i64::from(profile.timeout_seconds.unwrap_or(1800).clamp(1, 3600));
+        let (lease, platform, edge_ref) = self.leases
+            .acquire_test_lease(&actor, project, &request.device_id, &queued.id, timeout_seconds).await?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancels.write().await.insert(queued.id.clone(), cancel_tx);
+        let (tenant, project) = (tenant.to_owned(), project.to_owned());
+        let service = self.clone();
+        tokio::spawn(async move {
+            service.execute_run_loop(
+                actor, tenant, project, queued.owner_user_id, queued.id, request, lease,
+                platform, edge_ref, profile, resolved, cancel_rx,
+            ).await;
+        });
+        Ok(())
+    }
+
     pub async fn get_run(
         &self,
         actor: &ActorContext,
@@ -1195,7 +1372,6 @@ impl DeviceAgentService {
                     prd_document_id: Option<String>,
                     test_case_id: Option<String>,
                     test_case_title: Option<String>,
-                    credential_ids: Value,
                     evidence_summary: Value,
                     acceptance_outcome: String,
                     mode: String,
@@ -1212,7 +1388,7 @@ impl DeviceAgentService {
                 let run: Option<RunRow> = sqlx::query_as(
                     "SELECT id, project_id, device_id, edge_agent_id, owner_user_id,
                             visibility_scope, agent_id, agent_name, prd_document_id, test_case_id, test_case_title,
-                            credential_ids, evidence_summary,
+                            evidence_summary,
                             mode, goal, max_steps, status, verdict, model_name,
                             stream_frames_observed, stream_frames_skipped_static,
                             started_at, finished_at,
@@ -1382,35 +1558,10 @@ impl DeviceAgentService {
                         );
                     }
                 }
-                if !ev_map.contains_key("used_credentials") {
-                    let cids: Vec<String> =
-                        serde_json::from_value(r.credential_ids.clone()).unwrap_or_default();
-                    let mut cred_meta = Vec::new();
-                    if !cids.is_empty() {
-                        let crows: Vec<(String, String, String, String)> = sqlx::query_as(
-                            "SELECT id, label, target_scope, username
-                             FROM project_test_credentials
-                             WHERE tenant_id = $1 AND project_id = $2 AND id = ANY($3)
-                               AND (visibility_scope = 'project' OR owner_user_id = $4)",
-                        )
-                        .bind(&tid)
-                        .bind(&pid)
-                        .bind(&cids)
-                        .bind(&uid)
-                        .fetch_all(&mut **tx)
-                        .await?;
-                        for (cid, label, target_scope, username) in crows {
-                            cred_meta.push(json!({
-                                "credential_id": cid,
-                                "label": label,
-                                "target_scope": if target_scope.is_empty() { "当前被测应用" } else { &target_scope },
-                                "username_masked": mask_account_identifier(&username),
-                                "injection_protocol": "cloud_vault_placeholder_substitution"
-                            }));
-                        }
-                    }
-                    ev_map.insert("used_credentials".to_string(), Value::Array(cred_meta));
+                if ev_map.get("used_credentials").and_then(Value::as_array).is_some_and(|records| !records.is_empty()) {
+                    ev_map.insert("credential_usage".into(), json!("historical_unverified"));
                 }
+                ev_map.insert("used_credentials".into(), json!([]));
 
                 #[derive(sqlx::FromRow)]
                 struct FileArtRow {
@@ -1499,11 +1650,17 @@ impl DeviceAgentService {
         let uid = user.user_id.clone();
         let rid = run_id.to_string();
 
-        let exists: Option<(String,)> = run_in_tenant_tx(&self.pool, &scope, move |tx| {
+        let status: Option<String> = run_in_tenant_tx(&self.pool, &scope, move |tx| {
             Box::pin(async move {
-                sqlx::query_as(
-                    "SELECT id FROM device_agent_runs
-                     WHERE tenant_id = $1 AND project_id = $2 AND id = $3 AND owner_user_id = $4",
+                sqlx::query_scalar(
+                    "UPDATE device_agent_runs
+                     SET status = CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
+                         finished_at = CASE WHEN status='queued' THEN clock_timestamp() ELSE finished_at END,
+                         verdict = CASE WHEN status='queued' THEN '在排队时取消，未下发设备动作' ELSE verdict END,
+                         cancel_requested_at = CASE WHEN status IN ('queued','running')
+                             THEN COALESCE(cancel_requested_at, clock_timestamp()) ELSE cancel_requested_at END
+                     WHERE tenant_id = $1 AND project_id = $2 AND id = $3 AND owner_user_id = $4
+                     RETURNING status",
                 )
                 .bind(&tid)
                 .bind(&pid)
@@ -1515,14 +1672,12 @@ impl DeviceAgentService {
             })
         })
         .await?;
-        if exists.is_none() {
-            return Err(AppError::NotFound);
-        }
+        let status = status.ok_or(AppError::NotFound)?;
 
         if let Some(tx) = self.active_cancels.read().await.get(run_id) {
             let _ = tx.send(true);
         }
-        Ok(json!({ "run_id": run_id, "cancel_requested": true }))
+        Ok(json!({ "run_id": run_id, "status": status, "cancel_requested": matches!(status.as_str(), "running" | "cancelled") }))
     }
 
     pub async fn download_artifact(
@@ -1827,17 +1982,11 @@ impl DeviceAgentService {
         }
         self.active_cancels.write().await.remove(&run_id);
 
-        // 2. 强制归还独占设备租约并触发边缘隐私洗消（无论成功、失败或取消）
-        if let Err(err) = self
-            .leases
-            .release_lease(&actor, &project_id, &req.device_id, false)
-            .await
-        {
-            warn!(run_id = %run_id, device_id = %req.device_id, error = %err, "failed releasing device lease after agent run");
-        }
-
-        // 3. 落库终态与审计日志
+        // 2. 落库终态与审计日志
         let (final_status, verdict) = match outcome {
+            Ok((st, v)) if engine_label == "adk-rust-3.1" && st == "completed" => {
+                (st, format!("Agent 执行摘要（不代表正式验收通过）：{v}"))
+            }
             Ok((st, v)) => (st, v),
             Err(err) => ("failed".to_string(), format!("云端 Agent 执行异常：{err}")),
         };
@@ -1859,8 +2008,10 @@ impl DeviceAgentService {
                                           AND state IN ('dispatching','outcome_unknown')) AS unknown
                      )
                      UPDATE device_agent_runs
-                     SET status = CASE WHEN pending.unknown THEN 'needs_reconciliation' ELSE $4 END,
-                         verdict = CASE WHEN pending.unknown THEN '设备动作结果未知，等待核对；未自动重试' ELSE $5 END,
+                     SET status = CASE WHEN pending.unknown THEN 'needs_reconciliation'
+                                       WHEN cancel_requested_at IS NOT NULL THEN 'cancelled' ELSE $4 END,
+                         verdict = CASE WHEN pending.unknown THEN '设备动作结果未知，等待核对；未自动重试'
+                                        WHEN cancel_requested_at IS NOT NULL THEN '任务已被操作者取消' ELSE $5 END,
                          stream_frames_observed = $6, stream_frames_skipped_static = $7,
                          finished_at = $8, updated_at = $8, execution_deadline_at = NULL
                      FROM pending
@@ -1906,6 +2057,14 @@ impl DeviceAgentService {
             })
         })
         .await;
+        // 3. Return only this run's lease and wait for edge hygiene before
+        // admitting a second run. The scheduler retries terminal active leases.
+        match self.leases.release_test_lease(
+            &tenant_id, &project_id, &owner_user_id, &lease.device_id, &lease.lease_id, lease.lease_epoch,
+        ).await {
+            Ok(_) | Err(AppError::NotFound | AppError::DeviceLockConflict(_)) => {}
+            Err(error) => warn!(%run_id, %error, "failed releasing device lease after agent run"),
+        }
         let (final_status, verdict, acceptance) = match persisted {
             Ok(Some(saved)) => saved,
             Ok(None) => return,
@@ -2171,7 +2330,6 @@ impl DeviceAgentService {
                     platform,
                     edge_ref,
                     &decision,
-                    &bound.credential_secrets,
                 )
                 .await?;
 
@@ -2450,7 +2608,6 @@ impl DeviceAgentService {
                     platform,
                     edge_ref,
                     &decision,
-                    &bound.credential_secrets,
                 )
                 .await?;
 
@@ -2548,8 +2705,10 @@ impl DeviceAgentService {
         platform: &str,
         edge_ref: Option<&str>,
         decision: &VlmAgentDecision,
-        credential_secrets: &HashMap<String, (String, String)>,
     ) -> Result<(bool, String), String> {
+        if decision.action == "input_text" && decision.text.as_deref().is_some_and(|text| text.contains("{{CRED:")) {
+            return Ok((false, "当前设备通道不支持可信目标绑定的凭据输入".to_owned()));
+        }
         let scope = TenantScope::with_project(tenant_id, project_id);
         let call_uid = format!("agt_{run_id}_{step}");
         let journal_uid = call_uid.clone();
@@ -2560,18 +2719,7 @@ impl DeviceAgentService {
             decision.action.clone(), lease.holder_user_id.clone(),
         );
         run_in_tenant_tx(&self.pool, &scope, move |tx| Box::pin(async move {
-            AuthzService::authorize_user_in_project_tx(tx, &tenant, &project, &actor)
-                .await?.require_action(PermissionKey::TestRun)?;
-            let active: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM device_agent_runs
-                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND owner_user_id=$4
-                   AND status='running' AND execution_deadline_at > clock_timestamp()
-                 FOR UPDATE",
-            ).bind(&tenant).bind(&project).bind(&run).bind(actor)
-                .fetch_optional(&mut **tx).await?;
-            if active.is_none() {
-                return Err(AppError::Conflict("设备运行已失去执行权".into()));
-            }
+            Self::authorize_active_run_tx(tx, &tenant, &project, &actor, &run, &lease_id, lease_epoch).await?;
             let inserted = sqlx::query(
                 "INSERT INTO device_agent_action_journal
                     (tenant_id, project_id, run_id, step_index, action_type, state, call_uid, lease_id, lease_epoch)
@@ -2588,7 +2736,7 @@ impl DeviceAgentService {
             Ok(())
         })).await.map_err(|err| err.to_string())?;
         let receipt = self.send_decision_action(
-            tenant_id, &call_uid, lease, device_id, platform, edge_ref, decision, credential_secrets,
+            tenant_id, &call_uid, lease, device_id, platform, edge_ref, decision,
         ).await;
         let state = match &receipt {
             Ok((true, _)) => "acknowledged",
@@ -2611,6 +2759,55 @@ impl DeviceAgentService {
         receipt
     }
 
+    pub(super) async fn authorize_active_run(
+        &self, tenant: &str, project: &str, run: &str, lease: &crate::modules::edge::leases::DeviceLeaseDto,
+    ) -> Result<(), String> {
+        let scope = TenantScope::with_project(tenant, project);
+        let (tenant, project, run) = (tenant.to_owned(), project.to_owned(), run.to_owned());
+        let (user, lease_id, epoch) = (lease.holder_user_id.clone(), lease.lease_id.clone(), lease.lease_epoch);
+        run_in_tenant_tx(&self.pool, &scope, move |tx| Box::pin(async move {
+            Self::authorize_active_run_tx(tx, &tenant, &project, &user, &run, &lease_id, epoch).await
+        })).await.map_err(|_| "设备运行已失去采集或执行授权".to_owned())
+    }
+
+    async fn authorize_active_run_tx(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        tenant: &str, project: &str, user: &str, run: &str, lease_id: &str, epoch: i64,
+    ) -> Result<(), AppError> {
+        let authz = AuthzService::authorize_user_in_project_tx(tx, tenant, project, user).await?;
+        authz.require_action(PermissionKey::TestRun)?;
+        authz.require_action(PermissionKey::TestRead)?;
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT r.id FROM device_agent_runs r
+             JOIN device_control_leases l ON l.tenant_id=r.tenant_id AND l.project_id=r.project_id
+               AND l.device_id=r.device_id AND l.id=r.control_lease_id AND l.lease_epoch=r.control_lease_epoch
+               AND l.holder_user_id=r.owner_user_id AND l.purpose='test_execution'
+             JOIN devices d ON d.tenant_id=r.tenant_id AND d.id=r.device_id
+               AND d.binding_generation=l.binding_generation AND d.edge_agent_id=l.edge_agent_id
+             WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.id=$3 AND r.owner_user_id=$4
+               AND r.status='running' AND r.cancel_requested_at IS NULL
+               AND r.execution_deadline_at > clock_timestamp()
+               AND l.id=$5 AND l.lease_epoch=$6 AND l.state='active' AND l.expires_at > clock_timestamp()
+               AND d.registry_state='registered'
+               AND ($7 OR d.owner_user_id=$4)
+               AND (d.owner_user_id=$4 OR d.visibility_scope='tenant'
+                    OR (d.visibility_scope='project' AND d.project_id=$2))
+               AND EXISTS (SELECT 1 FROM users u WHERE u.id=r.owner_user_id AND u.status='active')
+               AND (r.agent_id IS NULL OR EXISTS (
+                   SELECT 1 FROM agents a
+                   WHERE a.tenant_id=r.tenant_id AND a.id=r.agent_id AND a.enabled
+                     AND (a.project_id IS NULL OR a.project_id=r.project_id)
+                     AND (a.visibility_scope IN ('project','tenant') OR a.is_builtin OR a.created_by=r.owner_user_id)))
+             FOR UPDATE OF r, l",
+        ).bind(tenant).bind(project).bind(run).bind(user).bind(lease_id).bind(epoch)
+            .bind(authz.has_action(PermissionKey::DeviceTakeover))
+            .fetch_optional(&mut **tx).await?;
+        if active.is_none() {
+            return Err(AppError::Conflict("设备运行已失去执行权".into()));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send_decision_action(
         &self,
@@ -2621,7 +2818,6 @@ impl DeviceAgentService {
         platform: &str,
         edge_ref: Option<&str>,
         decision: &VlmAgentDecision,
-        credential_secrets: &HashMap<String, (String, String)>,
     ) -> Result<(bool, String), String> {
         if decision.action == "wait" {
             let ms = decision.wait_ms.unwrap_or(600).clamp(100, 5000);
@@ -2660,10 +2856,6 @@ impl DeviceAgentService {
                 tokio::time::sleep(Duration::from_millis(180)).await;
             }
 
-            let raw_text = decision.text.clone().unwrap_or_default();
-            let (resolved_text, used_secret) =
-                resolve_credential_placeholders(&raw_text, credential_secrets);
-
             let receipt = self
                 .call_edge_control(
                     tenant_id,
@@ -2674,7 +2866,7 @@ impl DeviceAgentService {
                     &lease.lease_id,
                     lease.lease_epoch,
                     ViewportControlAction::ManualInputText {
-                        text: resolved_text,
+                        text: decision.text.clone().unwrap_or_default(),
                         submit: decision.submit.unwrap_or(false),
                         clear_first: decision.clear_first.unwrap_or(false),
                     },
@@ -2682,11 +2874,7 @@ impl DeviceAgentService {
                     edge_ref,
                 )
                 .await?;
-            let safe_summary = if used_secret {
-                format!("{prefix}[安全凭据代填] 已完成加密测试凭据物理输入（明文未落盘）")
-            } else {
-                format!("{prefix}{}", receipt.summary)
-            };
+            let safe_summary = format!("{prefix}{}", receipt.summary);
             return Ok((receipt.ok, safe_summary));
         }
 
@@ -2917,7 +3105,7 @@ impl DeviceAgentService {
         Ok(env.data)
     }
 
-    async fn stop_edge_stream(&self, stream_id: &str) -> Result<(), String> {
+    pub(super) async fn stop_edge_stream(&self, stream_id: &str) -> Result<(), String> {
         let url = format!(
             "{}/internal/v1/edge/stream/{}/stop",
             self.config.tunnel_internal_url.trim_end_matches('/'),
@@ -3283,6 +3471,7 @@ impl DeviceAgentService {
         } else {
             None
         };
+        let is_explicit = bound.model_mode.as_deref() == Some("explicit");
         let cipher = self.cipher.clone();
 
         let from_db = run_in_tenant_tx(&self.pool, scope, move |tx| {
@@ -3299,7 +3488,7 @@ impl DeviceAgentService {
                         .and_then(|(v,)| serde_json::from_value::<Vec<RouteEntry>>(v).ok())
                         .unwrap_or_default();
                     let mut ids = Vec::new();
-                    for prof in ["vision", "chat"] {
+                    for prof in ["vision"] {
                         if let Some(mid) = routes
                             .iter()
                             .find(|r| r.profile == prof)
@@ -3323,15 +3512,19 @@ impl DeviceAgentService {
                         api_key_encrypted: Option<String>,
                         scope: String,
                         project_ids: Value,
+                        model_version: i64,
+                        provider_version: i64,
                     }
                     let row: Option<TargetRow> = sqlx::query_as(
                         "SELECT m.display_name, m.upstream_model_id, p.provider_type, p.base_url, p.api_key_encrypted,
-                                m.scope, m.project_ids
+                                m.scope, m.project_ids, m.config_version AS model_version,
+                                p.config_version AS provider_version
                          FROM llm_models m
                          JOIN llm_provider_configs p
                            ON p.tenant_id = m.tenant_id AND p.id = m.provider_id
                          WHERE m.tenant_id = $1 AND m.id = $2
                            AND m.enabled = TRUE AND m.verified_version = m.config_version
+                           AND m.capabilities ? 'vision'
                            AND p.enabled = TRUE AND p.revoked_at IS NULL",
                     )
                     .bind(&tid)
@@ -3359,6 +3552,7 @@ impl DeviceAgentService {
                         api_key,
                         upstream_model: r.upstream_model_id,
                         display_label: r.display_name,
+                        config_pin: Some((mid, r.model_version, r.provider_version)),
                     }));
                 }
                 Ok(None)
@@ -3368,6 +3562,9 @@ impl DeviceAgentService {
 
         if from_db.is_some() {
             return Ok(from_db);
+        }
+        if is_explicit {
+            return Err(AppError::BadRequest("绑定的视觉模型未启用、未通过校验或对本项目不可用".into()));
         }
 
         Ok(self
@@ -3381,6 +3578,7 @@ impl DeviceAgentService {
                 api_key: Some(c.api_key),
                 upstream_model: c.model.clone(),
                 display_label: c.model,
+                config_pin: None,
             }))
     }
 }
@@ -3413,6 +3611,7 @@ fn synthesize_goal_from_test_case(
                     let expect = obj
                         .get("expected")
                         .or_else(|| obj.get("assertion"))
+                        .or_else(|| obj.get("expected_result"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if action.is_empty() && expect.is_empty() {
@@ -3443,27 +3642,16 @@ fn synthesize_goal_from_test_case(
     parts.join("。")
 }
 
-/// 在云端物理下发瞬间将 `{{CRED:<id>:username}}` / `{{CRED:<id>:password}}` 替换为真实账号/密码。
-/// 返回 `(resolved_text, used_secret_password)`；严禁将返回值写入日志、数据库或模型上下文。
-fn resolve_credential_placeholders(
-    raw: &str,
-    secrets: &HashMap<String, (String, String)>,
-) -> (String, bool) {
-    if secrets.is_empty() || !raw.contains("{{CRED:") {
-        return (raw.to_string(), false);
-    }
-    let mut out = raw.to_string();
-    let mut used_secret = false;
-    for (cred_id, (username, password)) in secrets {
-        let user_ph = format!("{{{{CRED:{cred_id}:username}}}}");
-        if out.contains(&user_ph) {
-            out = out.replace(&user_ph, username);
-        }
-        let pwd_ph = format!("{{{{CRED:{cred_id}:password}}}}");
-        if out.contains(&pwd_ph) {
-            out = out.replace(&pwd_ph, password);
-            used_secret = true;
-        }
-    }
-    (out, used_secret)
+fn frozen_assertions(steps: &Value) -> Vec<Value> {
+    steps.as_array().into_iter().flatten().enumerate().filter_map(|(index, step)| {
+        let expected = ["expected", "assertion", "expected_result"]
+            .iter()
+            .find_map(|field| step.get(*field).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()))?;
+        Some(json!({
+            "id": format!("step-{}", index + 1),
+            "step_index": index + 1,
+            "expected": expected,
+            "verification": "unverified"
+        }))
+    }).collect()
 }

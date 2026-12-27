@@ -194,6 +194,18 @@ function classifyAgentRunOutcome(run: DeviceAgentRun): {
   if (run.status === "running") {
     return { kind: "running", label: "运行中", detailLabel: "执行中", tone: "blue" };
   }
+  if (run.status === "queued") {
+    return { kind: "running", label: "排队中", detailLabel: "等待设备空闲及洗消", tone: "blue" };
+  }
+  if (run.status === "needs_reconciliation") {
+    return { kind: "partial", label: "待核对", detailLabel: "动作结果未知，未自动重试", tone: "amber" };
+  }
+  if (run.status === "failed" || run.status === "circuit_broken") {
+    return { kind: "failed", label: "执行失败", detailLabel: "运行失败，未形成验收结论", tone: "rose" };
+  }
+  if (run.status === "cancelled") {
+    return { kind: "partial", label: "已取消", detailLabel: "运行已取消", tone: "amber" };
+  }
   if (run.acceptance_outcome === "failed") {
     return { kind: "failed", label: "未通过", detailLabel: "验收未通过", tone: "rose" };
   }
@@ -858,22 +870,28 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
       return;
     }
     const controller = new AbortController();
+    let timer: number | undefined;
     clearAgentArtUrls();
     setLoadingAgentDetail(true);
-    void (async () => {
+    let keepPolling = true;
+    async function refreshDetail(runId: string) {
       try {
-        const detail = await api.getDeviceAgentRun(projectId, selectedAgentRunId, controller.signal);
+        const detail = await api.getDeviceAgentRun(projectId, runId, controller.signal);
         if (controller.signal.aborted) return;
         setAgentRunDetail(detail);
         setLoadingAgentDetail(false);
+        keepPolling = detail.status === "queued" || detail.status === "running";
+        setAgentRuns((runs) => runs.map((run) =>
+          run.id === detail.id && run.status !== detail.status ? detail : run,
+        ));
 
-        const artIds: string[] = [];
+        const artIds = new Set<string>();
         for (const st of detail.steps ?? []) {
-          if (st.before_artifact_id) artIds.push(st.before_artifact_id);
-          if (st.after_artifact_id) artIds.push(st.after_artifact_id);
+          if (st.before_artifact_id) artIds.add(st.before_artifact_id);
+          if (st.after_artifact_id) artIds.add(st.after_artifact_id);
         }
         await Promise.all(
-          artIds.map(async (aid) => {
+          Array.from(artIds).filter((aid) => !agentArtUrlsRef.current[aid]).map(async (aid) => {
             try {
               const url = await api.fetchDeviceAgentArtifactBlobUrl(projectId, detail.id, aid);
               if (!controller.signal.aborted) {
@@ -887,12 +905,24 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
             }
           }),
         );
-      } catch {
-        if (!controller.signal.aborted) setLoadingAgentDetail(false);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setLoadingAgentDetail(false);
+          if (error instanceof ApiClientError && [401, 403, 404].includes(error.status)) {
+            keepPolling = false;
+            setAgentRunDetail(null);
+          }
+        }
+      } finally {
+        if (keepPolling && !controller.signal.aborted) {
+          timer = window.setTimeout(() => void refreshDetail(runId), 1500);
+        }
       }
-    })();
+    }
+    void refreshDetail(selectedAgentRunId);
     return () => {
       controller.abort();
+      window.clearTimeout(timer);
     };
   }, [api, projectId, selectedAgentRunId, clearAgentArtUrls]);
 
@@ -1936,7 +1966,7 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
 
                 {summarizeSteps(activeCaseNode.stepsSpec).length > 0 && (
                   <div className="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 text-xs text-slate-600 space-y-0.5">
-                    <div className="font-medium text-slate-700">用例标准验收步骤：</div>
+                    <div className="font-medium text-slate-700">当前用例步骤（不是历史运行快照）：</div>
                     {summarizeSteps(activeCaseNode.stepsSpec).map((line, i) => (
                       <div key={i}>{line}</div>
                     ))}
@@ -2233,35 +2263,31 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                                   <KeyRound className="w-3.5 h-3.5 text-amber-600" />
                                   被测系统测试账号（脱敏）
                                 </div>
-                                {(agentRunDetail.evidence_summary?.used_credentials?.length ?? 0) >
-                                0 ? (
-                                  <div className="space-y-1">
-                                    {agentRunDetail.evidence_summary?.used_credentials?.map(
-                                      (cred) => (
-                                        <div
-                                          key={cred.credential_id}
-                                          className="text-[11px] text-slate-800"
-                                        >
-                                          <span className="font-semibold">{cred.label}</span>
-                                          {" · "}
-                                          <code className="rounded bg-amber-50 px-1 py-0.5 text-amber-900">
-                                            {cred.username_masked}
-                                          </code>
-                                          <span className="text-slate-400">
-                                            {" "}
-                                            （{cred.target_scope}，密码云端代填未落盘）
-                                          </span>
-                                        </div>
-                                      ),
-                                    )}
-                                  </div>
-                                ) : (
-                                  <div className="text-[11px] text-slate-500">
-                                    本次未挂载被测应用账号凭据（匿名/免登场景）
-                                  </div>
-                                )}
+                                <div className="text-[11px] text-slate-500">
+                                  {agentRunDetail.evidence_summary?.credential_usage === "historical_unverified"
+                                    ? "历史凭据使用情况未核实"
+                                    : "无可核验的凭据使用记录"}
+                                </div>
                               </div>
                             </div>
+
+                            {agentRunDetail.evidence_summary?.case_snapshot && (
+                              <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
+                                <div className="font-semibold">
+                                  {agentRunDetail.evidence_summary.purpose === "acceptance" ? "正式验收记录" : "试跑记录"}
+                                  {" · 冻结用例修订 "}{agentRunDetail.evidence_summary.case_snapshot.revision}
+                                </div>
+                                {(agentRunDetail.evidence_summary.assertions ?? []).map((assertion) => (
+                                  <div key={assertion.id}>
+                                    步骤 {assertion.step_index}：{assertion.expected}（待核验）
+                                  </div>
+                                ))}
+                                {summarizeSteps(agentRunDetail.evidence_summary.case_snapshot.steps_spec).map((step, index) => (
+                                  <div key={index} className="text-slate-500">{step}</div>
+                                ))}
+                                <div className="text-slate-500">未核验安装制品，不作为发布放行证据。</div>
+                              </div>
+                            )}
 
                             {((agentRunDetail.evidence_summary?.proof_files?.length ?? 0) > 0 ||
                               agentRunDetail.evidence_summary?.feishu_delivery) && (
@@ -2323,7 +2349,7 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                         {/* 逐步骤成败筛选与截图/入参出参证据 */}
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <h4 className="text-xs font-semibold text-slate-800">
-                            逐步骤业务执行轨迹、接口入参/出参与实拍截图证明
+                            逐步设备控制指令、边缘回执与实拍截图
                           </h4>
                           <div className="flex flex-wrap items-center gap-1.5 text-xs">
                             <button
@@ -2336,7 +2362,7 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                               }`}
                             >
                               <Code2 className="w-3 h-3" />
-                              {showAllStepIo ? "收起全部接口入参/出参" : "展开全部接口入参/出参"}
+                              {showAllStepIo ? "收起全部控制指令和回执" : "展开全部控制指令和回执"}
                             </button>
                             {(
                               [
@@ -2435,14 +2461,14 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                                   >
                                     <Code2 className="w-3.5 h-3.5" />
                                     {(expandedIoSteps[st.id] ?? showAllStepIo)
-                                      ? "收起本步接口入参 / 接口出参证明"
-                                      : "查看本步接口入参 / 接口出参证明（已脱敏）"}
+                                      ? "收起本步控制指令和回执"
+                                      : "查看本步控制指令和回执（已脱敏）"}
                                   </button>
                                   {(expandedIoSteps[st.id] ?? showAllStepIo) && (
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
                                       <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1">
                                         <div className="text-[11px] font-semibold text-slate-700">
-                                          接口入参（Request / Input）
+                                          设备控制指令
                                         </div>
                                         <pre className="max-h-48 overflow-auto rounded bg-slate-900 p-2.5 text-[11px] text-slate-100 font-mono leading-relaxed">
                                           {JSON.stringify(
@@ -2454,7 +2480,7 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                                       </div>
                                       <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1">
                                         <div className="text-[11px] font-semibold text-slate-700">
-                                          接口出参（Response / Output）
+                                          边缘执行回执或 Agent 观察
                                         </div>
                                         <pre className="max-h-48 overflow-auto rounded bg-slate-900 p-2.5 text-[11px] text-emerald-200 font-mono leading-relaxed">
                                           {JSON.stringify(

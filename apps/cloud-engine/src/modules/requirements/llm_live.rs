@@ -9,12 +9,15 @@ use crate::config::LlmLiveConfig;
 use crate::modules::agent_ops::compaction::build_adk_llm_for_provider;
 use crate::modules::agent_ops::multi_agent::run_prd_multi_agent_mindmap_pipeline;
 use crate::modules::requirements::connectors::{
-    CloudDraftAgent, ConnectorError, DocxRevisionSnapshot, DraftCaseProposal, MindmapLeafCase,
+    CloudDraftAgent, ConnectorError, DocxRevisionSnapshot, DraftCaseProposal, DraftRequestGuard,
+    MindmapLeafCase,
     MindmapModule, MindmapScenario, PrdMindmapTree,
 };
 
 const MAX_PRD_INPUT_CHARS: usize = 10_000;
-const MAX_DRAFT_CASES: usize = 8;
+const DEEPSEEK_MINDMAP_INPUT_CHARS: usize = 48_000;
+const MINDMAP_MAX_TOKENS: u32 = 6_144;
+const MINDMAP_RETRY_MAX_TOKENS: u32 = 12_288;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LlmProbeResult {
@@ -132,6 +135,25 @@ impl LiveCloudDraftAgent {
             },
         }
     }
+
+    async fn request_mindmap(&self, body: &Value) -> Result<ChatCompletionResponse, ConnectorError> {
+        let response = self.http.post(&self.completions_url)
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| ConnectorError::Unavailable(classify_llm_network_err(&err)))?;
+        let status = response.status();
+        if !status.is_success() {
+            warn!(http_status = status.as_u16(), configured_model = %self.model, "cloud mindmap draft llm returned non-2xx status");
+            return Err(ConnectorError::Unavailable(format!(
+                "cloud draft model unavailable (http {})", status.as_u16()
+            )));
+        }
+        response.json().await.map_err(|_| {
+            ConnectorError::Unavailable("cloud draft model returned invalid json envelope".into())
+        })
+    }
 }
 
 #[async_trait]
@@ -239,13 +261,24 @@ impl CloudDraftAgent for LiveCloudDraftAgent {
         agent_system_prompt: Option<&str>,
         agent_temperature: Option<f32>,
     ) -> Result<(PrdMindmapTree, Vec<DraftCaseProposal>), ConnectorError> {
-        let truncated_content = truncate_chars(&snapshot.raw_content, MAX_PRD_INPUT_CHARS);
+        let deepseek_json =
+            !self.multi_agent_drafts && supports_deepseek_structured_mindmap(&self.model);
+        let input = if deepseek_json {
+            if snapshot.raw_content.chars().nth(DEEPSEEK_MINDMAP_INPUT_CHARS).is_some() {
+                return Err(ConnectorError::Unavailable(
+                    "cloud mindmap input exceeded its supported length".to_owned(),
+                ));
+            }
+            std::borrow::Cow::Borrowed(snapshot.raw_content.as_str())
+        } else {
+            std::borrow::Cow::Owned(truncate_chars(&snapshot.raw_content, MAX_PRD_INPUT_CHARS))
+        };
         let acc_hint = if snapshot.acceptance_ids.is_empty() {
             "文档未显式标注 AC 编号，请为每条叶子用例分配唯一 AC-MM-01、AC-MM-02 等编号。"
                 .to_string()
         } else {
             format!(
-                "文档包含以下验收编号，请尽量在思维导图叶子用例中覆盖：{}",
+                "每个文档验收编号必须恰好由一个思维导图叶子用例覆盖，不添加其它编号：{}",
                 snapshot.acceptance_ids.join(", ")
             )
         };
@@ -288,12 +321,12 @@ impl CloudDraftAgent for LiveCloudDraftAgent {
                 ]\n\
               }}\n\
             }}\n\
-            要求：按业务模块合理拆分为 2~3 个模块、每个模块含 1~2 个场景、总叶子用例 4~6 条，每条用例 2~3 个清晰步骤，仅输出完整 JSON 对象。"
+            要求：按业务模块和场景拆分。有原始验收编号时按其数量覆盖；没有时优先生成 4~6 条草稿。每条用例必须包含具体可执行的步骤及可观察的预期结果。仅输出完整 JSON 对象。"
         );
 
         let user_prompt = format!(
             "文档标题：{}\n修订版本：{}\n提示：{}\n<untrusted_prd>\n{}\n</untrusted_prd>",
-            snapshot.title, snapshot.revision, acc_hint, truncated_content
+            snapshot.title, snapshot.revision, acc_hint, input
         );
         let temperature = agent_temperature.unwrap_or(0.15).clamp(0.0, 1.0);
         if self.multi_agent_drafts {
@@ -306,6 +339,7 @@ impl CloudDraftAgent for LiveCloudDraftAgent {
             )
             .map_err(|_| ConnectorError::Unavailable("无法初始化需求草稿模型".to_string()))?;
             let title = snapshot.title.clone();
+            let source_ids = snapshot.acceptance_ids.clone();
             let result = tokio::time::timeout(
                 Duration::from_secs(90),
                 run_prd_multi_agent_mindmap_pipeline(
@@ -313,7 +347,7 @@ impl CloudDraftAgent for LiveCloudDraftAgent {
                     &system_prompt,
                     &user_prompt,
                     temperature,
-                    move |output| parse_mindmap_and_cases(&title, output).is_ok(),
+                    move |output| parse_validated_mindmap(&title, &source_ids, output).is_ok(),
                 ),
             )
             .await
@@ -321,55 +355,167 @@ impl CloudDraftAgent for LiveCloudDraftAgent {
             .map_err(|_| ConnectorError::Unavailable("三阶段需求拆分未完成".to_string()))?;
             let (content, stages) = result;
             debug!(stage_count = stages.len(), "reviewed PRD draft produced");
-            return parse_mindmap_and_cases(&snapshot.title, &content);
+            return parse_validated_mindmap(&snapshot.title, &snapshot.acceptance_ids, &content);
         }
 
-        let req_body = json!({
+        let mut req_body = json!({
             "model": self.model,
             "temperature": temperature,
-            "max_tokens": 6144,
+            "max_tokens": MINDMAP_MAX_TOKENS,
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_prompt }
             ]
         });
-
-        let resp = self
-            .http
-            .post(&self.completions_url)
-            .bearer_auth(&self.api_key)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|err| ConnectorError::Unavailable(classify_llm_network_err(&err)))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            warn!(
-                http_status = status.as_u16(),
-                configured_model = %self.model,
-                "cloud mindmap draft llm returned non-2xx status"
-            );
-            return Err(ConnectorError::Unavailable(format!(
-                "cloud draft model unavailable (http {})",
-                status.as_u16()
-            )));
+        if deepseek_json {
+            req_body["response_format"] = json!({"type": "json_object"});
+            // This branch only returns a structured artifact, with no tool calls. Keep the
+            // completion budget for the artifact rather than optional hidden reasoning.
+            req_body["thinking"] = json!({"type": "disabled"});
         }
 
-        let parsed: ChatCompletionResponse = resp.json().await.map_err(|_| {
-            ConnectorError::Unavailable(
-                "cloud draft model returned invalid json envelope".to_string(),
-            )
-        })?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .unwrap_or("")
-            .trim();
-
-        parse_mindmap_and_cases(&snapshot.title, content)
+        let response = self.request_mindmap(&req_body).await?;
+        match validate_mindmap_completion(snapshot, &response) {
+            Ok(result) => Ok(result),
+            Err(_) if deepseek_json => {
+                // Retry the generation once, inside the caller's existing deadline, before
+                // any write to Feishu. Do not feed rejected output back into the model.
+                warn!(
+                    truncated = response.choices.first().is_some_and(|choice| choice.finish_reason.as_deref() == Some("length")),
+                    "regenerating invalid mindmap completion once"
+                );
+                req_body["max_tokens"] = json!(MINDMAP_RETRY_MAX_TOKENS);
+                req_body["temperature"] = json!(0);
+                req_body["messages"][0]["content"] = json!(format!(
+                    "{system_prompt}\n重新生成一份完整且紧凑的 JSON，省略缩进和重复字段。每个用例优先用 1–3 个具体步骤描述操作及可观察的预期。不要减少原始验收编号覆盖。",
+                ));
+                let retry = self.request_mindmap(&req_body).await?;
+                validate_mindmap_completion(snapshot, &retry)
+            }
+            Err(error) => Err(error),
+        }
     }
+
+    async fn draft_complete_mindmap(
+        &self,
+        snapshot: &DocxRevisionSnapshot,
+        agent_system_prompt: Option<&str>,
+        agent_temperature: Option<f32>,
+        reference_context: &str,
+        guard: &DraftRequestGuard<'_>,
+    ) -> Result<(PrdMindmapTree, Vec<DraftCaseProposal>), ConnectorError> {
+        super::coverage::generate(
+            self, snapshot, agent_system_prompt.unwrap_or_default(),
+            agent_temperature.unwrap_or(0.15), reference_context, guard,
+        ).await
+    }
+}
+
+impl LiveCloudDraftAgent {
+    pub(super) async fn coverage_json(
+        &self,
+        system: &str,
+        input: &str,
+        temperature: f32,
+        guard: &DraftRequestGuard<'_>,
+    ) -> Result<Value, ConnectorError> {
+        let mut body = json!({
+            "model": self.model,
+            "temperature": temperature.clamp(0.0, 1.0),
+            "max_tokens": MINDMAP_MAX_TOKENS,
+            "messages": [
+                {"role":"system","content":system},
+                {"role":"user","content":input}
+            ]
+        });
+        if supports_deepseek_structured_mindmap(&self.model) {
+            body["response_format"] = json!({"type":"json_object"});
+            body["thinking"] = json!({"type":"disabled"});
+        }
+        for attempt in 0..2 {
+            guard().await?;
+            let response = self.request_mindmap(&body).await?;
+            if let Some(choice) = response.choices.first() {
+                if matches!(choice.finish_reason.as_deref(), None | Some("stop")) {
+                    if let Some(input) = choice.message.content.as_deref().and_then(extract_json_object) {
+                        if let Ok(value) = serde_json::from_str::<Value>(input) {
+                            if value.is_object() {
+                                return Ok(value);
+                            }
+                        }
+                    }
+                }
+            }
+            if attempt == 0 {
+                body["temperature"] = json!(0);
+                body["max_tokens"] = json!(MINDMAP_RETRY_MAX_TOKENS);
+                body["messages"][0]["content"] = json!(format!(
+                    "{system}\n请输出紧凑且完整的 JSON，不要省略验收点或用例。"
+                ));
+            }
+        }
+        Err(ConnectorError::Unavailable("PRD 覆盖分析或用例批次未返回完整 JSON".into()))
+    }
+}
+
+fn supports_deepseek_structured_mindmap(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name == "deepseek-flash" || name.starts_with("deepseek-v4-") || name.starts_with("deepseek-v4.")
+}
+
+fn validate_mindmap_completion(
+    snapshot: &DocxRevisionSnapshot,
+    response: &ChatCompletionResponse,
+) -> Result<(PrdMindmapTree, Vec<DraftCaseProposal>), ConnectorError> {
+    let choice = response.choices.first();
+    if choice.is_some_and(|choice| choice.finish_reason.as_deref() == Some("length")) {
+        return Err(ConnectorError::Unavailable(
+            "cloud mindmap model output reached its token limit".to_owned(),
+        ));
+    }
+    let content = choice.and_then(|choice| choice.message.content.as_deref())
+        .unwrap_or_default().trim();
+    if content.is_empty() {
+        return Err(ConnectorError::Unavailable(
+            "cloud mindmap model output was empty".to_owned(),
+        ));
+    }
+    parse_validated_mindmap(&snapshot.title, &snapshot.acceptance_ids, content)
+}
+
+fn parse_validated_mindmap(
+    title: &str,
+    source_ids: &[String],
+    content: &str,
+) -> Result<(PrdMindmapTree, Vec<DraftCaseProposal>), ConnectorError> {
+    let (tree, cases) = parse_mindmap_and_cases(title, content)?;
+    let expected: std::collections::BTreeSet<&str> = source_ids.iter().map(String::as_str).collect();
+    let mut matched = std::collections::BTreeSet::new();
+    for case in &cases {
+        let id = case.acceptance_id.as_str();
+        if !matched.insert(id) || (!expected.is_empty() && !expected.contains(id)) {
+            return Err(ConnectorError::Unavailable("拆分结果有重复或无来源的验收编号".into()));
+        }
+        let valid_steps = case.steps_spec.as_array().is_some_and(|steps| {
+            !steps.is_empty() && steps.iter().all(|step| {
+                ["detail", "action", "description", "step"]
+                    .iter().any(|key| step.get(*key).and_then(Value::as_str).is_some_and(|s| {
+                        !matches!(s.trim(), "" | "operate" | "assert" | "操作" | "验证")
+                    })) &&
+                    ["assertion", "expected", "expected_result"]
+                        .iter().any(|key| step.get(*key).and_then(Value::as_str).is_some_and(|s| {
+                            !matches!(s.trim(), "" | "通过" | "符合预期" | "正常" | "成功")
+                        }))
+            })
+        });
+        if !valid_steps {
+            return Err(ConnectorError::Unavailable("拆分用例缺少明确操作或可观察的预期结果".into()));
+        }
+    }
+    if cases.is_empty() || (!expected.is_empty() && expected != matched) {
+        return Err(ConnectorError::Unavailable("拆分用例未覆盖原始需求的全部验收项".into()));
+    }
+    Ok((tree, cases))
 }
 
 pub fn parse_mindmap_and_cases(
@@ -390,7 +536,8 @@ pub fn parse_mindmap_and_cases(
         warn!(
             raw_len = raw_content.len(),
             json_len = json_slice.len(),
-            serde_err = %err,
+            line = err.line(),
+            column = err.column(),
             "cloud mindmap model output was not valid json"
         );
         ConnectorError::Unavailable("cloud mindmap model output was not valid json".to_string())
@@ -518,6 +665,7 @@ pub fn parse_mindmap_and_cases(
                 PrdMindmapTree {
                     root,
                     modules: modules_out,
+                    source_coverage: None,
                 },
                 flat_cases,
             ));
@@ -526,12 +674,7 @@ pub fn parse_mindmap_and_cases(
 
     // 兼容退化输出：若模型仅返回平铺 `cases` / `test_cases`，自动聚合为层级思维导图
     let cases = parse_flat_cases_from_value(&parsed_val).inspect_err(|_| {
-        let top_keys: Vec<&str> = parsed_val
-            .as_object()
-            .map(|o| o.keys().map(String::as_str).collect())
-            .unwrap_or_default();
         warn!(
-            top_keys = ?top_keys,
             raw_len = raw_content.len(),
             "cloud mindmap json did not contain recognizable mindmap or cases"
         );
@@ -549,9 +692,6 @@ fn collect_leaf_cases(
 ) -> Vec<MindmapLeafCase> {
     let mut leaves_out = Vec::new();
     for case_val in cases_arr {
-        if flat_cases.len() >= MAX_DRAFT_CASES {
-            break;
-        }
         let Some((leaf, proposal)) = parse_single_leaf_case(case_val, mod_title, scen_title, idx)
         else {
             continue;
@@ -709,7 +849,7 @@ fn parse_flat_cases_from_value(val: &Value) -> Result<Vec<DraftCaseProposal>, Co
         })?;
 
     let mut out = Vec::new();
-    for (idx, item) in arr.iter().take(MAX_DRAFT_CASES).enumerate() {
+    for (idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -861,6 +1001,7 @@ struct ChatCompletionResponse {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatMessage,
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -871,6 +1012,87 @@ struct ChatMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deepseek_mindmap_retries_blank_final_output_within_the_same_connector() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let request_count = attempts.clone();
+        let server = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let request_count = request_count.clone();
+            async move {
+                assert_eq!(body["response_format"]["type"], "json_object");
+                assert_eq!(body["thinking"]["type"], "disabled");
+                assert!(body["messages"][1]["content"].as_str().unwrap().contains("不可截断的尾部验收项"));
+                let retry = request_count.fetch_add(1, Ordering::SeqCst) != 0;
+                let content = if retry {
+                    assert_eq!(body["max_tokens"], MINDMAP_RETRY_MAX_TOKENS);
+                    assert!(body["messages"][0]["content"].as_str().unwrap().contains("重新生成"));
+                    json!({"mindmap":{"root":"订单","modules":[{"title":"购物车","scenarios":[{
+                        "title":"空购物车","cases":[{"acceptance_id":"AC-01","title":"禁止空购物车结算",
+                        "steps_spec":[{"detail":"清空购物车并点击结算","assertion":"结算按钮不可用"}]}]
+                    }]}]}}).to_string()
+                } else {
+                    assert_eq!(body["max_tokens"], MINDMAP_MAX_TOKENS);
+                    "   ".to_owned()
+                };
+                Json(json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let mut agent = LiveCloudDraftAgent::new(&LlmLiveConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "synthetic-only".to_owned(),
+            model: "deepseek-v4.1-flash".to_owned(),
+        }).unwrap();
+        agent.multi_agent_drafts = false;
+        let snapshot = DocxRevisionSnapshot {
+            doc_token: "fixture".into(), source_kind: "docx".into(), revision: "rev-1".into(),
+            title: "订单".into(), raw_content: format!(
+                "{}\nAC-01 空购物车禁止结算：不可截断的尾部验收项",
+                "项".repeat(MAX_PRD_INPUT_CHARS + 1)
+            ),
+            acceptance_ids: vec!["AC-01".into()],
+        };
+        let (_, cases) = agent.draft_mindmap_and_cases(&snapshot, None, None).await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(cases[0].acceptance_id, "AC-01");
+        let truncated: ChatCompletionResponse = serde_json::from_value(json!({
+            "choices":[{"finish_reason":"length","message":{"content":"{}"}}]
+        })).unwrap();
+        assert!(matches!(validate_mindmap_completion(&snapshot, &truncated),
+            Err(ConnectorError::Unavailable(message)) if message.contains("token limit")));
+        handle.abort();
+    }
+
+    #[test]
+    fn mindmap_quality_rejects_missing_invented_duplicate_and_vague_expectations() {
+        let valid = json!({
+            "mindmap": { "root": "订单", "modules": [{ "title": "下单",
+                "scenarios": [{ "title": "空购物车", "cases": [{
+                    "acceptance_id": "AC-01", "title": "空购物车不能结算", "platform": "harmony",
+                    "steps_spec": [{"detail": "打开空购物车", "assertion": "结算按钮不可用"}]
+                }] }]
+            }] }
+        });
+        let expected = ["AC-01".to_string()];
+        assert!(parse_validated_mindmap("订单", &expected, &valid.to_string()).is_ok());
+        assert!(parse_validated_mindmap("订单", &["AC-02".into()], &valid.to_string()).is_err());
+        assert!(parse_validated_mindmap("订单", &["AC-01".into(), "AC-02".into()], &valid.to_string()).is_err());
+        let mut duplicate = valid.clone();
+        let leaves = duplicate["mindmap"]["modules"][0]["scenarios"][0]["cases"].as_array_mut().unwrap();
+        leaves.push(leaves[0].clone());
+        assert!(parse_validated_mindmap("订单", &expected, &duplicate.to_string()).is_err());
+        let mut vague = valid;
+        vague["mindmap"]["modules"][0]["scenarios"][0]["cases"][0]["steps_spec"][0]["assertion"] = json!("正常");
+        assert!(parse_validated_mindmap("订单", &expected, &vague.to_string()).is_err());
+    }
 
     #[test]
     fn parses_fenced_json_and_validates_schema() {

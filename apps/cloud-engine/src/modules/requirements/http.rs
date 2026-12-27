@@ -8,6 +8,7 @@ use shared_protocol::ApiSuccess;
 use crate::error::AppError;
 use crate::modules::identity::domain::ActorContext;
 use crate::modules::identity::http::request_id_from_headers;
+use crate::modules::requirements::import_jobs::ImportJobDto;
 use crate::modules::requirements::service::{
     ApproveBaselineRequest, BaseSyncItemStatusDto, BaselineApprovalResultDto, DraftCaseSummaryDto,
     ExternalBaseEditRequest, ImportDocxResultDto, ImportFeishuDocxRequest, PrdDocumentSummaryDto,
@@ -29,6 +30,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/prd", get(list_prd_documents))
         .route("/prd/import-feishu", post(import_feishu_docx))
+        .route("/prd/import-jobs", get(list_import_jobs).post(queue_import_job))
         .route("/prd/{id}/resplit", post(resplit_prd))
         .route("/feishu/cases/pull-latest", post(pull_external_base_edit))
         .route(
@@ -110,6 +112,27 @@ async fn import_feishu_docx(
         .import_docx_and_draft_cases(&actor, &project_id, req)
         .await?;
     Ok(Json(ApiSuccess::ok(request_id_from_headers(&headers), dto)))
+}
+
+async fn queue_import_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportFeishuDocxRequest>,
+) -> Result<(StatusCode, Json<ApiSuccess<ImportJobDto>>), AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let project_id = require_project_header(&headers)?;
+    let job = state.requirements.queue_import_job(&actor, &project_id, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(ApiSuccess::ok(request_id_from_headers(&headers), job))))
+}
+
+async fn list_import_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ApiSuccess<Vec<ImportJobDto>>>, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let project_id = require_project_header(&headers)?;
+    let jobs = state.requirements.list_import_jobs(&actor, &project_id).await?;
+    Ok(Json(ApiSuccess::ok(request_id_from_headers(&headers), jobs)))
 }
 
 async fn resplit_prd(

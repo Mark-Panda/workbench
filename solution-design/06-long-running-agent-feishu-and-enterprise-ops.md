@@ -106,6 +106,7 @@ sequenceDiagram
 ### 3.2 输入侧：飞书需求文档（Docx / Wiki / 飞书项目需求卡）深度解析与变更追踪
 1. **全类型飞书文档链接自动路由**：
    - 支持直接输入飞书云文档（`/docx/:document_id`）、飞书知识库（`/wiki/:node_token`，自动调用 `wiki/v2/spaces/get_node` 解析底层 `obj_token`）、以及飞书项目需求工作项（`story` / `tec_prd` 关联的文档链接）。
+   - 工作台的需求导入框可直接粘贴 Docx 或 Wiki 完整链接，也支持裸 Docx Token 和 `wiki:<节点 Token>`。工作台使用自建应用的 `tenant_access_token` 读取 Wiki，须在飞书的「应用身份权限」中开通 `wiki:node:read`（或 `wiki:wiki:readonly`）并确认已生效；同名的「用户身份权限」不能替代。另需授予应用目标节点及底层文档的读取权限。本地 Docker 更换 `.env` 中的飞书应用凭据后，需要按当前 Compose 配置重新创建 API 容器；仅重启不会重新注入环境变量。
 2. **多模态 Block 树无损还原**：
    - 云端遍历 `docx/v1/documents/{id}/blocks`：完整保留标题层级、有序/无序列表、需求状态高亮块（Callout）、接口字段表格（Table）；
    - **内嵌原型图与画板自动提取**：遇到 `image` Block 或 `board`（飞书画板流程图）时，自动调用 `drive/v1/medias/{token}/download`（及画板导出预览图接口）转存租户 S3 并送入云端多模态 VLM 识别按钮文案、页面跳转关系与弹窗边界条件！

@@ -60,9 +60,9 @@ async fn real_postgres_and_http_distinguish_acceptance_and_reconcile_without_rep
             false,
             "unverified",
         ),
-        ("verified", "completed", Some("assert_done"), true, "passed"),
+        ("self_report_with_image", "completed", Some("assert_done"), true, "unverified"),
         ("stub", "completed", Some("assert_done"), true, "unverified"),
-        ("rejected", "failed", Some("assert_fail"), false, "failed"),
+        ("rejected", "failed", Some("assert_fail"), false, "unverified"),
         ("interrupted", "running", None, false, "unverified"),
     ] {
         let run = format!("dar_{name}_{suffix}");
@@ -210,6 +210,54 @@ async fn real_postgres_and_http_distinguish_acceptance_and_reconcile_without_rep
             reqwest::StatusCode::NOT_FOUND
         );
     }
+
+    let device = format!("dev_queue_{suffix}");
+    let case = format!("tc_queue_{suffix}");
+    sqlx::query(
+        "INSERT INTO devices (id,tenant_id,project_id,edge_agent_id,device_uid,name,platform,
+                              owner_user_id,registry_state,status)
+         VALUES ($1,$2,$3,$4,$1,$1,'harmony',$5,'registered','online')",
+    ).bind(&device).bind(tenant).bind(project).bind(&edge).bind(owner).execute(&admin).await.unwrap();
+    sqlx::query(
+        "INSERT INTO test_cases (id,tenant_id,project_id,owner_user_id,title,platform,steps_spec)
+         VALUES ($1,$2,$3,$4,'排队验证','harmony',$5)",
+    ).bind(&case).bind(tenant).bind(project).bind(owner)
+        .bind(json!([{"detail":"观察目标页面","assertion":"标题可见"}]))
+        .execute(&admin).await.unwrap();
+    let start = |body: Value| {
+        client.post(format!("{url}/api/v1/device-agent/runs"))
+            .header("X-Project-Id", project).bearer_auth(owner_token).json(&body)
+    };
+    assert_eq!(
+        start(json!({"device_id":device,"test_case_id":case,"purpose":"acceptance"}))
+            .send().await.unwrap().status(), reqwest::StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+        start(json!({"device_id":device,"test_case_id":case,"credential_ids":["anything"]}))
+            .send().await.unwrap().status(), reqwest::StatusCode::BAD_REQUEST,
+    );
+    sqlx::query("UPDATE test_cases SET review_status='reviewed', revision=2 WHERE id=$1")
+        .bind(&case).execute(&admin).await.unwrap();
+    let response: Value = start(json!({
+        "device_id":device,"test_case_id":case,"purpose":"acceptance","goal":"不能覆盖冻结用例",
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let queued = &response["data"];
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["acceptance_outcome"], "pending");
+    assert_eq!(queued["evidence_summary"]["case_snapshot"]["revision"], 2);
+    assert_eq!(queued["evidence_summary"]["assertions"][0]["expected"], "标题可见");
+    assert!(!queued["goal"].as_str().unwrap().contains("不能覆盖冻结用例"));
+    let queued_id = queued["id"].as_str().unwrap();
+    let cancel = |token: &str| client.post(format!("{url}/api/v1/device-agent/runs/{queued_id}/cancel"))
+        .header("X-Project-Id", project).bearer_auth(token);
+    assert_eq!(cancel(other_token).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+    let cancelled: Value = cancel(owner_token).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(cancelled["data"]["status"], "cancelled");
+    let lease: Option<String> = sqlx::query_scalar("SELECT control_lease_id FROM device_agent_runs WHERE id=$1")
+        .bind(queued_id).fetch_one(&admin).await.unwrap();
+    assert!(lease.is_none());
+    sqlx::query("DELETE FROM test_cases WHERE id=$1").bind(&case).execute(&admin).await.unwrap();
+    sqlx::query("DELETE FROM devices WHERE id=$1").bind(&device).execute(&admin).await.unwrap();
 
     // Load a real waiting approval through the HTTP handler after its target revision changes.
     let server = format!("mcp_integrity_{suffix}");

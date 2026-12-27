@@ -235,6 +235,7 @@ async fn run(cli: Cli) -> Result<()> {
                         state.feishu_bot.clone(),
                     );
                 }
+                state.device_agent.spawn_dispatcher();
                 let router = build_api_router(state);
 
                 let listener = TcpListener::bind(config.api_bind_addr)
@@ -278,6 +279,16 @@ async fn run(cli: Cli) -> Result<()> {
                     _ = shutdown_signal() => {
                         info!(role = "async-worker", worker_id = %worker_id, "graceful shutdown requested");
                     }
+                    _ = async {
+                        let mut imports = tokio::time::interval(Duration::from_secs(2));
+                        imports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            imports.tick().await;
+                            if let Err(error) = state.requirements.process_import_job().await {
+                                warn!(%error, "requirement import job sweep failed");
+                            }
+                        }
+                    } => {}
                     _ = async {
                         let mut reconcile = tokio::time::interval(Duration::from_secs(15));
                         loop {
