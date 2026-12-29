@@ -61,6 +61,7 @@ pub fn routes() -> Router<AppState> {
         .route("/test/runs/{run_id}/cancel", post(cancel_test_run))
         .route("/test/runs/{run_id}/reconcile", post(reconcile_test_run))
         .route("/test/runs/{run_id}/report", get(get_run_report))
+        .route("/test/execution-metrics", get(get_execution_metrics))
         .route(
             "/artifacts/{artifact_id}/content",
             get(download_artifact_content),
@@ -426,4 +427,20 @@ async fn stream_run_progress(
     };
 
     Ok(Sse::new(sse_stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn get_execution_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ApiSuccess<crate::modules::test_runs::service::ExecutionMetricsDto>>, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let project_id = require_project_header(&headers)?;
+    let metrics = state
+        .test_runs
+        .get_execution_metrics(&actor, &project_id)
+        .await?;
+    Ok(Json(ApiSuccess::ok(
+        request_id_from_headers(&headers),
+        metrics,
+    )))
 }

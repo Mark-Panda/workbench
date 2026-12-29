@@ -75,8 +75,16 @@ import type {
   SkillItem,
   StartAgentRunPayload,
   StartBatchDeviceAgentRunPayload,
+  CaseChangeProposal,
+  CaseEditSession,
+  CaseEditSessionSummary,
+  CasePreflightResult,
+  ProposalApplyResult,
+  SyncConflictDetail,
   SyncOperation,
   TenantRoleName,
+  TestCaseEditResult,
+  TestCaseRevision,
   TestCredentialItem,
   TestPoolDevice,
   UnifiedInbox,
@@ -369,6 +377,200 @@ export class WorkbenchApiClient {
         method: "POST",
         headers: { "X-Project-Id": projectId },
         body: agentId ? { agent_id: agentId } : {},
+      },
+    );
+    return data;
+  }
+
+  async updateTestCase(
+    projectId: string,
+    caseId: string,
+    payload: {
+      expected_revision: number;
+      title?: string;
+      acceptance_id?: string;
+      module_path?: string;
+      platform?: string;
+      preconditions?: string;
+      steps_spec?: unknown;
+      change_reason?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<TestCaseEditResult> {
+    const { data } = await this.request<TestCaseEditResult>(
+      `/api/v1/test-cases/${encodeURIComponent(caseId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          "X-Project-Id": projectId,
+          "If-Match": `"rev-${payload.expected_revision}"`,
+        },
+        body: payload,
+        signal,
+      },
+    );
+    return data;
+  }
+
+  async archiveTestCase(
+    projectId: string,
+    caseId: string,
+    expectedRevision: number,
+    reason?: string,
+  ): Promise<TestCaseEditResult> {
+    const { data } = await this.request<TestCaseEditResult>(
+      `/api/v1/test-cases/${encodeURIComponent(caseId)}/archive`,
+      {
+        method: "POST",
+        headers: {
+          "X-Project-Id": projectId,
+          "If-Match": `"rev-${expectedRevision}"`,
+        },
+        body: {
+          expected_revision: expectedRevision,
+          ...(reason ? { reason } : {}),
+        },
+      },
+    );
+    return data;
+  }
+
+  async listTestCaseRevisions(
+    projectId: string,
+    caseId: string,
+    signal?: AbortSignal,
+  ): Promise<TestCaseRevision[]> {
+    const { data } = await this.request<TestCaseRevision[]>(
+      `/api/v1/test-cases/${encodeURIComponent(caseId)}/revisions`,
+      {
+        headers: { "X-Project-Id": projectId },
+        signal,
+      },
+    );
+    return data;
+  }
+
+  async preflightTestCase(projectId: string, caseId: string): Promise<CasePreflightResult> {
+    const { data } = await this.request<CasePreflightResult>(
+      `/api/v1/test-cases/${encodeURIComponent(caseId)}/preflight`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+      },
+    );
+    return data;
+  }
+
+  async resolveSyncConflict(
+    projectId: string,
+    operationKey: string,
+    resolution: "use_local" | "use_remote" | "use_merged",
+    merged?: { merged_title: string; merged_steps_spec: unknown },
+  ): Promise<TestCaseEditResult> {
+    const { data } = await this.request<TestCaseEditResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/sync-operations/${encodeURIComponent(operationKey)}/resolve`,
+      {
+        method: "POST",
+        body: { resolution, ...(merged ?? {}) },
+      },
+    );
+    return data;
+  }
+
+  async getSyncConflict(projectId: string, operationKey: string): Promise<SyncConflictDetail> {
+    const { data } = await this.request<SyncConflictDetail>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/sync-operations/${encodeURIComponent(operationKey)}/conflict`,
+    );
+    return data;
+  }
+
+  async createCaseEditSession(
+    projectId: string,
+    prdId: string,
+    payload: { case_ids?: string[]; agent_id?: string | null; title?: string },
+  ): Promise<CaseEditSession> {
+    const { data } = await this.request<CaseEditSession>(
+      `/api/v1/prd/${encodeURIComponent(prdId)}/case-edit-sessions`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: payload,
+      },
+    );
+    return data;
+  }
+
+  async listCaseEditSessions(
+    projectId: string,
+    prdId: string,
+    signal?: AbortSignal,
+  ): Promise<CaseEditSessionSummary[]> {
+    const { data } = await this.request<CaseEditSessionSummary[]>(
+      `/api/v1/prd/${encodeURIComponent(prdId)}/case-edit-sessions`,
+      {
+        headers: { "X-Project-Id": projectId },
+        signal,
+      },
+    );
+    return data;
+  }
+
+  async getCaseEditSession(
+    projectId: string,
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<CaseEditSession> {
+    const { data } = await this.request<CaseEditSession>(
+      `/api/v1/case-edit-sessions/${encodeURIComponent(sessionId)}`,
+      {
+        headers: { "X-Project-Id": projectId },
+        signal,
+      },
+    );
+    return data;
+  }
+
+  async sendCaseEditMessage(
+    projectId: string,
+    sessionId: string,
+    content: string,
+  ): Promise<CaseEditSession> {
+    const { data } = await this.request<CaseEditSession>(
+      `/api/v1/case-edit-sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: { content },
+      },
+    );
+    return data;
+  }
+
+  async applyCaseChangeProposal(
+    projectId: string,
+    proposalId: string,
+    payload: { item_ids?: string[]; allow_partial?: boolean },
+  ): Promise<ProposalApplyResult> {
+    const { data } = await this.request<ProposalApplyResult>(
+      `/api/v1/case-change-proposals/${encodeURIComponent(proposalId)}/apply`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
+        body: payload,
+      },
+    );
+    return data;
+  }
+
+  async rejectCaseChangeProposal(
+    projectId: string,
+    proposalId: string,
+  ): Promise<{ proposal: CaseChangeProposal }> {
+    const { data } = await this.request<{ proposal: CaseChangeProposal }>(
+      `/api/v1/case-change-proposals/${encodeURIComponent(proposalId)}/reject`,
+      {
+        method: "POST",
+        headers: { "X-Project-Id": projectId },
       },
     );
     return data;

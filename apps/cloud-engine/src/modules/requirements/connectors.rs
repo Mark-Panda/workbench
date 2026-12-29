@@ -487,6 +487,13 @@ impl StubFeishuBaseClient {
     pub fn record_count(&self) -> usize {
         self.state.lock().map(|g| g.records.len()).unwrap_or(0)
     }
+
+    pub fn record_fields(&self, record_id: &str) -> Option<BaseRecordFields> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.records.get(record_id).cloned())
+    }
 }
 
 #[async_trait]
@@ -522,7 +529,7 @@ impl FeishuBaseClient for StubFeishuBaseClient {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| {
                         g.seq += 1;
-                        format!("rec_base_{}_{}", fields.acceptance_id.to_lowercase(), g.seq)
+                        format!("rec_base_{}_{}", fields.case_id, g.seq)
                     });
                 let receipt = BaseUpsertReceipt {
                     record_id: rec_id.clone(),
@@ -545,7 +552,7 @@ impl FeishuBaseClient for StubFeishuBaseClient {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| {
                         g.seq += 1;
-                        format!("rec_base_{}_{}", fields.acceptance_id.to_lowercase(), g.seq)
+                        format!("rec_base_{}_{}", fields.case_id, g.seq)
                     });
                 let receipt = BaseUpsertReceipt {
                     record_id: rec_id.clone(),

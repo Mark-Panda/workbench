@@ -15,9 +15,10 @@ use crate::modules::agent_ops::wasm_assertions::{
 };
 use crate::modules::device_agent::domain::{
     BatchRunDispatchDto, CreateDeviceTestCaseRequest, CreateTestCredentialRequest,
-    DeviceAgentRunDto, DeviceTestCaseDto, StartBatchDeviceAgentRunRequest,
+    DeviceAgentRunDto, DeviceSchedulePlanDto, DeviceTestCaseDto, StartBatchDeviceAgentRunRequest,
     StartDeviceAgentRunRequest, TestCredentialDto,
 };
+use crate::modules::device_agent::scheduler::SchedulePreviewRequest;
 use crate::modules::identity::domain::ActorContext;
 use crate::modules::identity::http::request_id_from_headers;
 use crate::AppState;
@@ -35,6 +36,7 @@ pub fn routes() -> Router<AppState> {
         .route("/device-agent/credentials/{id}", delete(delete_credential))
         .route("/device-agent/runs", get(list_runs).post(start_run))
         .route("/device-agent/runs/batch", post(start_batch_runs))
+        .route("/device-agent/schedule/plan", post(preview_schedule))
         .route(
             "/device-agent/wasm-assertions",
             post(run_wasm_assertion).layer(DefaultBodyLimit::max(512 * 1024)),
@@ -319,4 +321,21 @@ async fn export_evidence_dossier(
         resp.headers_mut().insert(CONTENT_DISPOSITION, val);
     }
     Ok(resp.into_response())
+}
+
+async fn preview_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SchedulePreviewRequest>,
+) -> Result<Json<ApiSuccess<DeviceSchedulePlanDto>>, AppError> {
+    let actor = authenticate_actor(&state, &headers).await?;
+    let project = require_project_header(&headers)?;
+    let plan = state
+        .device_agent
+        .preview_schedule(&actor, &project, req)
+        .await?;
+    Ok(Json(ApiSuccess::ok(
+        request_id_from_headers(&headers),
+        plan,
+    )))
 }

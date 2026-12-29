@@ -57,6 +57,7 @@ pub struct IdempotencyInsert<'a> {
 pub struct ReviewedCaseRow {
     pub id: String,
     pub title: String,
+    pub platform: String,
     pub steps_spec: Value,
     pub revision: i32,
     pub base_record_id: Option<String>,
@@ -298,7 +299,7 @@ pub async fn load_reviewed_cases_by_ids(
     case_ids: &[String],
 ) -> Result<Vec<ReviewedCaseRow>, AppError> {
     let rows: Vec<ReviewedCaseRow> = sqlx::query_as(
-        "SELECT id, title, steps_spec, revision, base_record_id, acceptance_id
+        "SELECT id, title, platform, steps_spec, revision, base_record_id, acceptance_id
          FROM test_cases
          WHERE tenant_id = $1
            AND project_id = $2
@@ -944,6 +945,7 @@ pub async fn list_frozen_item_reports(
         latest_outcome: Option<String>,
         attempt_count: i32,
         verdict_reason: Option<String>,
+        execution_path: Option<String>,
         environment_fingerprint: Option<Value>,
         artifact_id: Option<String>,
         executed_at: Option<DateTime<Utc>>,
@@ -953,11 +955,11 @@ pub async fn list_frozen_item_reports(
         "SELECT fi.id, fi.test_case_id, fi.case_record_id, fi.case_revision,
                 fi.acceptance_id, fi.title, fi.frozen_steps, fi.state,
                 fi.first_outcome, fi.latest_outcome, fi.attempt_count,
-                att.verdict_reason, att.environment_fingerprint, att.artifact_id,
-                att.created_at AS executed_at
+                att.verdict_reason, att.execution_path, att.environment_fingerprint,
+                att.artifact_id, att.created_at AS executed_at
          FROM test_run_frozen_items fi
          LEFT JOIN LATERAL (
-             SELECT verdict_reason, environment_fingerprint, artifact_id, created_at
+             SELECT verdict_reason, execution_path, environment_fingerprint, artifact_id, created_at
              FROM test_run_item_attempts a
              WHERE a.tenant_id = fi.tenant_id
                AND a.project_id = fi.project_id
@@ -976,22 +978,35 @@ pub async fn list_frozen_item_reports(
 
     Ok(rows
         .into_iter()
-        .map(|i| FrozenItemReportDto {
-            execution_id: i.id,
-            case_id: i.test_case_id,
-            case_record_id: i.case_record_id,
-            case_revision: i.case_revision,
-            title: i.title,
-            state: i.state,
-            first_outcome: i.first_outcome,
-            latest_outcome: i.latest_outcome,
-            attempt_count: i.attempt_count,
-            acceptance_id: i.acceptance_id,
-            frozen_steps: i.frozen_steps,
-            verdict_reason: i.verdict_reason,
-            environment_fingerprint: i.environment_fingerprint,
-            artifact_id: i.artifact_id,
-            executed_at: i.executed_at,
+        .map(|i| {
+            let failure_category = if i.latest_outcome.as_deref() == Some("failed") {
+                i.verdict_reason.as_deref().map(|reason| {
+                    crate::modules::test_runs::preflight::classify_verdict_reason(reason)
+                        .as_str()
+                        .to_string()
+                })
+            } else {
+                None
+            };
+            FrozenItemReportDto {
+                execution_id: i.id,
+                case_id: i.test_case_id,
+                case_record_id: i.case_record_id,
+                case_revision: i.case_revision,
+                title: i.title,
+                state: i.state,
+                first_outcome: i.first_outcome,
+                latest_outcome: i.latest_outcome,
+                attempt_count: i.attempt_count,
+                acceptance_id: i.acceptance_id,
+                frozen_steps: i.frozen_steps,
+                verdict_reason: i.verdict_reason,
+                failure_category,
+                execution_path: i.execution_path,
+                environment_fingerprint: i.environment_fingerprint,
+                artifact_id: i.artifact_id,
+                executed_at: i.executed_at,
+            }
         })
         .collect())
 }

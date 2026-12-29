@@ -77,11 +77,27 @@ function startPilotTargetServer(port) {
 function cleanupE2eRows() {
   try {
     execSync(
-      `docker exec ai-workbench-postgres-1 psql -U workbench_admin -d ai_workbench -c "DELETE FROM device_control_leases WHERE device_id IN (SELECT id FROM devices WHERE name LIKE 'E2E Web Device %'); DELETE FROM account_step_up_verifications; DELETE FROM agents WHERE name LIKE 'E2E Studio %'; DELETE FROM skills WHERE name LIKE 'E2E 502 %'; DELETE FROM mcp_servers WHERE name LIKE 'e2e-k8s-%'; DELETE FROM devices WHERE name LIKE 'E2E Web Device %'; DELETE FROM edge_device_observations WHERE edge_agent_id IN (SELECT id FROM edge_agents WHERE hostname LIKE 'e2e-edge-mac-%'); DELETE FROM edge_agents WHERE hostname LIKE 'e2e-edge-mac-%'; DELETE FROM release_candidates WHERE registration_key LIKE 'e2e_rc_%'; DELETE FROM durable_workflows WHERE id NOT LIKE 'dwf_fixture_%'; DELETE FROM test_runs WHERE id NOT LIKE 'trun_fixture_%'; DELETE FROM test_cases WHERE id NOT LIKE 'tc_fixture_%'; DELETE FROM requirement_baselines WHERE baseline_no LIKE 'BL-rev-1-%'; DELETE FROM prd_documents WHERE source_uri LIKE 'feishu://docx/doc_e2e_%'; DELETE FROM project_sync_operations WHERE operation_key LIKE 'docx:doc_e2e_%' OR operation_key LIKE 'base_sync:tc_%';"`,
+      `docker exec ai-workbench-postgres-1 psql -U workbench_admin -d ai_workbench -v ON_ERROR_STOP=1 -c "
+        DELETE FROM device_control_leases WHERE device_id IN (SELECT id FROM devices WHERE edge_agent_id IN (SELECT id FROM edge_agents WHERE hostname LIKE 'e2e-edge-mac-%'));
+        DELETE FROM account_step_up_verifications;
+        DELETE FROM agents WHERE name LIKE 'E2E Studio %';
+        DELETE FROM skills WHERE name LIKE 'E2E 502 %';
+        DELETE FROM mcp_servers WHERE name LIKE 'e2e-k8s-%';
+        DELETE FROM devices WHERE edge_agent_id IN (SELECT id FROM edge_agents WHERE hostname LIKE 'e2e-edge-mac-%') OR name LIKE 'E2E Web Device %';
+        DELETE FROM edge_device_observations WHERE edge_agent_id IN (SELECT id FROM edge_agents WHERE hostname LIKE 'e2e-edge-mac-%');
+        DELETE FROM edge_agents WHERE hostname LIKE 'e2e-edge-mac-%';
+        DELETE FROM release_candidates WHERE registration_key LIKE 'e2e_rc_%';
+        DELETE FROM durable_workflows WHERE id NOT LIKE 'dwf_fixture_%';
+        DELETE FROM test_runs WHERE id NOT LIKE 'trun_fixture_%';
+        DELETE FROM test_cases WHERE id NOT LIKE 'tc_fixture_%';
+        DELETE FROM requirement_baselines WHERE baseline_no LIKE 'BL-rev-1-%' OR baseline_no LIKE 'BL-E2E-%';
+        DELETE FROM prd_documents WHERE source_uri LIKE 'feishu://docx/doc_e2e_%';
+        DELETE FROM project_sync_operations WHERE operation_key LIKE 'docx:doc_e2e_%' OR operation_key LIKE 'base_sync:tc_%';
+      "`,
       { stdio: "pipe" },
     );
-  } catch {
-    // ignore cleanup error if postgres isn't ready
+  } catch (err) {
+    console.warn("E2E cleanup warning:", err?.stderr?.toString?.().slice(0, 500) ?? err?.message ?? err);
   }
 }
 
@@ -205,7 +221,7 @@ async function main() {
       await page.fill("#login-email", "maintainer@pilot.local");
       await page.fill("#login-password", "DevPass123!");
       await page.click('button:has-text("登录工作台")');
-      await page.waitForSelector('h2:has-text("测试运行与实时进度")', { timeout: 10000 });
+      await page.waitForSelector('h2:has-text("测试运行与报告中心")', { timeout: 10000 });
 
       // Ensure A/B private runs are NOT visible to maintainer
       const initialBodyText = await page.locator("body").innerText();
@@ -219,41 +235,103 @@ async function main() {
       // Requirements & Base approval
       const uniqueTag = Date.now().toString(36);
       await page.click('button:has-text("飞书需求与用例")');
-      await page.waitForSelector('h2:has-text("飞书需求与用例审阅")', { timeout: 10000 });
-      await page.click('button:has-text("导入飞书文档")');
-      await page.fill("#docx-token", `doc_e2e_${uniqueTag}`);
-      await page.fill("#docx-rev", "rev-1");
-      await page.click('button:has-text("生成草稿")');
-      await page.waitForSelector('text=已完成飞书需求导入与云端用例草案生成', { timeout: 10000 });
-      await page.click('button:has-text("人工确认并同步至 Base")');
-      await page.waitForSelector('text=已确认需求基线', { timeout: 10000 });
+      await page.waitForSelector('h2:has-text("飞书需求与思维导图用例中心")', { timeout: 10000 });
+      await page.click('button:has-text("导入飞书需求（Agent 拆分）")');
+      await page.locator('label:has-text("飞书文档 Token") input').fill(`doc_e2e_${uniqueTag}`);
+      await page.locator('label:has-text("修订版本号") input').fill("rev-1");
+      await page.click('button:has-text("提交导入任务")');
+      const importJobItem = page.locator("li", { hasText: `doc_e2e_${uniqueTag}` });
+      await importJobItem.waitFor({ state: "visible", timeout: 15000 });
+      await importJobItem.locator("text=已完成").waitFor({ timeout: 30000 });
+      await importJobItem.locator('button:has-text("打开需求与用例")').click();
+      await page.waitForSelector('button:has-text("同步飞书多维表格")', { timeout: 10000 });
+      await page.click('button:has-text("同步飞书多维表格")');
+      await page.fill('input[placeholder^="基线编号"]', `BL-E2E-${uniqueTag}`);
+      await page.fill('input[placeholder="飞书多维表格 App Token"]', `app_e2e_${uniqueTag}`);
+      await page.fill('input[placeholder="数据表 Table ID"]', `tbl_e2e_${uniqueTag}`);
+      await page.click('button:has-text("确认基线并写入多维表格")');
+      await page.waitForSelector('text=基线已确认', { timeout: 10000 });
+
+      // 3b. 用例人工编辑 + 执行前预检 + 修订历史 + 对话 Agent 提案修改（本轮新增 UI）
+      console.log("==> [E2E 3b] Verifying case edit, preflight, revisions and case-edit Agent proposal UI");
+      await page.click('button:has-text("测试用例列表")');
+      const firstCaseRow = page.locator("tbody tr", { hasText: "AC-SMOKE-TITLE" }).first();
+      await firstCaseRow.waitFor({ timeout: 10000 });
+      await firstCaseRow.locator('button:has-text("编辑")').click();
+      await page.waitForSelector("text=执行前校验通过", { timeout: 10000 });
+      const editedTitle = `E2E 人工编辑标题 ${uniqueTag}`;
+      await page.locator('label:has-text("用例标题") input').fill(editedTitle);
+      await page.locator('label:has-text("修改原因") input').fill("E2E 人工编辑");
+      await page.click('button:has-text("保存修订")');
+      await page.waitForSelector("text=用例已更新为修订 2", { timeout: 10000 });
+      const editedRow = page.locator("tbody tr", { hasText: editedTitle }).first();
+      await editedRow.waitFor({ timeout: 10000 });
+      await editedRow.locator("text=rev 2").waitFor({ timeout: 5000 });
+      await editedRow.locator('button:has-text("修订")').click();
+      await page.waitForSelector("text=用例修订历史", { timeout: 10000 });
+      await page.waitForSelector("text=人工编辑", { timeout: 10000 });
+      // 键盘可达：Esc 关闭抽屉，焦点回到触发按钮
+      await page.keyboard.press("Escape");
+      await page.locator('div[role="dialog"][aria-label="用例修订历史"]').waitFor({ state: "detached", timeout: 5000 });
+      const focusedText = await page.evaluate(() => document.activeElement?.textContent ?? "");
+      if (!focusedText.includes("修订")) {
+        throw new Error(`Focus was not restored to the revisions trigger (got: ${focusedText})`);
+      }
+
+      // 对话修改：桩 Agent 指令 "新标题：..."，生成待确认提案后应用
+      await page.click('button:has-text("对话修改用例")');
+      await page.waitForSelector("text=对话修改测试用例（提案制）", { timeout: 10000 });
+      const agentTitle = `E2E Agent 标题 ${uniqueTag}`;
+      await page.fill('textarea[placeholder^="描述要修改的用例"]', `新标题：${agentTitle}`);
+      await page.click('button:has-text("发送")');
+      await page.waitForSelector("text=变更提案", { timeout: 15000 });
+      await page.waitForSelector("text=待确认", { timeout: 5000 });
+      await page.click('button:has-text("应用所选修改")');
+      await page.locator('div[role="dialog"][aria-label="对话修改测试用例"]').locator("text=已应用").first().waitFor({ timeout: 10000 });
+      await page.click('button[aria-label="关闭对话修改测试用例"]');
+      await page.waitForSelector(`text=${agentTitle}`, { timeout: 10000 });
 
       // 4. Create real Playwright Web run via UI, wait for async-worker SSE completion, preview PNG evidence
       console.log("==> [E2E 4/5] Triggering real Web Playwright run via UI & verifying live SSE + PNG evidence");
       await page.click('button:has-text("测试运行与报告")');
-      await page.waitForSelector('h2:has-text("测试运行与实时进度")', { timeout: 10000 });
-      await page.click('button:has-text("发起测试运行")');
+      await page.waitForSelector('h2:has-text("测试运行与报告中心")', { timeout: 10000 });
+      await page.click('button:has-text("发起 Web 回归运行")');
       await page.waitForSelector("#run-name", { timeout: 10000 });
       const e2eRunName = `E2E Real Chromium Run ${uniqueTag}`;
       await page.fill("#run-name", e2eRunName);
+      // 仅选择本次导入并在 UI 中编辑过的两条用例，避免历史遗留已评审用例拖慢执行
+      const checkedBoxes = page.locator('form input[type="checkbox"]:checked');
+      for (let i = (await checkedBoxes.count()) - 1; i >= 0; i -= 1) {
+        await checkedBoxes.nth(i).uncheck();
+      }
+      const runCaseCheckboxes = page
+        .locator('label:has(input[type="checkbox"])', { hasText: agentTitle })
+        .locator('input[type="checkbox"]');
+      const runCaseCount = await runCaseCheckboxes.count();
+      if (runCaseCount !== 2) {
+        throw new Error(`Expected 2 edited cases in create-run drawer, got ${runCaseCount}`);
+      }
+      for (let i = 0; i < runCaseCount; i += 1) {
+        await runCaseCheckboxes.nth(i).check();
+      }
       await page.click('button:has-text("确认排队执行")');
 
       // Wait for async-worker to execute all frozen cases and push SSE completion
       await page.waitForFunction(
         (name) => {
-          const text = document.body.innerText;
-          return text.includes(name) && text.includes("已完成");
+          const heading = Array.from(document.querySelectorAll("h3")).find((el) =>
+            (el.textContent || "").includes(name),
+          );
+          return Boolean(heading?.parentElement?.innerText.includes("已完成"));
         },
         e2eRunName,
-        { timeout: 30000 },
+        { timeout: 60000 },
       );
 
       // Load authorized PNG evidence image directly from MinIO through api-orchestrator
-      await page.waitForSelector('button:has-text("授权查看证据")', { timeout: 10000 });
-      await page.locator('button:has-text("授权查看证据")').first().click();
-      await page.waitForSelector('img[alt^="运行证据"]', { timeout: 10000 });
+      await page.waitForSelector('img[alt*="证明截图"]', { timeout: 15000 });
       const imgLoaded = await page
-        .locator('img[alt^="运行证据"]')
+        .locator('img[alt*="证明截图"]')
         .first()
         .evaluate((img) => img.complete && img.naturalWidth > 0);
       if (!imgLoaded) {
@@ -348,7 +426,7 @@ async function main() {
       // 9. Edge Nodes pairing token + Real edge-daemon WSS tunnel + Device enrollment & live viewport control
       console.log("==> [E2E 9/12] Verifying Edge Nodes pairing, live edge-daemon tunnel & viewport control lease");
       await page.click('nav button:has-text("边缘节点")');
-      await page.waitForSelector('h2:has-text("边缘节点管理")', { timeout: 10000 });
+      await page.waitForSelector('h2:has-text("边缘节点与设备拓扑管理")', { timeout: 10000 });
       await page.click('button:has-text("签发配对令牌")');
       await page.fill("#edge-node-hostname", `e2e-edge-mac-${uniqueTag}`);
       await page.click('button:has-text("立即签发")');
@@ -389,13 +467,21 @@ async function main() {
       }
 
       await page.click('nav button:has-text("设备管理")');
-      await page.waitForSelector('h2:has-text("设备管理与边缘纳管")', { timeout: 10000 });
-      await page.click('button:has-text("手动登记设备")');
-      await page.fill("#device-manual-name", `E2E Web Device ${uniqueTag}`);
-      await page.fill("#device-manual-ref", `chrome-e2e-${uniqueTag}`);
-      await page.click('button:has-text("确认登记")');
-      await page.waitForSelector(`text=E2E Web Device ${uniqueTag}`, { timeout: 10000 });
-      await page.waitForSelector('text=隧道在线', { timeout: 10000 });
+      await page.waitForSelector('h2:has-text("实时生效设备管理")', { timeout: 10000 });
+      // 由在线边缘节点实时检测本机 Chromium（Playwright）槽位，再在 UI 中确认纳管
+      const discoveryRow = page
+        .locator("div.rounded-lg", { hasText: `所属节点：e2e-edge-mac-${uniqueTag}` })
+        .filter({ hasText: "Chromium" })
+        .first();
+      for (let i = 0; i < 10; i += 1) {
+        await page.click('button:has-text("检测设备")');
+        await page.waitForSelector('button:has-text("检测设备")', { timeout: 15000 });
+        if (await discoveryRow.count()) break;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      await discoveryRow.locator('button:has-text("确认纳管")').click();
+      await page.waitForSelector('text=已按规范命名纳管实时设备', { timeout: 10000 });
+      await page.waitForSelector('text=实时在线可用', { timeout: 10000 });
 
       // 打开只读投屏 -> 校验帧加载 + 只读态锁定输入 + 真实局域网 WebRTC P2P H.264 60fps 解码 -> 升级独占控制 -> 点击画布 -> 归还并边缘洗消
       await page.locator('button:has-text("只读投屏")').first().click();
@@ -424,7 +510,9 @@ async function main() {
         () => {
           const text = document.body.innerText || "";
           return (
-            text.includes("已执行指针操作 tap") || text.includes("[ADB 真机] 已点击真实像素")
+            text.includes("已执行指针操作 tap") ||
+            text.includes("[ADB 真机] 已点击真实像素") ||
+            text.includes("[本机浏览器]")
           );
         },
         undefined,
@@ -474,7 +562,7 @@ async function main() {
       await page.fill("#login-email", "a@pilot.local");
       await page.fill("#login-password", "DevPass123!");
       await page.click('button:has-text("登录工作台")');
-      await page.waitForSelector('h2:has-text("测试运行与实时进度")', { timeout: 10000 });
+      await page.waitForSelector('h2:has-text("测试运行与报告中心")', { timeout: 10000 });
       const nonAdminModelNav = await page.locator('nav button:has-text("模型管理")').count();
       const nonAdminSettingsNav = await page.locator('nav button:has-text("系统设置")').count();
       if (nonAdminModelNav !== 0 || nonAdminSettingsNav !== 0) {

@@ -140,6 +140,24 @@ async function main() {
         outcome = "failed";
         verdictReason = `visible text did not contain '${expectedText}'`;
       }
+    } else if (assertion === "status_ok") {
+      if (status >= 200 && status < 400) {
+        outcome = "passed";
+        verdictReason = `status ok (${status})`;
+      } else {
+        outcome = "failed";
+        verdictReason = `status check failed: expected 2xx/3xx, got ${status}`;
+      }
+    } else if (typeof assertion === "string" && assertion.startsWith("url_contains:")) {
+      const expectedUrlPart = assertion.slice("url_contains:".length);
+      const actualUrl = page.url();
+      if (actualUrl.includes(expectedUrlPart)) {
+        outcome = "passed";
+        verdictReason = `url contained '${expectedUrlPart}'`;
+      } else {
+        outcome = "failed";
+        verdictReason = `url mismatch: expected to contain '${expectedUrlPart}', got '${actualUrl}'`;
+      }
     } else {
       outcome = "failed";
       verdictReason = `unsupported deterministic assertion '${assertion}'`;

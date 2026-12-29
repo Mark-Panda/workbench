@@ -185,6 +185,21 @@ function outcomeBadge(item: FrozenItemReport): {
   return { label: st || "未执行", tone: "neutral" };
 }
 
+function failureCategoryLabel(category?: string | null): string | null {
+  switch (category) {
+    case "script_issue":
+      return "用例脚本问题";
+    case "product_defect":
+      return "产品缺陷";
+    case "environment_failure":
+      return "环境故障";
+    case "unknown":
+      return "待判定";
+    default:
+      return null;
+  }
+}
+
 function classifyAgentRunOutcome(run: DeviceAgentRun): {
   kind: "passed" | "partial" | "running" | "failed";
   label: string;
@@ -928,6 +943,34 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
 
   const [resyncNonce, setResyncNonce] = useState(0);
 
+  const loadEvidenceBlobs = useCallback(
+    (rep: RunReport, signal: AbortSignal) => {
+      if (!canDownloadEvidence) return;
+      const imgIds = new Set<string>();
+      for (const ev of rep.evidence) {
+        if (ev.content_type.startsWith("image/")) imgIds.add(ev.artifact_id);
+      }
+      for (const it of rep.items ?? []) {
+        if (it.artifact_id) imgIds.add(it.artifact_id);
+      }
+      for (const aid of imgIds) {
+        if (evidenceUrlsRef.current[aid]) continue;
+        void api
+          .fetchAuthorizedArtifactBlobUrl(projectId, aid, signal)
+          .then((blobUrl) => {
+            if (!signal.aborted) {
+              evidenceUrlsRef.current[aid] = blobUrl;
+              setEvidenceUrls({ ...evidenceUrlsRef.current });
+            } else {
+              URL.revokeObjectURL(blobUrl);
+            }
+          })
+          .catch(() => undefined);
+      }
+    },
+    [api, canDownloadEvidence, projectId],
+  );
+
   useEffect(() => {
     if (topView !== "web" || !selectedRunId) {
       setDetailRun(null);
@@ -955,28 +998,7 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
         setActiveSteps(matrix.active_steps);
         setReport(rep);
 
-        if (canDownloadEvidence) {
-          const imgIds = new Set<string>();
-          for (const ev of rep.evidence) {
-            if (ev.content_type.startsWith("image/")) imgIds.add(ev.artifact_id);
-          }
-          for (const it of rep.items ?? []) {
-            if (it.artifact_id) imgIds.add(it.artifact_id);
-          }
-          for (const aid of imgIds) {
-            void api
-              .fetchAuthorizedArtifactBlobUrl(projectId, aid, controller.signal)
-              .then((blobUrl) => {
-                if (!controller.signal.aborted) {
-                  evidenceUrlsRef.current[aid] = blobUrl;
-                  setEvidenceUrls({ ...evidenceUrlsRef.current });
-                } else {
-                  URL.revokeObjectURL(blobUrl);
-                }
-              })
-              .catch(() => undefined);
-          }
-        }
+        loadEvidenceBlobs(rep, controller.signal);
 
         unsubscribeStream = subscribeRunProgressStream(
           adapter,
@@ -999,7 +1021,10 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                 void api
                   .getTestRunReport(projectId, frame.run.test_run_id, controller.signal)
                   .then((updatedReport) => {
-                    if (!controller.signal.aborted) setReport(updatedReport);
+                    if (!controller.signal.aborted) {
+                      setReport(updatedReport);
+                      loadEvidenceBlobs(updatedReport, controller.signal);
+                    }
                   })
                   .catch(() => undefined);
               }
@@ -1037,7 +1062,17 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
       controller.abort();
       if (unsubscribeStream) unsubscribeStream();
     };
-  }, [adapter, api, projectId, topView, selectedRunId, resyncNonce, clearEvidenceUrls, canDownloadEvidence]);
+  }, [
+    adapter,
+    api,
+    projectId,
+    topView,
+    selectedRunId,
+    resyncNonce,
+    clearEvidenceUrls,
+    canDownloadEvidence,
+    loadEvidenceBlobs,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2920,6 +2955,22 @@ export function TestRunsFeature({ api, projectId, permissions, currentUserId }: 
                                 <span className="font-semibold">
                                   {ob.tone === "emerald" ? "通过证明依据：" : "失败原因定位："}
                                 </span>
+                                {item.failure_category &&
+                                  failureCategoryLabel(item.failure_category) && (
+                                    <span className="ml-2 rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[10px] text-slate-700">
+                                      {failureCategoryLabel(item.failure_category)}
+                                    </span>
+                                  )}
+                                {item.execution_path === "llm_healed" && (
+                                  <span className="ml-2 rounded-full border border-purple-300 bg-purple-50 px-2 py-0.5 text-[10px] text-purple-700">
+                                    LLM 自愈通过
+                                  </span>
+                                )}
+                                {item.execution_path === "llm_heal_failed" && (
+                                  <span className="ml-2 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] text-amber-800">
+                                    自愈未通过
+                                  </span>
+                                )}
                                 {item.verdict_reason}
                               </div>
                             )}

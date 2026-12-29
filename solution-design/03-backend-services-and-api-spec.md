@@ -210,7 +210,20 @@ Agent 的 `model_binding` 接受 `{ mode: "default" }` 或 `{ mode: "explicit", 
 | `POST` | `/prd/{prd_id}/generate-spec` | Developer+ | **100% 云端 Agent 推理**：结合关联仓库 `Repo-Map` 与长期记忆流式生成技术方案与结构化测试用例草案 |
 | `POST` | `/prd/{prd_id}/publish-feishu-doc` | Developer+ | 将协同定稿的技术方案（含 Mermaid 图与增量 DDL）一键发布为新的飞书知识库子文档并回填飞书项目需求卡 |
 | `POST` | `/prd/{prd_id}/sync-feishu-cases` | QA/Dev+ | **生成并双向绑定「飞书测试用例」**：一键写入**飞书多维表格 (`bitable`) / 飞书项目 (`meego_case`) / 飞书电子表格 (`sheets`)**，记录每条用例的 `feishu_record_id` 双向映射 |
-| `POST` | `/feishu/cases/pull-latest` | QA/Dev+ | 从绑定的飞书多维表格或飞书项目增量拉取 QA 在飞书内最新评审修订的用例步骤与优先级 |
+| `POST` | `/feishu/cases/pull-latest` | QA/Dev+ | 从绑定的飞书多维表格或飞书项目增量拉取 QA 在飞书内最新评审修订的用例步骤与优先级；若本地存在未同步修改则返回 `409` 并登记 `conflict` 同步操作，不静默覆盖 |
+| `PATCH` | `/test-cases/{case_id}` | `requirements.edit` | 人工编辑用例：需 `If-Match` 或 `expected_revision` 乐观锁；生成不可变修订快照；已绑定飞书的用例登记出站同步并立即尝试写入 |
+| `POST` | `/test-cases/{case_id}/archive` | `requirements.edit` | 归档用例（需版本校验）：不再进入已评审可运行清单，不物理删除以保留追溯与冻结项引用 |
+| `GET` | `/test-cases/{case_id}/revisions` | `requirements.read` | 查看当前用户可见用例的修订历史（修订号、来源、修改原因、内容快照） |
+| `POST` | `/test-cases/{case_id}/preflight` | `requirements.read` | 执行前用例可执行性校验：返回 `executable`、`normalized_assertion`、`errors`、`warnings`；创建测试运行时服务端同样校验，不可执行用例返回 `422`，不进入冻结清单 |
+| `POST` | `/prd/{prd_id}/case-edit-sessions` | `requirements.edit` | 创建对话式用例修改会话（可限定 `case_ids` 范围与 Agent）；会话仅创建者可见 |
+| `GET` | `/prd/{prd_id}/case-edit-sessions` | `requirements.read` | 列出当前用户在该需求下的修改会话摘要 |
+| `GET` | `/case-edit-sessions/{session_id}` | `requirements.read` | 读取本人会话的消息、最新变更提案与逐项差异；提案只读展示，不直接改写用例 |
+| `POST` | `/case-edit-sessions/{session_id}/messages` | `requirements.edit` | 发送对话消息，由用例修改 Agent 生成结构化变更提案（create / update / archive），等待人工确认 |
+| `POST` | `/case-change-proposals/{proposal_id}/apply` | `requirements.edit` | 应用所选提案项：服务端按当前修订重新校验权限与版本，生成 `agent_edit` 修订并登记飞书出箱；版本冲突返回 `409` |
+| `POST` | `/case-change-proposals/{proposal_id}/reject` | `requirements.edit` | 拒绝待处理提案，不产生用例变更 |
+| `POST` | `/case-edit-agent/eval` | `requirements.read` | 对已配置的用例修改 Agent 运行固定黄金集评测，返回逐条通过情况与通过率、延迟、令牌用量；仅只读校验，不写入用例 |
+| `GET` | `/projects/{pid}/sync-operations/{operation_key}/conflict` | `requirements.read` | 查看飞书同步冲突的三方内容：上次同步基线修订、本地当前修订、飞书远端修改 |
+| `POST` | `/projects/{pid}/sync-operations/{operation_key}/resolve` | `requirements.edit` | 解决飞书同步冲突：`use_local` 强制回写本地内容，`use_remote` 采用远端并生成 `feishu_import` 修订，`use_merged` 保存人工三方合并结果为新修订并回写 |
 | `POST` | `/webhooks/feishu/events` | 飞书集成应用 | PRD 文档事件、项目群指令或企业审批（回调按平台类型路由）；不接收个人机器人操作 |
 | `GET` | `/projects/{pid}/rtm-matrix` | Viewer+ | 获取端到端追溯矩阵（飞书 PRD 功能点 $\leftrightarrow$ 飞书技术方案 $\leftrightarrow$ MR $\leftrightarrow$ 飞书测试用例 $\leftrightarrow$ 最新通过率与飞书缺陷卡） |
 
@@ -259,6 +272,8 @@ Agent 的 `model_binding` 接受 `{ mode: "default" }` 或 `{ mode: "explicit", 
 | `GET` | `/test/runs/{run_id}/report` | 运行可读，证据独立授权 | 返回已授权的报告摘要和证据资源 ID；默认不返回直接对象存储下载 URL。截图、原始日志等证据仅通过受控资源读取 |
 | `POST` | `/test/executions/{exec_id}/create-feishu-bug` | QA/Dev+ | 一键（或自动）在飞书项目创建关联失败证据的缺陷卡并回填至飞书多维表格用例行 |
 | `POST` | `/test/executions/{exec_id}/escalate-to-dev` | QA/Dev+ | 一键打包失败步骤截图、HAR 5xx 报文与崩溃堆栈转交云端开发助手修复 |
+| `GET` | `/test/execution-metrics` | `test.read` | 读取当前项目执行优化指标：确定性缓存命中/失效计数、执行路径分布（`deterministic` / `llm_healed` / `llm_heal_failed`）、LLM 调用与令牌用量、脚本问题自动修复提案数 |
+| `POST` | `/device-agent/schedule/plan` | `test.run` | 预览设备调度方案：按优先级、平台/应用版本亲和、温度与电量冷却阈值计算可分配设备、跳过原因及未分配用例；只读预览，不实际派发 |
 
 #### 全量跨端扩展示例：`POST /api/v1/test/runs`
 

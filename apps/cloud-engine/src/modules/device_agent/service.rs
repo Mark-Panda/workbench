@@ -29,12 +29,16 @@ use crate::modules::device_agent::adk_runner::run_device_agent_with_adk;
 use crate::modules::device_agent::domain::{
     build_step_input_payload, build_step_output_payload,
     render_evidence_markdown, validate_start_request, BatchRunDispatchDto, BatchRunErrorDto,
-    BudgetCheck, CreateDeviceTestCaseRequest, CreateTestCredentialRequest, DeviceAgentMode, DeviceRunPurpose,
-    DeviceAgentRunDto, DeviceAgentStepDto, DeviceTestCaseDto, RunBudgetGuard,
-    StartBatchDeviceAgentRunRequest, StartDeviceAgentRunRequest, TestCredentialDto,
-    VlmAgentDecision,
+    BudgetCheck, CreateDeviceTestCaseRequest, CreateTestCredentialRequest, DeviceAgentMode,
+    DeviceAgentRunDto, DeviceAgentStepDto, DeviceRunPurpose, DeviceSchedulePlanDto,
+    DeviceScheduleSnapshotDto, DeviceTestCaseDto, RunBudgetGuard, StartBatchDeviceAgentRunRequest,
+    StartDeviceAgentRunRequest, TestCredentialDto, VlmAgentDecision,
 };
 use crate::modules::device_agent::planner::{DeviceAgentPlanner, PlannerContext};
+use crate::modules::device_agent::scheduler::{
+    cooldown_state, plan_assignments, ScheduleCase, ScheduleDevice, SchedulePreviewRequest,
+    DEFAULT_PRIORITY,
+};
 use crate::modules::edge::leases::DeviceLeaseService;
 use crate::modules::feishu_bot::service::PersonalFeishuBotService;
 use crate::modules::identity::domain::{sha256_hex, ActorContext, UserActor};
@@ -461,6 +465,7 @@ impl DeviceAgentService {
                     hybrid_ui_tree: req.hybrid_ui_tree,
                     credential_ids: req.credential_ids.clone(),
                     prd_document_id: req.prd_document_id.clone(),
+                    priority: req.priority,
                 };
                 match self.start_run(actor, project_id, single).await {
                     Ok(run) => started.push(run),
@@ -474,6 +479,158 @@ impl DeviceAgentService {
         }
 
         Ok(BatchRunDispatchDto { started, errors })
+    }
+
+    /// 设备池排程预览：按优先级、平台亲和、应用版本亲和与温度/电量冷却状态给出建议分配与未分配原因。
+    pub async fn preview_schedule(
+        &self,
+        actor: &ActorContext,
+        project_id: &str,
+        req: SchedulePreviewRequest,
+    ) -> Result<DeviceSchedulePlanDto, AppError> {
+        let authz = self.authz.authorize_project(actor, project_id).await?;
+        authz.require_action(PermissionKey::TestRead)?;
+        let now = self.clock.now();
+        let scope = TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
+        let tid = authz.tenant_id.clone();
+        let pid = authz.project_id.clone();
+        let caller_uid = actor.as_user().map(|u| u.user_id.clone());
+        let required_app_version = req.required_app_version.clone();
+        let tid_for_tx = tid.clone();
+
+        let (cases, prepared_devices) = run_in_tenant_tx(&self.pool, &scope, move |tx| {
+            Box::pin(async move {
+                let case_rows: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT id, platform FROM test_cases
+                     WHERE tenant_id = $1 AND project_id = $2 AND id = ANY($3)
+                       AND (visibility_scope = 'project' OR owner_user_id = $4)",
+                )
+                .bind(&tid_for_tx)
+                .bind(&pid)
+                .bind(&req.case_ids)
+                .bind(&caller_uid)
+                .fetch_all(&mut **tx)
+                .await?;
+                let cases: Vec<ScheduleCase> = case_rows
+                    .into_iter()
+                    .map(|(case_id, platform)| {
+                        let priority = req
+                            .priorities
+                            .get(&case_id)
+                            .copied()
+                            .unwrap_or(DEFAULT_PRIORITY)
+                            .min(9);
+                        ScheduleCase {
+                            case_id,
+                            platform,
+                            priority,
+                        }
+                    })
+                    .collect();
+
+                #[derive(sqlx::FromRow)]
+                struct DRow {
+                    id: String,
+                    platform: String,
+                    app_version: Option<String>,
+                    temperature_celsius: Option<f32>,
+                    battery_percent: Option<i32>,
+                    cooldown_until: Option<DateTime<Utc>>,
+                    edge_agent_id: String,
+                }
+                let drows: Vec<DRow> = sqlx::query_as(
+                    "SELECT d.id, d.platform, d.specs->>'app_version' AS app_version,
+                            d.temperature_celsius, d.battery_percent, d.cooldown_until,
+                            d.edge_agent_id
+                     FROM devices d
+                     WHERE d.tenant_id = $1 AND d.project_id = $2
+                       AND d.registry_state = 'registered'
+                       AND (d.visibility_scope IN ('project', 'tenant') OR d.owner_user_id = $3)
+                     ORDER BY d.id",
+                )
+                .bind(&tid_for_tx)
+                .bind(&pid)
+                .bind(&caller_uid)
+                .fetch_all(&mut **tx)
+                .await?;
+                let lease_busy: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT device_id FROM device_control_leases
+                     WHERE tenant_id = $1 AND project_id = $2
+                       AND state IN ('active', 'releasing', 'quarantined')",
+                )
+                .bind(&tid_for_tx)
+                .bind(&pid)
+                .fetch_all(&mut **tx)
+                .await?;
+                let run_busy: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT device_id FROM device_agent_runs
+                     WHERE tenant_id = $1 AND project_id = $2
+                       AND status IN ('queued', 'running')",
+                )
+                .bind(&tid_for_tx)
+                .bind(&pid)
+                .fetch_all(&mut **tx)
+                .await?;
+                let busy: std::collections::HashSet<String> =
+                    lease_busy.into_iter().chain(run_busy).collect();
+                let prepared: Vec<(ScheduleDevice, String)> = drows
+                    .into_iter()
+                    .map(|d| {
+                        let (cooling, cooldown_until) = cooldown_state(
+                            d.temperature_celsius,
+                            d.battery_percent,
+                            d.cooldown_until,
+                            now,
+                        );
+                        let device_id = d.id.clone();
+                        (
+                            ScheduleDevice {
+                                device_id: d.id,
+                                platform: d.platform,
+                                app_version: d.app_version,
+                                online: true,
+                                busy: busy.contains(&device_id),
+                                temperature_celsius: d.temperature_celsius,
+                                battery_percent: d.battery_percent,
+                                cooldown_until: if cooling { cooldown_until } else { None },
+                            },
+                            d.edge_agent_id,
+                        )
+                    })
+                    .collect();
+                Ok((cases, prepared))
+            })
+        })
+        .await?;
+
+        let mut devices = Vec::with_capacity(prepared_devices.len());
+        let mut snapshots = Vec::with_capacity(prepared_devices.len());
+        for (mut device, edge_agent_id) in prepared_devices {
+            let online = self.leases.edge_connected(&tid, &edge_agent_id).await;
+            device.online = online;
+            snapshots.push(DeviceScheduleSnapshotDto {
+                device_id: device.device_id.clone(),
+                platform: device.platform.clone(),
+                online,
+                busy: device.busy,
+                temperature_celsius: device.temperature_celsius,
+                battery_percent: device.battery_percent,
+                cooldown_until: device.cooldown_until,
+            });
+            devices.push(device);
+        }
+
+        let plan = plan_assignments(
+            &cases,
+            &devices,
+            required_app_version.as_deref(),
+            now,
+        );
+        Ok(DeviceSchedulePlanDto {
+            assignments: plan.assignments,
+            unassigned: plan.unassigned,
+            devices: snapshots,
+        })
     }
 
     /// 列出项目下当前用户可见的结构化测试用例（支持云端 Agent 直接驱动执行）。
@@ -617,6 +774,28 @@ impl DeviceAgentService {
                 .bind(&tags_json)
                 .bind(now)
                 .execute(&mut **tx)
+                .await?;
+
+                crate::modules::requirements::case_editing::insert_case_revision_tx(
+                    tx,
+                    crate::modules::requirements::case_editing::NewCaseRevision {
+                        tenant_id: &tid,
+                        project_id: &pid,
+                        case_id: &id_ins,
+                        revision: 1,
+                        title: &title_ins,
+                        acceptance_id: None,
+                        module_path: None,
+                        platform: &plat_ins,
+                        preconditions: pre_ins.as_deref(),
+                        steps_spec: &steps_ins,
+                        source: "initial",
+                        change_reason: None,
+                        created_by: Some(uid.as_str()),
+                        agent_run_id: None,
+                        created_at: now,
+                    },
+                )
                 .await?;
 
                 append_audit_log(
@@ -859,6 +1038,7 @@ impl DeviceAgentService {
         }
 
         // 读取设备平台、型号、边缘节点名与 edge_ref 路由元数据。
+        let now = self.clock.now();
         let tid = authz.tenant_id.clone();
         let pid = authz.project_id.clone();
         let uid = user.user_id.clone();
@@ -872,13 +1052,17 @@ impl DeviceAgentService {
             model: String,
             edge_hostname: Option<String>,
             owner_user_id: Option<String>,
+            temperature_celsius: Option<f32>,
+            battery_percent: Option<i32>,
+            cooldown_until: Option<DateTime<Utc>>,
         }
         let dev_meta: DeviceMetaRow = run_in_tenant_tx(&self.pool, &scope, move |tx| {
             Box::pin(async move {
                 let row: Option<DeviceMetaRow> = sqlx::query_as(
                     "SELECT d.edge_agent_id, d.platform, d.name AS display_name, d.owner_user_id,
                             COALESCE(d.specs->>'model', d.os_version, '') AS model,
-                            ea.hostname AS edge_hostname
+                            ea.hostname AS edge_hostname,
+                            d.temperature_celsius, d.battery_percent, d.cooldown_until
                      FROM devices d
                      LEFT JOIN edge_agents ea
                        ON ea.tenant_id = d.tenant_id AND ea.id = d.edge_agent_id
@@ -900,6 +1084,31 @@ impl DeviceAgentService {
             })
         })
         .await?;
+        let (cooling, cooldown_until) = cooldown_state(
+            dev_meta.temperature_celsius,
+            dev_meta.battery_percent,
+            dev_meta.cooldown_until,
+            now,
+        );
+        if cooling {
+            let why = match (dev_meta.temperature_celsius, dev_meta.battery_percent) {
+                (Some(temp), _) if temp >= crate::modules::device_agent::scheduler::COOLING_TEMPERATURE_C => {
+                    format!("温度 {temp:.1}℃ 过高")
+                }
+                (_, Some(battery))
+                    if battery < crate::modules::device_agent::scheduler::LOW_BATTERY_PERCENT =>
+                {
+                    format!("电量 {battery}% 过低")
+                }
+                _ => "冷却观察中".to_string(),
+            };
+            let until_hint = cooldown_until
+                .map(|until| format!("，预计 {} 后恢复", until.format("%H:%M:%S UTC")))
+                .unwrap_or_default();
+            return Err(AppError::BadRequest(format!(
+                "目标设备当前处于降温充电冷却中（{why}{until_hint}），请稍后再试或选择其他设备"
+            )));
+        }
         let platform = dev_meta.platform;
         if case_snapshot.as_ref().is_some_and(|case| case.platform != platform) {
             return Err(AppError::BadRequest("用例平台与目标设备不一致".into()));
@@ -907,7 +1116,6 @@ impl DeviceAgentService {
 
         // 3. 解析云端 ADK-Rust 视觉/对话模型目标并持久化 device_agent_runs（默认私有 visibility_scope='private'）
         let run_id = format!("dar_{}", ulid::Ulid::generate());
-        let now = self.clock.now();
         let resolved_llm = self
             .resolve_device_llm_target(&scope, &authz.tenant_id, &authz.project_id, &bound)
             .await?;
@@ -1220,6 +1428,22 @@ impl DeviceAgentService {
                      WHERE tenant_id=$1 AND project_id=$2 AND purpose='test_execution' AND state='releasing'
                        AND updated_at <= clock_timestamp() - interval '90 seconds'",
                 ).bind(&tid).bind(&pid).execute(&mut **tx).await?;
+                sqlx::query(
+                    "UPDATE devices
+                     SET cooldown_until = clock_timestamp() + interval '30 minutes'
+                     WHERE tenant_id=$1 AND project_id=$2
+                       AND (cooldown_until IS NULL OR cooldown_until <= clock_timestamp())
+                       AND ((temperature_celsius IS NOT NULL AND temperature_celsius >= 43.5)
+                            OR (battery_percent IS NOT NULL AND battery_percent < 15))",
+                ).bind(&tid).bind(&pid).execute(&mut **tx).await?;
+                sqlx::query(
+                    "UPDATE devices
+                     SET cooldown_until = NULL
+                     WHERE tenant_id=$1 AND project_id=$2
+                       AND cooldown_until IS NOT NULL AND cooldown_until <= clock_timestamp()
+                       AND (temperature_celsius IS NULL OR temperature_celsius < 37.0)
+                       AND (battery_percent IS NULL OR battery_percent > 50)",
+                ).bind(&tid).bind(&pid).execute(&mut **tx).await?;
                 let cancelled: Vec<String> = sqlx::query_scalar(
                     "SELECT id FROM device_agent_runs
                      WHERE tenant_id=$1 AND project_id=$2 AND id=ANY($3)
@@ -1253,7 +1477,11 @@ impl DeviceAgentService {
                          WHERE prev.tenant_id=r.tenant_id AND prev.device_id=r.device_id
                            AND (prev.status='running' OR
                              (prev.status='queued' AND (prev.created_at, prev.id) < (r.created_at, r.id))))
-                     ORDER BY r.created_at, r.id LIMIT 16",
+                       AND (d.cooldown_until IS NULL OR d.cooldown_until <= clock_timestamp())
+                       AND (d.temperature_celsius IS NULL OR d.temperature_celsius < 43.5)
+                       AND (d.battery_percent IS NULL OR d.battery_percent >= 15)
+                     ORDER BY COALESCE((r.execution_spec->'request'->>'priority')::int, 5) DESC,
+                              r.created_at, r.id LIMIT 16",
                 ).bind(tid).bind(pid).fetch_all(&mut **tx).await?;
                 Ok((rows, cancelled, cleanup))
             })

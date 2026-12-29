@@ -39,6 +39,9 @@ use crate::modules::feishu_bot::service::PersonalFeishuBotService;
 use crate::modules::identity::service::IdentityService;
 use crate::modules::memories::service::MemoryService;
 use crate::modules::models::service::ModelManagementService;
+use crate::modules::requirements::case_edit_agent::{
+    CaseEditAgent, LiveCaseEditAgent, StubCaseEditAgent,
+};
 use crate::modules::requirements::connectors::{
     CloudDraftAgent, FeishuBaseClient, FeishuDocxClient, StubCloudDraftAgent, StubFeishuBaseClient,
     StubFeishuDocxClient,
@@ -48,6 +51,9 @@ use crate::modules::requirements::feishu_live::{
 };
 use crate::modules::requirements::llm_live::LiveCloudDraftAgent;
 use crate::modules::requirements::service::RequirementsService;
+use crate::modules::test_runs::healer::{
+    LiveWebStepHealer, StubWebStepHealer, WebStepHealer,
+};
 use crate::modules::test_runs::service::TestRunService;
 use crate::modules::workspace::service::WorkspaceSummaryService;
 
@@ -142,6 +148,22 @@ impl AppState {
                 Ok(None) => (Arc::new(StubCloudDraftAgent::default()), "stub"),
                 Err(err) => panic!("invalid llm connector config: {err}"),
             };
+        let case_edit_agent: Arc<dyn CaseEditAgent> = match config.resolve_llm_live() {
+            Ok(Some(live_cfg)) => Arc::new(
+                LiveCaseEditAgent::new(&live_cfg)
+                    .expect("failed to build live case edit llm client"),
+            ),
+            Ok(None) => Arc::new(StubCaseEditAgent),
+            Err(err) => panic!("invalid llm connector config: {err}"),
+        };
+        let web_healer: Arc<dyn WebStepHealer> = match config.resolve_llm_live() {
+            Ok(Some(live_cfg)) => Arc::new(
+                LiveWebStepHealer::new(&live_cfg)
+                    .expect("failed to build live web step healer"),
+            ),
+            Ok(None) => Arc::new(StubWebStepHealer),
+            Err(err) => panic!("invalid llm connector config: {err}"),
+        };
 
         let mut state = Self::new_with_connectors(
             config,
@@ -158,7 +180,9 @@ impl AppState {
         state.llm_connector_mode = llm_mode;
         state.requirements = state
             .requirements
-            .with_default_base_target(resolved_feishu.default_base_target);
+            .with_default_base_target(resolved_feishu.default_base_target)
+            .with_case_edit_agent(case_edit_agent);
+        state.test_runs = state.test_runs.with_web_healer(web_healer);
         state
     }
 
@@ -239,7 +263,8 @@ impl AppState {
             storage.clone(),
             events.clone(),
             clock.clone(),
-        );
+        )
+        .with_requirements(requirements.clone());
         Self {
             config,
             pool,

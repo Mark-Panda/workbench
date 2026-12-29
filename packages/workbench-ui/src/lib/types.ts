@@ -124,6 +124,8 @@ export interface FrozenItemReport {
   acceptance_id?: string | null;
   frozen_steps?: unknown;
   verdict_reason?: string | null;
+  failure_category?: string | null;
+  execution_path?: string | null;
   environment_fingerprint?: Record<string, unknown> | null;
   artifact_id?: string | null;
   executed_at?: string | null;
@@ -186,6 +188,146 @@ export interface DraftCaseSummary {
   base_app_token?: string | null;
   base_table_id?: string | null;
   feishu_record_url?: string | null;
+  sync_state?: string | null;
+  last_synced_revision?: number | null;
+  has_unsynced_changes?: boolean;
+  archived?: boolean;
+}
+
+export interface TestCaseRevision {
+  revision: number;
+  title: string;
+  acceptance_id: string | null;
+  module_path: string | null;
+  platform: string;
+  preconditions: string | null;
+  steps_spec: unknown;
+  source: string;
+  change_reason: string | null;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface TestCaseSyncOutcome {
+  test_case_id: string;
+  operation_key: string;
+  state: string;
+  base_record_id: string | null;
+}
+
+export interface TestCaseEditResult {
+  case: DraftCaseSummary;
+  sync: TestCaseSyncOutcome | null;
+}
+
+export interface CaseContentSnapshot {
+  title: string;
+  acceptance_id: string | null;
+  module_path: string | null;
+  platform: string;
+  preconditions: string | null;
+  steps_spec: unknown;
+}
+
+export interface ProposalItem {
+  item_id: string;
+  action: "update" | "create" | "archive" | string;
+  case_id: string | null;
+  base_revision: number | null;
+  before: CaseContentSnapshot | null;
+  after: CaseContentSnapshot | null;
+  changed_fields: string[];
+  change_reason: string | null;
+  current_revision: number | null;
+  stale: boolean;
+  case_title: string | null;
+}
+
+export interface CaseChangeProposal {
+  id: string;
+  session_id: string;
+  status: string;
+  summary: string;
+  items: ProposalItem[];
+  created_at: string;
+  updated_at: string;
+  applied_at: string | null;
+}
+
+export interface CaseEditMessage {
+  id: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  proposal_id: string | null;
+  created_at: string;
+}
+
+export interface CaseEditSession {
+  id: string;
+  prd_document_id: string;
+  title: string;
+  status: string;
+  scope_case_ids: string[];
+  agent_id: string | null;
+  agent_name: string | null;
+  messages: CaseEditMessage[];
+  proposal: CaseChangeProposal | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseEditSessionSummary {
+  id: string;
+  prd_document_id: string;
+  title: string;
+  status: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  scope_case_ids: string[];
+  latest_proposal_status: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProposalConflict {
+  item_id: string;
+  case_id: string | null;
+  reason: string;
+  base_revision: number | null;
+  current_revision: number | null;
+}
+
+export interface ProposalApplyResult {
+  proposal: CaseChangeProposal;
+  applied_item_ids: string[];
+  conflicts: ProposalConflict[];
+  sync_results: TestCaseSyncOutcome[];
+}
+
+export interface SyncConflictSide {
+  title: string;
+  steps_spec: unknown;
+  revision: number | null;
+}
+
+export interface SyncConflictDetail {
+  operation_key: string;
+  case_id: string;
+  base: SyncConflictSide | null;
+  local: SyncConflictSide;
+  remote: SyncConflictSide;
+}
+
+export interface CasePreflightIssue {
+  code: string;
+  message: string;
+}
+
+export interface CasePreflightResult {
+  executable: boolean;
+  normalized_assertion: string | null;
+  errors: CasePreflightIssue[];
+  warnings: CasePreflightIssue[];
 }
 
 export interface RequirementImportJob {

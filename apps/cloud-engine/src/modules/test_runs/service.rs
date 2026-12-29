@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shared_protocol::{
     AcceptedRunDto, EvidenceItemDto, LiveMatrixDto, ProgressEventDto, ResyncEventDto, ResyncReason,
@@ -19,13 +20,17 @@ use crate::modules::audit::{append_audit_log, NewAuditEntry};
 use crate::modules::authz::domain::{BoundListCursor, PermissionKey, ResourceAccessError};
 use crate::modules::authz::service::AuthzService;
 use crate::modules::identity::domain::{sha256_hex, ActorContext};
+use crate::modules::requirements::service::RequirementsService;
 use crate::modules::test_runs::domain::{
     canonical_fingerprint, compute_initial_clocks, format_control_etag, format_stream_cursor,
     is_terminal_status, parse_control_etag, parse_stream_cursor, plan_cancel_transition,
     plan_pause_transition, validate_create_run, validate_resume_transition, CreateRunRequest,
     CreateRunSelection, ReconcileDecision, StopReason, IDEMPOTENCY_RETENTION_AFTER_DEADLINE_HOURS,
 };
-use crate::modules::test_runs::executor::{StepExecFault, StepExecInput, WebStepExecutor};
+use crate::modules::test_runs::executor::{
+    StepExecFault, StepExecInput, StepExecOutcome, WebStepExecutor,
+};
+use crate::modules::test_runs::healer::{HealRequest, StubWebStepHealer, WebStepHealer};
 use crate::modules::test_runs::repo::{
     self, CreateRunTxParams, IdempotencyInsert, IdempotencyKeyScope, NewRunArtifact,
     PauseUpdateParams, StopUpdateParams,
@@ -78,6 +83,37 @@ pub enum StepDispatchResult {
     RunCompleted,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheMetricsDto {
+    pub total_rows: i64,
+    pub valid_rows: i64,
+    pub total_hits: i64,
+    pub total_heals: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionPathCountDto {
+    pub execution_path: String,
+    pub attempts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmUsageMetricDto {
+    pub resource_kind: String,
+    pub calls: f64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionMetricsDto {
+    pub cache: CacheMetricsDto,
+    pub attempts_by_path: Vec<ExecutionPathCountDto>,
+    pub llm_usage: Vec<LlmUsageMetricDto>,
+}
+
+/// 单次运行内 LLM 自愈兜底的最大调用次数，超过后保持确定性失败，不无限消耗模型预算。
+pub const MAX_LLM_HEALS_PER_RUN: i64 = 5;
+
 #[derive(Clone)]
 pub struct TestRunService {
     pool: PgPool,
@@ -86,6 +122,8 @@ pub struct TestRunService {
     storage: ObjectStorage,
     events: EventBus,
     clock: Arc<dyn Clock>,
+    requirements: Option<RequirementsService>,
+    web_healer: Arc<dyn WebStepHealer>,
 }
 
 impl TestRunService {
@@ -104,7 +142,19 @@ impl TestRunService {
             storage,
             events,
             clock,
+            requirements: None,
+            web_healer: Arc::new(StubWebStepHealer),
         }
+    }
+
+    pub fn with_requirements(mut self, requirements: RequirementsService) -> Self {
+        self.requirements = Some(requirements);
+        self
+    }
+
+    pub fn with_web_healer(mut self, web_healer: Arc<dyn WebStepHealer>) -> Self {
+        self.web_healer = web_healer;
+        self
     }
 
     pub fn events(&self) -> &EventBus {
@@ -318,6 +368,30 @@ impl TestRunService {
                     "environment_version": env_ver,
                     "max_duration_seconds": validated.max_duration_seconds
                 });
+
+                // 执行前用例可执行性校验：不可执行的用例不进入冻结清单，避免排队后才失败。
+                let mut preflight_failures: Vec<String> = Vec::new();
+                for case in &reviewed_cases {
+                    let result = crate::modules::test_runs::preflight::validate_case_steps(
+                        &case.platform,
+                        &case.steps_spec,
+                    );
+                    if !result.executable {
+                        let detail = result
+                            .errors
+                            .iter()
+                            .map(|issue| issue.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        preflight_failures.push(format!("{}: {detail}", case.id));
+                    }
+                }
+                if !preflight_failures.is_empty() {
+                    return Err(AppError::InvalidRunInput(format!(
+                        "test case preflight failed: {}",
+                        preflight_failures.join(" | ")
+                    )));
+                }
 
                 repo::create_run_with_workflow_and_frozen_items(
                     tx,
@@ -1578,13 +1652,21 @@ impl TestRunService {
             TenantScope::with_project(claimed.tenant_id.clone(), claimed.project_id.clone());
 
         // Phase 1: 短事务检查围栏、截止与未决动作，持久化 `workflow_step_journals(state='dispatching')`
+        struct Phase1Dispatch {
+            frozen_item_id: String,
+            call_uid: String,
+            assertion: String,
+            remaining: std::time::Duration,
+            preflight_error: Option<String>,
+            cache_hit_id: Option<String>,
+            case_id: String,
+            case_title: String,
+            platform: String,
+            case_revision: i32,
+            frozen_steps: Value,
+        }
         enum Phase1Outcome {
-            Dispatch {
-                frozen_item_id: String,
-                call_uid: String,
-                assertion: String,
-                remaining: std::time::Duration,
-            },
+            Dispatch(Box<Phase1Dispatch>),
             NotDispatchable(RunStatus),
             Completed,
             BlockedByUnknown {
@@ -1746,14 +1828,134 @@ impl TestRunService {
 
                 let next_attempt = item.attempt_count + 1;
                 let call_uid = format!("call:{}:{}:a{}", rid, item.id, next_attempt);
-                let assertion = item
-                    .frozen_steps
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|s| s.get("assertion"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("title_equals:Workbench Pilot")
-                    .to_string();
+
+                let platform: String = sqlx::query_scalar(
+                    "SELECT platform FROM test_cases
+                     WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                )
+                .bind(&tid)
+                .bind(&pid)
+                .bind(&item.test_case_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .unwrap_or_else(|| "web".to_string());
+
+                #[derive(sqlx::FromRow)]
+                struct CacheRow {
+                    id: String,
+                    steps_cache: Value,
+                }
+                let cache: Option<CacheRow> = sqlx::query_as(
+                    "SELECT id, steps_cache FROM test_action_caches
+                     WHERE tenant_id = $1 AND test_case_id = $2 AND platform = $3
+                       AND cache_version = $4 AND status = 'valid'",
+                )
+                .bind(&tid)
+                .bind(&item.test_case_id)
+                .bind(&platform)
+                .bind(item.case_revision)
+                .fetch_optional(&mut **tx)
+                .await?;
+
+                let cached_assertion = cache.as_ref().and_then(|row| {
+                    let steps_match =
+                        row.steps_cache.get("steps_spec") == Some(&item.frozen_steps);
+                    let assertion = row
+                        .steps_cache
+                        .get("assertion")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    match assertion {
+                        Some(value)
+                            if steps_match
+                                && crate::modules::test_runs::preflight::validate_assertion(
+                                    &value,
+                                )
+                                .is_ok() =>
+                        {
+                            Some(value)
+                        }
+                        _ => None,
+                    }
+                });
+
+                let compiled_assertion =
+                    crate::modules::test_runs::preflight::extract_assertion(&item.frozen_steps);
+                let (assertion, preflight_error, cache_hit_id) =
+                    if let Some(cached) = cached_assertion {
+                        (
+                            cached,
+                            None,
+                            cache.as_ref().map(|row| row.id.clone()),
+                        )
+                    } else if let Some(compiled) = compiled_assertion {
+                        let validation =
+                            crate::modules::test_runs::preflight::validate_case_steps(
+                                &platform,
+                                &item.frozen_steps,
+                            );
+                        if !validation.executable {
+                            let detail = validation
+                                .errors
+                                .iter()
+                                .map(|issue| format!("{}: {}", issue.code, issue.message))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            (String::new(), Some(detail), None)
+                        } else {
+                            let steps_cache = json!({
+                                "assertion": &compiled,
+                                "steps_spec": &item.frozen_steps,
+                                "case_revision": item.case_revision,
+                                "platform": platform,
+                            });
+                            if let Some(existing) = cache.as_ref() {
+                                sqlx::query(
+                                    "UPDATE test_action_caches
+                                     SET steps_cache = $3, status = 'valid',
+                                         heal_count = heal_count + 1, updated_at = $4
+                                     WHERE tenant_id = $1 AND id = $2",
+                                )
+                                .bind(&tid)
+                                .bind(&existing.id)
+                                .bind(&steps_cache)
+                                .bind(now_dispatch)
+                                .execute(&mut **tx)
+                                .await?;
+                            } else {
+                                sqlx::query(
+                                    "INSERT INTO test_action_caches
+                                        (id, tenant_id, test_case_id, platform, cache_version,
+                                         steps_cache, hit_count, heal_count, status, updated_at)
+                                     VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'valid', $7)
+                                     ON CONFLICT (test_case_id, platform, cache_version)
+                                     DO UPDATE SET steps_cache = EXCLUDED.steps_cache,
+                                                   status = 'valid', updated_at = EXCLUDED.updated_at",
+                                )
+                                .bind(format!("tac_{}", ulid::Ulid::generate()))
+                                .bind(&tid)
+                                .bind(&item.test_case_id)
+                                .bind(&platform)
+                                .bind(item.case_revision)
+                                .bind(&steps_cache)
+                                .bind(now_dispatch)
+                                .execute(&mut **tx)
+                                .await?;
+                            }
+                            (compiled, None, None)
+                        }
+                    } else {
+                        (
+                            String::new(),
+                            Some(
+                                "ASSERTION_MISSING: steps_spec must include at least one assertion"
+                                    .to_string(),
+                            ),
+                            None,
+                        )
+                    };
 
                 sqlx::query(
                     "INSERT INTO workflow_step_journals
@@ -1803,23 +2005,49 @@ impl TestRunService {
                     .map(|d| (d - now_dispatch).num_seconds().clamp(1, 30))
                     .unwrap_or(15) as u64;
 
-                Ok(Phase1Outcome::Dispatch {
+                Ok(Phase1Outcome::Dispatch(Box::new(Phase1Dispatch {
                     frozen_item_id: item.id.clone(),
                     call_uid,
                     assertion,
                     remaining: std::time::Duration::from_secs(remaining_secs),
-                })
+                    preflight_error,
+                    cache_hit_id,
+                    case_id: item.test_case_id.clone(),
+                    case_title: item.title.clone(),
+                    platform,
+                    case_revision: item.case_revision,
+                    frozen_steps: item.frozen_steps.clone(),
+                })))
             })
         })
         .await?;
 
-        let (frozen_item_id, call_uid, assertion, remaining) = match phase1 {
-            Phase1Outcome::Dispatch {
-                frozen_item_id,
-                call_uid,
-                assertion,
-                remaining,
-            } => (frozen_item_id, call_uid, assertion, remaining),
+        let (
+            frozen_item_id,
+            call_uid,
+            assertion,
+            remaining,
+            preflight_error,
+            cache_hit_id,
+            case_id,
+            case_title,
+            platform,
+            case_revision,
+            frozen_steps,
+        ) = match phase1 {
+            Phase1Outcome::Dispatch(dispatch) => (
+                dispatch.frozen_item_id,
+                dispatch.call_uid,
+                dispatch.assertion,
+                dispatch.remaining,
+                dispatch.preflight_error,
+                dispatch.cache_hit_id,
+                dispatch.case_id,
+                dispatch.case_title,
+                dispatch.platform,
+                dispatch.case_revision,
+                dispatch.frozen_steps,
+            ),
             Phase1Outcome::NotDispatchable(status) => {
                 self.publish_snapshot_frame(
                     &claimed.tenant_id,
@@ -1858,18 +2086,135 @@ impl TestRunService {
         self.publish_snapshot_frame(&claimed.tenant_id, &claimed.project_id, &claimed.run_id)
             .await;
 
-        // Phase 2: 数据库事务外执行确定性 Playwright 动作并直传私有 MinIO 截图
-        let exec_res = executor
-            .execute_step(StepExecInput {
-                run_id: claimed.run_id.clone(),
-                frozen_item_id: frozen_item_id.clone(),
-                call_uid: call_uid.clone(),
-                execution_epoch: claimed.execution_epoch,
-                target_url: target_url.to_string(),
-                assertion,
-                timeout: remaining,
+        // Phase 2: 数据库事务外执行确定性 Playwright 动作并直传私有 MinIO 截图。
+        // 分层执行：确定性优先；仅脚本类失败时调用 LLM 自愈一次，且只接受白名单确定性断言。
+        let mut execution_path = "deterministic".to_string();
+        let mut healed_assertion: Option<String> = None;
+        let mut heal_invoked = false;
+        let mut heal_attempted = false;
+        let first_res: Result<StepExecOutcome, StepExecFault> = if let Some(error) = preflight_error
+        {
+            Ok(StepExecOutcome {
+                outcome: "failed".to_string(),
+                verdict_reason: format!("case_preflight_failed: {error}"),
+                screenshot_png: None,
+                environment_fingerprint: None,
             })
-            .await;
+        } else {
+            executor
+                .execute_step(StepExecInput {
+                    run_id: claimed.run_id.clone(),
+                    frozen_item_id: frozen_item_id.clone(),
+                    call_uid: call_uid.clone(),
+                    execution_epoch: claimed.execution_epoch,
+                    target_url: target_url.to_string(),
+                    assertion: assertion.clone(),
+                    timeout: remaining,
+                })
+                .await
+        };
+        let exec_res = match first_res {
+            Ok(outcome)
+                if outcome.outcome == "failed"
+                    && crate::modules::test_runs::preflight::classify_verdict_reason(
+                        &outcome.verdict_reason,
+                    )
+                    .as_str()
+                        == "script_issue" =>
+            {
+                let heal_scope = TenantScope::with_project(
+                    claimed.tenant_id.clone(),
+                    claimed.project_id.clone(),
+                );
+                let heal_tid = claimed.tenant_id.clone();
+                let heal_pid = claimed.project_id.clone();
+                let heal_rid = claimed.run_id.clone();
+                let prior_heals: i64 = run_in_tenant_tx(&self.pool, &heal_scope, move |tx| {
+                    Box::pin(async move {
+                        let count: i64 = sqlx::query_scalar(
+                            "SELECT count(*)::bigint FROM test_run_item_attempts
+                             WHERE tenant_id = $1 AND project_id = $2 AND test_run_id = $3
+                               AND execution_path IN ('llm_healed', 'llm_heal_failed')",
+                        )
+                        .bind(&heal_tid)
+                        .bind(&heal_pid)
+                        .bind(&heal_rid)
+                        .fetch_one(&mut **tx)
+                        .await?;
+                        Ok(count)
+                    })
+                })
+                .await?;
+                if prior_heals >= MAX_LLM_HEALS_PER_RUN {
+                    Ok(outcome)
+                } else {
+                    heal_invoked = true;
+                    heal_attempted = true;
+                    let heal_request = HealRequest {
+                        run_id: claimed.run_id.clone(),
+                        case_id: case_id.clone(),
+                        case_title: case_title.clone(),
+                        platform: platform.clone(),
+                        original_assertion: assertion.clone(),
+                        verdict_reason: outcome.verdict_reason.clone(),
+                        target_url: target_url.to_string(),
+                        steps_spec: frozen_steps.clone(),
+                    };
+                    let suggestion = match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        self.web_healer.heal(heal_request),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(suggestion))) => Some(suggestion),
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => None,
+                    };
+                    let mut final_res = Ok(outcome);
+                    if let Some(suggestion) = suggestion {
+                        if suggestion.assertion != assertion
+                            && crate::modules::test_runs::preflight::validate_assertion(
+                                &suggestion.assertion,
+                            )
+                            .is_ok()
+                        {
+                            let retry = executor
+                                .execute_step(StepExecInput {
+                                    run_id: claimed.run_id.clone(),
+                                    frozen_item_id: frozen_item_id.clone(),
+                                    call_uid: call_uid.clone(),
+                                    execution_epoch: claimed.execution_epoch,
+                                    target_url: target_url.to_string(),
+                                    assertion: suggestion.assertion.clone(),
+                                    timeout: remaining,
+                                })
+                                .await;
+                            if let Ok(retry_outcome) = retry {
+                                if retry_outcome.outcome == "passed" {
+                                    let original_reason = final_res
+                                        .as_ref()
+                                        .map(|original| original.verdict_reason.clone())
+                                        .unwrap_or_default();
+                                    execution_path = "llm_healed".to_string();
+                                    healed_assertion = Some(suggestion.assertion.clone());
+                                    final_res = Ok(StepExecOutcome {
+                                        outcome: "passed".to_string(),
+                                        verdict_reason: format!(
+                                            "healed by llm: {} (original failure: {})",
+                                            retry_outcome.verdict_reason, original_reason
+                                        ),
+                                        screenshot_png: retry_outcome.screenshot_png,
+                                        environment_fingerprint: retry_outcome
+                                            .environment_fingerprint,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    final_res
+                }
+            }
+            other => other,
+        };
 
         let uploaded_artifact = if let Ok(ref outcome) = exec_res {
             if let Some(ref png) = outcome.screenshot_png {
@@ -1902,6 +2247,18 @@ impl TestRunService {
         let epoch = claimed.execution_epoch;
         let item_id = frozen_item_id.clone();
         let cuid = call_uid.clone();
+        let cache_hit_id_commit = cache_hit_id.clone();
+        let execution_path_commit = if heal_attempted && execution_path == "deterministic" {
+            "llm_heal_failed".to_string()
+        } else {
+            execution_path.clone()
+        };
+        let healed_assertion_commit = healed_assertion.clone();
+        let heal_invoked_commit = heal_invoked;
+        let heal_case_id = case_id.clone();
+        let heal_platform = platform.clone();
+        let heal_case_revision = case_revision;
+        let heal_frozen_steps = frozen_steps.clone();
 
         let result = run_in_tenant_tx(&self.pool, &scope, move |tx| {
             Box::pin(async move {
@@ -2059,8 +2416,9 @@ impl TestRunService {
                         sqlx::query(
                             "INSERT INTO test_run_item_attempts
                                 (id, tenant_id, project_id, test_run_id, frozen_item_id, attempt_no,
-                                 call_uid, outcome, verdict_reason, environment_fingerprint, artifact_id, created_at)
-                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                                 call_uid, outcome, verdict_reason, execution_path,
+                                 environment_fingerprint, artifact_id, created_at)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                         )
                         .bind(format!("att_{}", ulid::Ulid::generate()))
                         .bind(&tid)
@@ -2071,6 +2429,7 @@ impl TestRunService {
                         .bind(&cuid)
                         .bind(&outcome.outcome)
                         .bind(&outcome.verdict_reason)
+                        .bind(&execution_path_commit)
                         .bind(&outcome.environment_fingerprint)
                         .bind(&art_id_opt)
                         .bind(now_commit)
@@ -2093,6 +2452,81 @@ impl TestRunService {
                         .bind(now_commit)
                         .execute(&mut **tx)
                         .await?;
+
+                        if let Some(healed) = healed_assertion_commit.as_deref() {
+                            let steps_cache = json!({
+                                "assertion": healed,
+                                "steps_spec": &heal_frozen_steps,
+                                "case_revision": heal_case_revision,
+                                "platform": &heal_platform,
+                            });
+                            sqlx::query(
+                                "INSERT INTO test_action_caches
+                                    (id, tenant_id, test_case_id, platform, cache_version,
+                                     steps_cache, hit_count, heal_count, status, updated_at)
+                                 VALUES ($1, $2, $3, $4, $5, $6, 0, 1, 'valid', $7)
+                                 ON CONFLICT (test_case_id, platform, cache_version)
+                                 DO UPDATE SET steps_cache = EXCLUDED.steps_cache,
+                                               status = 'valid',
+                                               heal_count = test_action_caches.heal_count + 1,
+                                               updated_at = EXCLUDED.updated_at",
+                            )
+                            .bind(format!("tac_{}", ulid::Ulid::generate()))
+                            .bind(&tid)
+                            .bind(&heal_case_id)
+                            .bind(&heal_platform)
+                            .bind(heal_case_revision)
+                            .bind(&steps_cache)
+                            .bind(now_commit)
+                            .execute(&mut **tx)
+                            .await?;
+                        } else if let Some(cache_id) = cache_hit_id_commit.as_deref() {
+                            if outcome.outcome == "passed" {
+                                sqlx::query(
+                                    "UPDATE test_action_caches
+                                     SET hit_count = hit_count + 1, updated_at = $3
+                                     WHERE tenant_id = $1 AND id = $2",
+                                )
+                                .bind(&tid)
+                                .bind(cache_id)
+                                .bind(now_commit)
+                                .execute(&mut **tx)
+                                .await?;
+                            } else if crate::modules::test_runs::preflight::classify_verdict_reason(
+                                &outcome.verdict_reason,
+                            )
+                            .as_str()
+                                == "script_issue"
+                            {
+                                sqlx::query(
+                                    "UPDATE test_action_caches
+                                     SET status = 'invalid', heal_count = heal_count + 1,
+                                         updated_at = $3
+                                     WHERE tenant_id = $1 AND id = $2",
+                                )
+                                .bind(&tid)
+                                .bind(cache_id)
+                                .bind(now_commit)
+                                .execute(&mut **tx)
+                                .await?;
+                            }
+                        }
+
+                        if heal_invoked_commit {
+                            sqlx::query(
+                                "INSERT INTO usage_ledger
+                                    (id, tenant_id, project_id, resource_kind, quantity,
+                                     unit_cost_usd, ref_run_id, recorded_at)
+                                 VALUES ($1, $2, $3, 'llm.web_heal', 1, 0, $4, $5)",
+                            )
+                            .bind(format!("usg_{}", ulid::Ulid::generate()))
+                            .bind(&tid)
+                            .bind(&pid)
+                            .bind(&rid)
+                            .bind(now_commit)
+                            .execute(&mut **tx)
+                            .await?;
+                        }
 
                         let _ = repo::recompute_run_summary_metrics(tx, &tid, &pid, &rid).await?;
 
@@ -2175,9 +2609,102 @@ impl TestRunService {
         })
         .await?;
 
+        if let StepDispatchResult::StepCompleted {
+            frozen_item_id,
+            outcome,
+            ..
+        } = &result
+        {
+            if outcome == "failed" {
+                if let Err(err) = self
+                    .maybe_auto_propose_case_fix(
+                        &claimed.tenant_id,
+                        &claimed.project_id,
+                        frozen_item_id,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        run_id = %claimed.run_id,
+                        frozen_item_id = %frozen_item_id,
+                        error = %err,
+                        "failed to auto-generate case fix proposal for script issue"
+                    );
+                }
+            }
+        }
+
         self.publish_snapshot_frame(&claimed.tenant_id, &claimed.project_id, &claimed.run_id)
             .await;
         Ok(result)
+    }
+
+    /// 失败归因：仅当最新失败归因为 `script_issue` 时，自动为运行负责人生成用例修改提案。
+    async fn maybe_auto_propose_case_fix(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        frozen_item_id: &str,
+    ) -> Result<(), AppError> {
+        let Some(requirements) = self.requirements.as_ref() else {
+            return Ok(());
+        };
+        let scope = TenantScope::with_project(tenant_id.to_string(), project_id.to_string());
+        let tid = tenant_id.to_string();
+        let pid = project_id.to_string();
+        let fid = frozen_item_id.to_string();
+        let info: Option<(String, i32, Option<String>, Option<String>)> =
+            run_in_tenant_tx(&self.pool, &scope, move |tx| {
+                Box::pin(async move {
+                    let row: Option<(String, i32, Option<String>, Option<String>)> =
+                        sqlx::query_as(
+                            "SELECT fi.test_case_id, fi.case_revision, r.owner_user_id,
+                                    att.verdict_reason
+                             FROM test_run_frozen_items fi
+                             JOIN test_runs r
+                               ON r.tenant_id = fi.tenant_id
+                              AND r.project_id = fi.project_id
+                              AND r.id = fi.test_run_id
+                             LEFT JOIN LATERAL (
+                                 SELECT verdict_reason
+                                 FROM test_run_item_attempts a
+                                 WHERE a.tenant_id = fi.tenant_id
+                                   AND a.project_id = fi.project_id
+                                   AND a.frozen_item_id = fi.id
+                                 ORDER BY a.attempt_no DESC, a.created_at DESC
+                                 LIMIT 1
+                             ) att ON TRUE
+                             WHERE fi.tenant_id = $1 AND fi.project_id = $2 AND fi.id = $3",
+                        )
+                        .bind(&tid)
+                        .bind(&pid)
+                        .bind(&fid)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                    Ok(row)
+                })
+            })
+            .await?;
+
+        let Some((case_id, case_revision, Some(owner_user_id), Some(verdict_reason))) = info else {
+            return Ok(());
+        };
+        if crate::modules::test_runs::preflight::classify_verdict_reason(&verdict_reason).as_str()
+            != "script_issue"
+        {
+            return Ok(());
+        }
+        requirements
+            .create_failure_fix_proposal(
+                tenant_id,
+                project_id,
+                &owner_user_id,
+                &case_id,
+                case_revision,
+                &verdict_reason,
+            )
+            .await?;
+        Ok(())
     }
 
     /// 确认已隔离资源完成清理并解除隔离（后台对账使用）。
@@ -2475,6 +3002,89 @@ impl TestRunService {
     }
 
     /// 读取运行报告摘要及受控证据列表（`GET /test/runs/{run_id}/report`）。
+    /// 执行可观测指标：缓存命中/自愈计数、按执行路径统计的尝试次数、LLM 调用用量。
+    pub async fn get_execution_metrics(
+        &self,
+        actor: &ActorContext,
+        project_id: &str,
+    ) -> Result<ExecutionMetricsDto, AppError> {
+        let authz = self.authz.authorize_project(actor, project_id).await?;
+        authz.require_action(PermissionKey::TestRead)?;
+        let scope = TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
+        let tid = authz.tenant_id.clone();
+        let pid = authz.project_id.clone();
+        run_in_tenant_tx(&self.pool, &scope, move |tx| {
+            Box::pin(async move {
+                let (total_rows, valid_rows, total_hits, total_heals): (i64, i64, i64, i64) =
+                    sqlx::query_as(
+                        "SELECT count(*)::bigint,
+                                count(*) FILTER (WHERE c.status = 'valid')::bigint,
+                                COALESCE(SUM(c.hit_count), 0)::bigint,
+                                COALESCE(SUM(c.heal_count), 0)::bigint
+                         FROM test_action_caches c
+                         WHERE c.tenant_id = $1
+                           AND c.test_case_id IN (
+                               SELECT id FROM test_cases
+                               WHERE tenant_id = $1 AND project_id = $2
+                           )",
+                    )
+                    .bind(&tid)
+                    .bind(&pid)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                let attempts: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT a.execution_path, count(*)::bigint
+                     FROM test_run_item_attempts a
+                     WHERE a.tenant_id = $1 AND a.project_id = $2
+                     GROUP BY a.execution_path
+                     ORDER BY a.execution_path",
+                )
+                .bind(&tid)
+                .bind(&pid)
+                .fetch_all(&mut **tx)
+                .await?;
+                let usage: Vec<(String, f64, f64)> = sqlx::query_as(
+                    "SELECT resource_kind,
+                            COALESCE(SUM(quantity), 0)::float8,
+                            COALESCE(SUM(quantity * unit_cost_usd), 0)::float8
+                     FROM usage_ledger
+                     WHERE tenant_id = $1 AND project_id = $2
+                       AND resource_kind LIKE 'llm.%'
+                     GROUP BY resource_kind
+                     ORDER BY resource_kind",
+                )
+                .bind(&tid)
+                .bind(&pid)
+                .fetch_all(&mut **tx)
+                .await?;
+                Ok(ExecutionMetricsDto {
+                    cache: CacheMetricsDto {
+                        total_rows,
+                        valid_rows,
+                        total_hits,
+                        total_heals,
+                    },
+                    attempts_by_path: attempts
+                        .into_iter()
+                        .map(|(execution_path, attempts)| ExecutionPathCountDto {
+                            execution_path,
+                            attempts,
+                        })
+                        .collect(),
+                    llm_usage: usage
+                        .into_iter()
+                        .map(|(resource_kind, calls, cost_usd)| LlmUsageMetricDto {
+                            resource_kind,
+                            calls,
+                            cost_usd,
+                        })
+                        .collect(),
+                })
+            })
+        })
+        .await
+    }
+
     pub async fn get_report(
         &self,
         actor: &ActorContext,

@@ -1,3 +1,7 @@
+pub mod case_edit;
+pub mod case_edit_agent;
+pub mod case_edit_eval;
+pub mod case_editing;
 pub mod connectors;
 mod coverage;
 pub mod feishu_live;

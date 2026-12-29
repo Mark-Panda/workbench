@@ -63,6 +63,8 @@ enum Command {
     },
     /// 探测当前环境配置的真实外部连接（飞书与云端模型，仅合成样本与只读信息，不输出任何密钥）
     ProbeIntegrations,
+    /// 使用固定黄金用例集评估用例修改 Agent（仅生成提案，不写业务数据）
+    EvalCaseEditAgent,
 }
 
 #[tokio::main]
@@ -217,6 +219,26 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !all_ok {
                 bail!("one or more configured live integrations failed probe");
+            }
+        }
+        Command::EvalCaseEditAgent => {
+            use cloud_engine::modules::requirements::case_edit_agent::{
+                CaseEditAgent, LiveCaseEditAgent, StubCaseEditAgent,
+            };
+            use cloud_engine::modules::requirements::case_edit_eval::evaluate_case_edit_agent;
+            let agent: Arc<dyn CaseEditAgent> = match config.resolve_llm_live()? {
+                Some(live_cfg) => Arc::new(
+                    LiveCaseEditAgent::new(&live_cfg)
+                        .map_err(|_| anyhow::anyhow!("failed to build live case edit agent"))?,
+                ),
+                None => Arc::new(StubCaseEditAgent),
+            };
+            let summary = evaluate_case_edit_agent(agent.as_ref(), None, None)
+                .await
+                .map_err(|e| anyhow::anyhow!("case edit agent evaluation failed: {e}"))?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if summary.passed < summary.total {
+                bail!("case edit agent golden evaluation did not pass all cases");
             }
         }
         Command::Serve { role } => match role {

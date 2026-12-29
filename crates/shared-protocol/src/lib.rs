@@ -273,6 +273,10 @@ pub struct FrozenItemReportDto {
     #[serde(default)]
     pub verdict_reason: Option<String>,
     #[serde(default)]
+    pub failure_category: Option<String>,
+    #[serde(default)]
+    pub execution_path: Option<String>,
+    #[serde(default)]
     pub environment_fingerprint: Option<serde_json::Value>,
     #[serde(default)]
     pub artifact_id: Option<String>,

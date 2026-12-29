@@ -71,6 +71,9 @@ pub struct StartDeviceAgentRunRequest {
     pub credential_ids: Vec<String>,
     #[serde(default)]
     pub prd_document_id: Option<String>,
+    /// 调度优先级 0..=9，数值越大越先执行；缺省 5。
+    #[serde(default)]
+    pub priority: Option<u8>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +101,9 @@ pub struct StartBatchDeviceAgentRunRequest {
     pub prd_document_id: Option<String>,
     #[serde(default)]
     pub goal: String,
+    /// 批量调度优先级 0..=9；缺省 5。
+    #[serde(default)]
+    pub priority: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +117,24 @@ pub struct BatchRunErrorDto {
 pub struct BatchRunDispatchDto {
     pub started: Vec<DeviceAgentRunDto>,
     pub errors: Vec<BatchRunErrorDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceScheduleSnapshotDto {
+    pub device_id: String,
+    pub platform: String,
+    pub online: bool,
+    pub busy: bool,
+    pub temperature_celsius: Option<f32>,
+    pub battery_percent: Option<i32>,
+    pub cooldown_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceSchedulePlanDto {
+    pub assignments: Vec<crate::modules::device_agent::scheduler::ScheduleAssignment>,
+    pub unassigned: Vec<crate::modules::device_agent::scheduler::UnassignedCase>,
+    pub devices: Vec<DeviceScheduleSnapshotDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -351,6 +375,11 @@ pub fn validate_start_request(req: &StartDeviceAgentRunRequest) -> Result<(), Ap
     if !(1..=20).contains(&req.max_steps) {
         return Err(AppError::BadRequest(
             "max_steps must be between 1 and 20".to_string(),
+        ));
+    }
+    if req.priority.is_some_and(|p| p > 9) {
+        return Err(AppError::BadRequest(
+            "priority must be between 0 and 9".to_string(),
         ));
     }
     Ok(())

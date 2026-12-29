@@ -20,6 +20,7 @@ use crate::modules::requirements::connectors::{
     BaseRecordFields, CloudDraftAgent, ConnectorError, DocxRevisionSnapshot, DraftRequestGuard,
     FeishuBaseClient, FeishuDocumentInput, FeishuDocxClient, PrdCoverageSkill,
 };
+use crate::modules::requirements::case_edit_agent::CaseEditAgent;
 use crate::modules::requirements::import_jobs::{fingerprint_agent, ImportJob};
 
 pub const CONNECTOR_FEISHU_DOCX: &str = "feishu_docx_primary";
@@ -56,6 +57,11 @@ pub struct DraftCaseSummaryDto {
     pub base_app_token: Option<String>,
     pub base_table_id: Option<String>,
     pub feishu_record_url: Option<String>,
+    /// 最近一次出站同步状态（未同步 / 冲突 / 待重试 / 结果待核对 / 已同步）。
+    pub sync_state: Option<String>,
+    pub last_synced_revision: Option<i32>,
+    pub has_unsynced_changes: bool,
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,11 +156,12 @@ pub struct ExternalBaseEditRequest {
 pub struct RequirementsService {
     pub(super) pool: PgPool,
     pub(super) authz: AuthzService,
-    clock: Arc<dyn Clock>,
+    pub(super) clock: Arc<dyn Clock>,
     docx: Arc<dyn FeishuDocxClient>,
     draft_agent: Arc<dyn CloudDraftAgent>,
-    base: Arc<dyn FeishuBaseClient>,
-    default_base_target: Option<(String, String)>,
+    pub(super) base: Arc<dyn FeishuBaseClient>,
+    pub(super) default_base_target: Option<(String, String)>,
+    pub(super) case_edit_agent: Arc<dyn CaseEditAgent>,
     agent_ops: Option<AgentOpsService>,
 }
 
@@ -175,8 +182,16 @@ impl RequirementsService {
             draft_agent,
             base,
             default_base_target: None,
+            case_edit_agent: Arc::new(
+                crate::modules::requirements::case_edit_agent::StubCaseEditAgent,
+            ),
             agent_ops: None,
         }
+    }
+
+    pub fn with_case_edit_agent(mut self, agent: Arc<dyn CaseEditAgent>) -> Self {
+        self.case_edit_agent = agent;
+        self
     }
 
     pub fn with_default_base_target(mut self, target: Option<(String, String)>) -> Self {
@@ -546,6 +561,28 @@ impl RequirementsService {
                     .execute(&mut **tx)
                     .await?;
 
+                    crate::modules::requirements::case_editing::insert_case_revision_tx(
+                        tx,
+                        crate::modules::requirements::case_editing::NewCaseRevision {
+                            tenant_id: &tid,
+                            project_id: &pid,
+                            case_id: &tc_id,
+                            revision: 1,
+                            title: &prop.title,
+                            acceptance_id: Some(prop.acceptance_id.as_str()),
+                            module_path: prop.module_path.as_deref(),
+                            platform: &platform,
+                            preconditions: prop.preconditions.as_deref(),
+                            steps_spec: &prop.steps_spec,
+                            source: "draft_generation",
+                            change_reason: None,
+                            created_by: Some(uid.as_str()),
+                            agent_run_id: None,
+                            created_at: now,
+                        },
+                    )
+                    .await?;
+
                     draft_cases.push(DraftCaseSummaryDto {
                         test_case_id: tc_id,
                         acceptance_id: Some(prop.acceptance_id),
@@ -560,6 +597,10 @@ impl RequirementsService {
                         base_app_token: None,
                         base_table_id: None,
                         feishu_record_url: None,
+                        sync_state: None,
+                        last_synced_revision: None,
+                        has_unsynced_changes: false,
+                        archived: false,
                     });
                 }
 
@@ -860,6 +901,28 @@ impl RequirementsService {
                     .bind(&prop.acceptance_id)
                     .bind(now)
                     .execute(&mut **tx)
+                    .await?;
+
+                    crate::modules::requirements::case_editing::insert_case_revision_tx(
+                        tx,
+                        crate::modules::requirements::case_editing::NewCaseRevision {
+                            tenant_id: &tid,
+                            project_id: &pid,
+                            case_id: &tc_id,
+                            revision: 1,
+                            title: &prop.title,
+                            acceptance_id: Some(prop.acceptance_id.as_str()),
+                            module_path: prop.module_path.as_deref(),
+                            platform: &platform,
+                            preconditions: prop.preconditions.as_deref(),
+                            steps_spec: &prop.steps_spec,
+                            source: "draft_generation",
+                            change_reason: None,
+                            created_by: Some(uid.as_str()),
+                            agent_run_id: None,
+                            created_at: now,
+                        },
+                    )
                     .await?;
                 }
 
@@ -1259,6 +1322,16 @@ impl RequirementsService {
             });
         }
 
+        // 冲突必须由人工在同步账本中选择采用本地或远端后再同步，禁止直接重试覆盖远端内容。
+        if lookup.state == "conflict" {
+            return Ok(BaseSyncItemStatusDto {
+                test_case_id: lookup.case_id,
+                operation_key: operation_key.to_string(),
+                state: "conflict".to_string(),
+                base_record_id: lookup.existing_record_id,
+            });
+        }
+
         // 先按业务键回读远端 Base（处理超时且结果未知的 unknown 操作）
         let write_res = if lookup.state == "unknown" {
             match self
@@ -1383,7 +1456,8 @@ impl RequirementsService {
         .await
     }
 
-    /// 模拟/拉取飞书 Base 外部修改（更新 `test_cases` 的最新修订，绝不改写已冻结的 `test_run_frozen_items`）。
+    /// 拉取飞书 Base 外部修改：生成新修订（`source='feishu_import'`），绝不改写已冻结的 `test_run_frozen_items`。
+    /// 若本地存在尚未同步到飞书的修改，则不静默覆盖，登记 `conflict` 同步操作并返回 409。
     pub async fn pull_external_base_edit(
         &self,
         actor: &ActorContext,
@@ -1393,66 +1467,264 @@ impl RequirementsService {
         let authz = self.authz.authorize_project(actor, project_id).await?;
         authz.require_action(PermissionKey::RequirementsEdit)?;
 
+        let new_title = req.new_title.trim().to_string();
+        crate::modules::requirements::case_editing::validate_title(&new_title)?;
+        crate::modules::requirements::case_editing::validate_steps_spec(&req.new_steps_spec)?;
+        let base_record_id = req.base_record_id.trim().to_string();
+        if base_record_id.is_empty() {
+            return Err(AppError::BadRequest(
+                "base_record_id is required".to_string(),
+            ));
+        }
+
         let scope = TenantScope::with_project(authz.tenant_id.clone(), authz.project_id.clone());
-        let tid = authz.tenant_id;
-        let pid = authz.project_id;
+        let tid = authz.tenant_id.clone();
+        let pid = authz.project_id.clone();
         let now = self.clock.now();
+        let actor_user_id = actor.as_user().map(|u| u.user_id.clone());
+        let new_steps_spec = req.new_steps_spec.clone();
 
-        run_in_tenant_tx(&self.pool, &scope, move |tx| {
-            Box::pin(async move {
-                #[derive(sqlx::FromRow)]
-                struct UpdatedCase {
-                    id: String,
-                    acceptance_id: Option<String>,
-                    title: String,
-                    platform: String,
-                    preconditions: Option<String>,
-                    steps_spec: Value,
-                    review_status: String,
-                    revision: i32,
-                    base_record_id: Option<String>,
-                }
+        enum PullOutcome {
+            Applied(String),
+            Conflict,
+        }
 
-                let row: Option<UpdatedCase> = sqlx::query_as(
-                    "UPDATE test_cases
-                     SET title = $4,
-                         steps_spec = $5,
-                         revision = revision + 1,
-                         updated_at = $6
-                     WHERE tenant_id = $1 AND project_id = $2 AND base_record_id = $3
-                     RETURNING id, acceptance_id, title, platform, preconditions, steps_spec, review_status, revision, base_record_id",
-                )
-                .bind(&tid)
-                .bind(&pid)
-                .bind(&req.base_record_id)
-                .bind(req.new_title.trim())
-                .bind(&req.new_steps_spec)
-                .bind(now)
-                .fetch_optional(&mut **tx)
-                .await?;
+        let outcome = run_in_tenant_tx(&self.pool, &scope, {
+            let tid = tid.clone();
+            let pid = pid.clone();
+            let actor_user_id = actor_user_id.clone();
+            let new_title = new_title.clone();
+            let new_steps_spec = new_steps_spec.clone();
+            move |tx| {
+                Box::pin(async move {
+                    #[derive(sqlx::FromRow)]
+                    struct CaseRow {
+                        id: String,
+                        owner_user_id: Option<String>,
+                        visibility_scope: String,
+                        acceptance_id: Option<String>,
+                        module_path: Option<String>,
+                        platform: String,
+                        preconditions: Option<String>,
+                        revision: i32,
+                        review_status: String,
+                        sync_status: String,
+                    }
 
-                let Some(c) = row else {
-                    return Err(AppError::NotFound);
-                };
+                    let row: Option<CaseRow> = sqlx::query_as(
+                        "SELECT id, owner_user_id, visibility_scope, acceptance_id, module_path,
+                                platform, preconditions, revision, review_status, sync_status
+                         FROM test_cases
+                         WHERE tenant_id = $1 AND project_id = $2 AND base_record_id = $3
+                         FOR UPDATE",
+                    )
+                    .bind(&tid)
+                    .bind(&pid)
+                    .bind(&base_record_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    let Some(row) = row else {
+                        return Err(AppError::NotFound);
+                    };
+                    let visible = row.visibility_scope == "project"
+                        || actor_user_id.as_deref().is_some_and(|uid| {
+                            row.owner_user_id.as_deref() == Some(uid)
+                        });
+                    if !visible {
+                        return Err(AppError::NotFound);
+                    }
+                    if row.review_status == "archived" || row.sync_status == "archived" {
+                        return Err(AppError::Conflict(
+                            "archived test case cannot accept external edits".to_string(),
+                        ));
+                    }
 
-                Ok(DraftCaseSummaryDto {
-                    test_case_id: c.id,
-                    acceptance_id: c.acceptance_id,
-                    title: c.title,
-                    module_path: None,
-                    platform: c.platform,
-                    preconditions: c.preconditions,
-                    steps_spec: c.steps_spec,
-                    review_status: c.review_status,
-                    revision: c.revision,
-                    base_record_id: c.base_record_id,
-                    base_app_token: None,
-                    base_table_id: None,
-                    feishu_record_url: None,
+                    #[derive(sqlx::FromRow)]
+                    struct BindingRow {
+                        feishu_app_or_doc_token: String,
+                        feishu_table_id: Option<String>,
+                        feishu_record_id: Option<String>,
+                        last_synced_revision: Option<String>,
+                    }
+                    let binding: Option<BindingRow> = sqlx::query_as(
+                        "SELECT feishu_app_or_doc_token, feishu_table_id, feishu_record_id, last_synced_revision
+                         FROM feishu_bindings
+                         WHERE tenant_id = $1 AND project_id = $2
+                           AND local_entity_type = 'test_case' AND local_entity_id = $3
+                           AND feishu_carrier_type = 'bitable_record'",
+                    )
+                    .bind(&tid)
+                    .bind(&pid)
+                    .bind(&row.id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+
+                    let last_synced_rev = binding
+                        .as_ref()
+                        .and_then(|b| b.last_synced_revision.as_deref())
+                        .and_then(|s| s.parse::<i32>().ok());
+                    let local_unsynced = last_synced_rev.is_some_and(|lr| lr != row.revision);
+
+                    if local_unsynced {
+                        let op_key = format!("base_sync:{}:rev{}", row.id, row.revision);
+                        let app_token = binding
+                            .as_ref()
+                            .map(|b| b.feishu_app_or_doc_token.clone())
+                            .unwrap_or_default();
+                        let table_id = binding
+                            .as_ref()
+                            .and_then(|b| b.feishu_table_id.clone())
+                            .unwrap_or_default();
+                        let existing_record_id = binding
+                            .as_ref()
+                            .and_then(|b| b.feishu_record_id.clone());
+                        let reference = json!({
+                            "test_case_id": row.id,
+                            "revision": row.revision,
+                            "base_app_token": app_token,
+                            "base_table_id": table_id,
+                            "existing_record_id": existing_record_id,
+                            "conflict": {
+                                "local_revision": row.revision,
+                                "last_synced_revision": last_synced_rev,
+                                "remote_title": new_title,
+                                "remote_steps_spec": new_steps_spec,
+                                "detected_at": now,
+                            }
+                        });
+                        sqlx::query(
+                            "INSERT INTO project_sync_operations
+                                (tenant_id, project_id, connector_id, direction, operation_key, state, reference, attempts, updated_at)
+                             VALUES ($1, $2, $3, 'outbound', $4, 'conflict', $5, 0, $6)
+                             ON CONFLICT (tenant_id, project_id, connector_id, direction, operation_key)
+                             DO UPDATE SET state = 'conflict',
+                                           reference = project_sync_operations.reference || EXCLUDED.reference,
+                                           updated_at = EXCLUDED.updated_at",
+                        )
+                        .bind(&tid)
+                        .bind(&pid)
+                        .bind(CONNECTOR_FEISHU_BASE)
+                        .bind(&op_key)
+                        .bind(&reference)
+                        .bind(now)
+                        .execute(&mut **tx)
+                        .await?;
+
+                        append_audit_log(
+                            tx,
+                            NewAuditEntry {
+                                tenant_id: &tid,
+                                project_id: Some(&pid),
+                                actor_id: actor_user_id.as_deref().unwrap_or("feishu_sync"),
+                                actor_type: "user",
+                                action: "requirements.case.sync_conflict",
+                                target_type: "test_case",
+                                target_id: &row.id,
+                                detail: json!({
+                                    "local_revision": row.revision,
+                                    "last_synced_revision": last_synced_rev,
+                                    "operation_key": op_key,
+                                }),
+                                client_ip: None,
+                            },
+                        )
+                        .await?;
+                        return Ok(PullOutcome::Conflict);
+                    }
+
+                    let new_revision = row.revision + 1;
+                    let updated = sqlx::query(
+                        "UPDATE test_cases
+                         SET title = $4, steps_spec = $5, revision = $6, updated_at = $7
+                         WHERE tenant_id = $1 AND project_id = $2 AND id = $3 AND revision = $8",
+                    )
+                    .bind(&tid)
+                    .bind(&pid)
+                    .bind(&row.id)
+                    .bind(&new_title)
+                    .bind(&new_steps_spec)
+                    .bind(new_revision)
+                    .bind(now)
+                    .bind(row.revision)
+                    .execute(&mut **tx)
+                    .await?;
+                    if updated.rows_affected() == 0 {
+                        return Err(AppError::Conflict(
+                            "test case revision changed while applying external edit".to_string(),
+                        ));
+                    }
+
+                    crate::modules::requirements::case_editing::insert_case_revision_tx(
+                        tx,
+                        crate::modules::requirements::case_editing::NewCaseRevision {
+                            tenant_id: &tid,
+                            project_id: &pid,
+                            case_id: &row.id,
+                            revision: new_revision,
+                            title: &new_title,
+                            acceptance_id: row.acceptance_id.as_deref(),
+                            module_path: row.module_path.as_deref(),
+                            platform: &row.platform,
+                            preconditions: row.preconditions.as_deref(),
+                            steps_spec: &new_steps_spec,
+                            source: "feishu_import",
+                            change_reason: Some("feishu base external edit"),
+                            created_by: actor_user_id.as_deref(),
+                            agent_run_id: None,
+                            created_at: now,
+                        },
+                    )
+                    .await?;
+
+                    sqlx::query(
+                        "UPDATE feishu_bindings
+                         SET last_synced_revision = $4, synced_at = $5
+                         WHERE tenant_id = $1 AND project_id = $2
+                           AND local_entity_type = 'test_case' AND local_entity_id = $3
+                           AND feishu_carrier_type = 'bitable_record'",
+                    )
+                    .bind(&tid)
+                    .bind(&pid)
+                    .bind(&row.id)
+                    .bind(new_revision.to_string())
+                    .bind(now)
+                    .execute(&mut **tx)
+                    .await?;
+
+                    append_audit_log(
+                        tx,
+                        NewAuditEntry {
+                            tenant_id: &tid,
+                            project_id: Some(&pid),
+                            actor_id: actor_user_id.as_deref().unwrap_or("feishu_sync"),
+                            actor_type: "user",
+                            action: "requirements.case.external_edit",
+                            target_type: "test_case",
+                            target_id: &row.id,
+                            detail: json!({
+                                "revision_before": row.revision,
+                                "revision_after": new_revision,
+                                "base_record_id": base_record_id,
+                            }),
+                            client_ip: None,
+                        },
+                    )
+                    .await?;
+
+                    Ok(PullOutcome::Applied(row.id))
                 })
-            })
+            }
         })
-        .await
+        .await?;
+
+        match outcome {
+            PullOutcome::Conflict => Err(AppError::Conflict(
+                "飞书远端修改与本地未同步修改冲突，请在同步账本中处理".to_string(),
+            )),
+            PullOutcome::Applied(case_id) => {
+                self.load_case_summary(&tid, &pid, &case_id).await
+            }
+        }
     }
 
     pub async fn list_prd_documents(
@@ -1626,7 +1898,7 @@ impl RequirementsService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn persist_base_write_outcome(
+    pub(super) async fn persist_base_write_outcome(
         &self,
         tenant_id: &str,
         project_id: &str,
@@ -2117,19 +2389,33 @@ async fn load_cases_for_prd_tx(
         base_app_token: Option<String>,
         base_table_id: Option<String>,
         feishu_url: Option<String>,
+        sync_status: String,
+        last_synced_revision: Option<String>,
+        latest_sync_state: Option<String>,
     }
 
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT tc.id, tc.acceptance_id, tc.title, tc.module_path, tc.platform, tc.preconditions,
-                tc.steps_spec, tc.review_status, tc.revision, tc.base_record_id,
+                tc.steps_spec, tc.review_status, tc.revision, tc.base_record_id, tc.sync_status,
                 fb.feishu_app_or_doc_token AS base_app_token,
                 fb.feishu_table_id AS base_table_id,
-                fb.feishu_url
+                fb.feishu_url,
+                fb.last_synced_revision,
+                (SELECT o.state
+                   FROM project_sync_operations o
+                  WHERE o.tenant_id = tc.tenant_id
+                    AND o.project_id = tc.project_id
+                    AND o.connector_id = 'feishu_base_primary'
+                    AND o.direction = 'outbound'
+                    AND LEFT(o.operation_key, length('base_sync:' || tc.id || ':')) = ('base_sync:' || tc.id || ':')
+                  ORDER BY o.updated_at DESC, o.operation_key DESC
+                  LIMIT 1) AS latest_sync_state
          FROM test_cases tc
          LEFT JOIN feishu_bindings fb
            ON fb.tenant_id = tc.tenant_id
           AND fb.local_entity_type = 'test_case'
           AND fb.local_entity_id = tc.id
+          AND fb.feishu_carrier_type = 'bitable_record'
          WHERE tc.tenant_id = $1 AND tc.project_id = $2 AND tc.prd_id = $3
          ORDER BY tc.created_at ASC, tc.id ASC",
     )
@@ -2148,6 +2434,27 @@ async fn load_cases_for_prd_tx(
                 r.base_table_id.as_deref(),
                 r.base_record_id.as_deref(),
             );
+            let archived = r.review_status == "archived" || r.sync_status == "archived";
+            let last_synced_revision = r
+                .last_synced_revision
+                .as_deref()
+                .and_then(|s| s.parse::<i32>().ok());
+            let has_unsynced_changes = !archived
+                && r.base_record_id.is_some()
+                && last_synced_revision.is_some_and(|lr| lr != r.revision);
+            let sync_state = if archived {
+                Some("archived".to_string())
+            } else if r.latest_sync_state.as_deref() == Some("conflict") {
+                Some("conflict".to_string())
+            } else if has_unsynced_changes {
+                Some(
+                    r.latest_sync_state
+                        .clone()
+                        .unwrap_or_else(|| "pending".to_string()),
+                )
+            } else {
+                r.latest_sync_state
+            };
             DraftCaseSummaryDto {
                 test_case_id: r.id,
                 acceptance_id: r.acceptance_id,
@@ -2162,6 +2469,10 @@ async fn load_cases_for_prd_tx(
                 base_app_token: r.base_app_token,
                 base_table_id: r.base_table_id,
                 feishu_record_url,
+                sync_state,
+                last_synced_revision,
+                has_unsynced_changes,
+                archived,
             }
         })
         .collect())
@@ -2192,7 +2503,7 @@ fn resolve_feishu_doc_url(
         .map(|t| format!("https://feishu.cn/docx/{t}"))
 }
 
-fn resolve_feishu_base_url(
+pub(super) fn resolve_feishu_base_url(
     feishu_url: Option<&str>,
     app_token: Option<&str>,
     table_id: Option<&str>,

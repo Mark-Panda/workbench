@@ -23,19 +23,30 @@ import {
   Download,
   Search,
   Sparkles,
+  Pencil,
+  History,
+  Archive,
+  MessageSquare,
+  GitMerge,
 } from "lucide-react";
 import { ApiClientError, type WorkbenchApiClient } from "../../lib/apiClient";
 import { badgeClass, formatDateTime, formatSyncState } from "../../lib/labels";
 import type {
   AgentItem,
+  CaseContentSnapshot,
+  CaseEditSession,
+  CasePreflightResult,
   DeviceTestCaseItem,
   DraftCaseSummary,
   MyPermissions,
   PrdDocumentSummary,
   PrdMindmapTree,
+  ProposalItem,
   RequirementBaselineSummary,
   RequirementImportJob,
+  SyncConflictDetail,
   SyncOperation,
+  TestCaseRevision,
   TestCredentialItem,
 } from "../../lib/types";
 import { AgentBatchRunModal, type BatchCaseOption } from "./AgentBatchRunModal";
@@ -67,6 +78,14 @@ const importStages: Record<RequirementImportJob["stage"], string> = {
 const isImportActive = (job: RequirementImportJob) =>
   job.state === "queued" || job.state === "running";
 
+const revisionSourceLabels: Record<string, string> = {
+  initial: "初始版本",
+  draft_generation: "Agent 拆分草稿",
+  human_edit: "人工编辑",
+  agent_edit: "Agent 修改",
+  feishu_import: "飞书外部修改",
+};
+
 function buildFeishuDocLink(prd: PrdDocumentSummary): string | null {
   if (prd.feishu_doc_url && prd.feishu_doc_url.startsWith("http")) {
     return prd.feishu_doc_url;
@@ -91,8 +110,36 @@ function buildFeishuBaseLink(c: DraftCaseSummary): string | null {
   return null;
 }
 
-function summarizeSteps(stepsSpec: unknown): string[] {
-  if (!stepsSpec) return [];
+function caseSyncBadge(c: DraftCaseSummary): {
+  label: string;
+  tone: "neutral" | "blue" | "emerald" | "amber" | "rose";
+} {
+  if (c.archived) return { label: "已归档", tone: "neutral" };
+  if (c.sync_state === "conflict") return { label: "同步冲突", tone: "rose" };
+  if (c.has_unsynced_changes) return { label: "待同步", tone: "amber" };
+  if (c.sync_state) return formatSyncState(c.sync_state);
+  if (c.base_record_id) return { label: "已绑定飞书", tone: "emerald" };
+  return { label: "草稿未同步", tone: "neutral" };
+}
+
+const proposalActionLabels: Record<string, string> = {
+  update: "修改",
+  create: "新增",
+  archive: "归档",
+};
+
+function snapshotField(snapshot: CaseContentSnapshot | null, field: string): unknown {
+  if (!snapshot) return null;
+  return (snapshot as unknown as Record<string, unknown>)[field];
+}
+
+function formatProposalFieldValue(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string") return value;
+  return JSON.stringify(value, null, 2);
+}
+
+function summarizeSteps(stepsSpec: unknown): string[] {  if (!stepsSpec) return [];
   if (Array.isArray(stepsSpec)) {
     return stepsSpec.map((item, idx) => {
       if (typeof item === "string") return `${idx + 1}. ${item}`;
@@ -257,6 +304,37 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
     feishuUrl?: string | null;
     prdTitle?: string;
   } | null>(null);
+
+  // 用例人工编辑 / 修订历史
+  const [editingCase, setEditingCase] = useState<DraftCaseSummary | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editAcceptanceId, setEditAcceptanceId] = useState("");
+  const [editModulePath, setEditModulePath] = useState("");
+  const [editPlatform, setEditPlatform] = useState("web");
+  const [editPreconditions, setEditPreconditions] = useState("");
+  const [editStepsText, setEditStepsText] = useState("");
+  const [editReason, setEditReason] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [preflightResult, setPreflightResult] = useState<CasePreflightResult | null>(null);
+  const [revisionCase, setRevisionCase] = useState<DraftCaseSummary | null>(null);
+  const [caseRevisions, setCaseRevisions] = useState<TestCaseRevision[]>([]);
+  const [loadingRevisions, setLoadingRevisions] = useState(false);
+
+  // 对话式用例修改 Agent 与飞书冲突三方合并
+  const [caseEditOpen, setCaseEditOpen] = useState(false);
+  const [caseEditSession, setCaseEditSession] = useState<CaseEditSession | null>(null);
+  const [caseEditInput, setCaseEditInput] = useState("");
+  const [caseEditSending, setCaseEditSending] = useState(false);
+  const [caseEditApplying, setCaseEditApplying] = useState(false);
+  const [caseEditError, setCaseEditError] = useState<string | null>(null);
+  const [caseEditSelectedItems, setCaseEditSelectedItems] = useState<Record<string, boolean>>({});
+  const [caseEditAgentId, setCaseEditAgentId] = useState("");
+  const [conflictDetail, setConflictDetail] = useState<SyncConflictDetail | null>(null);
+  const [conflictOpKey, setConflictOpKey] = useState<string | null>(null);
+  const [mergedTitle, setMergedTitle] = useState("");
+  const [mergedStepsText, setMergedStepsText] = useState("");
+  const [mergingConflict, setMergingConflict] = useState(false);
   const [batchModal, setBatchModal] = useState<{
     prdDocumentId?: string | null;
     cases: BatchCaseOption[];
@@ -313,6 +391,30 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
     },
     [api, projectId],
   );
+
+  // 抽屉键盘可达：Esc 关闭最上层抽屉，关闭后把焦点还给打开前的元素
+  const drawerOpen = Boolean(editingCase || revisionCase || caseEditOpen || conflictDetail);
+  const drawerReturnFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (drawerOpen) {
+      if (!drawerReturnFocus.current && document.activeElement instanceof HTMLElement) {
+        drawerReturnFocus.current = document.activeElement;
+      }
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key !== "Escape") return;
+        if (conflictDetail) setConflictDetail(null);
+        else if (caseEditOpen) setCaseEditOpen(false);
+        else if (revisionCase) setRevisionCase(null);
+        else if (editingCase) setEditingCase(null);
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
+    const target = drawerReturnFocus.current;
+    drawerReturnFocus.current = null;
+    if (target && document.contains(target)) target.focus();
+    return undefined;
+  }, [drawerOpen, editingCase, revisionCase, caseEditOpen, conflictDetail]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -562,6 +664,249 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
     }
   }
 
+  function openEditCase(c: DraftCaseSummary) {
+    setEditingCase(c);
+    setEditTitle(c.title);
+    setEditAcceptanceId(c.acceptance_id ?? "");
+    setEditModulePath(c.module_path ?? "");
+    setEditPlatform(c.platform ?? "web");
+    setEditPreconditions(c.preconditions ?? "");
+    setEditStepsText(JSON.stringify(c.steps_spec ?? [], null, 2));
+    setEditReason("");
+    setEditError(null);
+    setPreflightResult(null);
+    void api
+      .preflightTestCase(projectId, c.test_case_id)
+      .then(setPreflightResult)
+      .catch(() => setPreflightResult(null));
+  }
+
+  async function handleSaveCaseEdit(e: FormEvent) {
+    e.preventDefault();
+    if (!editingCase) return;
+    let parsedSteps: unknown;
+    try {
+      parsedSteps = JSON.parse(editStepsText);
+    } catch {
+      setEditError("步骤 JSON 格式不合法，请修正后再保存。");
+      return;
+    }
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const res = await api.updateTestCase(projectId, editingCase.test_case_id, {
+        expected_revision: editingCase.revision,
+        title: editTitle.trim(),
+        acceptance_id: editAcceptanceId.trim(),
+        module_path: editModulePath.trim(),
+        platform: editPlatform,
+        preconditions: editPreconditions,
+        steps_spec: parsedSteps,
+        change_reason: editReason.trim() || undefined,
+      });
+      const syncNote = res.sync
+        ? res.sync.state === "succeeded"
+          ? "，并已同步到飞书多维表格"
+          : `，飞书同步状态：${formatSyncState(res.sync.state).label}`
+        : "";
+      setNotice(`用例已更新为修订 ${res.case.revision}${syncNote}。`);
+      setEditingCase(null);
+      await loadAll();
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setEditError(
+          err.status === 409
+            ? `${err.message}（请关闭后刷新，基于最新修订重新编辑）`
+            : err.message,
+        );
+      } else {
+        setEditError("保存用例失败");
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleArchiveCase(c: DraftCaseSummary) {
+    if (!window.confirm(`确认归档用例「${c.title}」？归档后不会进入新的测试运行。`)) {
+      return;
+    }
+    try {
+      await api.archiveTestCase(projectId, c.test_case_id, c.revision, "manual archive");
+      setNotice("用例已归档，不再进入新的测试运行。");
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : "归档用例失败");
+    }
+  }
+
+  async function handleOpenRevisions(c: DraftCaseSummary) {
+    setRevisionCase(c);
+    setCaseRevisions([]);
+    setLoadingRevisions(true);
+    try {
+      const rows = await api.listTestCaseRevisions(projectId, c.test_case_id);
+      setCaseRevisions(rows);
+    } catch (err) {
+      setRevisionCase(null);
+      setErrorMsg(err instanceof ApiClientError ? err.message : "读取用例修订历史失败");
+    } finally {
+      setLoadingRevisions(false);
+    }
+  }
+
+  async function handleResolveConflict(opKey: string, resolution: "use_local" | "use_remote") {
+    try {
+      await api.resolveSyncConflict(projectId, opKey, resolution);
+      setNotice(
+        resolution === "use_local"
+          ? "已采用本地修改并重新同步到飞书。"
+          : "已采用飞书远端修改，并在本地生成新修订。",
+      );
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : "处理同步冲突失败");
+    }
+  }
+
+  function openCaseEditPanel() {
+    if (!activePrd) return;
+    const defaultAgent =
+      agents.find((a) => a.id === "agt_builtin_case_editor") ??
+      agents.find((a) => a.category === "case_edit") ??
+      agents[0];
+    setCaseEditAgentId((prev) => prev || defaultAgent?.id || "");
+    setCaseEditSession(null);
+    setCaseEditInput("");
+    setCaseEditError(null);
+    setCaseEditSelectedItems({});
+    setCaseEditOpen(true);
+  }
+
+  async function handleSendCaseEdit(e: FormEvent) {
+    e.preventDefault();
+    if (!activePrd) return;
+    const content = caseEditInput.trim();
+    if (!content || caseEditSending) return;
+    setCaseEditSending(true);
+    setCaseEditError(null);
+    try {
+      let session = caseEditSession;
+      if (!session) {
+        session = await api.createCaseEditSession(projectId, activePrd.prd_document_id, {
+          case_ids: selectedCaseIds,
+          agent_id: caseEditAgentId || null,
+        });
+      }
+      const updated = await api.sendCaseEditMessage(projectId, session.id, content);
+      setCaseEditSession(updated);
+      setCaseEditInput("");
+      const next: Record<string, boolean> = {};
+      for (const item of updated.proposal?.items ?? []) {
+        next[item.item_id] = !item.stale;
+      }
+      setCaseEditSelectedItems(next);
+    } catch (err) {
+      setCaseEditError(
+        err instanceof ApiClientError ? err.message : "用例修改 Agent 请求失败",
+      );
+    } finally {
+      setCaseEditSending(false);
+    }
+  }
+
+  async function handleApplyProposal() {
+    const proposal = caseEditSession?.proposal;
+    if (!proposal) return;
+    const selected = proposal.items
+      .filter((item) => caseEditSelectedItems[item.item_id])
+      .map((item) => item.item_id);
+    if (selected.length === 0) {
+      setCaseEditError("请至少勾选一条要应用的修改。");
+      return;
+    }
+    setCaseEditApplying(true);
+    setCaseEditError(null);
+    try {
+      const res = await api.applyCaseChangeProposal(projectId, proposal.id, {
+        item_ids: selected,
+        allow_partial: true,
+      });
+      const syncNote =
+        res.sync_results.length > 0 ? `，触发 ${res.sync_results.length} 条飞书同步` : "";
+      const conflictNote =
+        res.conflicts.length > 0 ? `，${res.conflicts.length} 条因版本变化未应用` : "";
+      setNotice(`已应用 ${res.applied_item_ids.length} 条修改${syncNote}${conflictNote}。`);
+      if (caseEditSession) {
+        setCaseEditSession({ ...caseEditSession, proposal: res.proposal });
+        const next: Record<string, boolean> = {};
+        for (const item of res.proposal.items) {
+          next[item.item_id] = !item.stale;
+        }
+        setCaseEditSelectedItems(next);
+      }
+      await loadAll();
+    } catch (err) {
+      setCaseEditError(err instanceof ApiClientError ? err.message : "应用修改提案失败");
+    } finally {
+      setCaseEditApplying(false);
+    }
+  }
+
+  async function handleRejectProposal() {
+    const proposal = caseEditSession?.proposal;
+    if (!proposal) return;
+    setCaseEditApplying(true);
+    setCaseEditError(null);
+    try {
+      const res = await api.rejectCaseChangeProposal(projectId, proposal.id);
+      setCaseEditSession({ ...caseEditSession, proposal: res.proposal });
+      setNotice("已拒绝该变更提案。");
+    } catch (err) {
+      setCaseEditError(err instanceof ApiClientError ? err.message : "拒绝提案失败");
+    } finally {
+      setCaseEditApplying(false);
+    }
+  }
+
+  async function handleOpenConflictMerge(opKey: string) {
+    try {
+      const detail = await api.getSyncConflict(projectId, opKey);
+      setConflictDetail(detail);
+      setConflictOpKey(opKey);
+      setMergedTitle(detail.local.title);
+      setMergedStepsText(JSON.stringify(detail.local.steps_spec ?? [], null, 2));
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : "读取冲突详情失败");
+    }
+  }
+
+  async function handleResolveMergedConflict() {
+    if (!conflictOpKey) return;
+    let parsedSteps: unknown;
+    try {
+      parsedSteps = JSON.parse(mergedStepsText);
+    } catch {
+      setErrorMsg("合并后的步骤 JSON 格式不合法，请修正后再保存。");
+      return;
+    }
+    setMergingConflict(true);
+    try {
+      await api.resolveSyncConflict(projectId, conflictOpKey, "use_merged", {
+        merged_title: mergedTitle.trim(),
+        merged_steps_spec: parsedSteps,
+      });
+      setNotice("已保存三方合并结果并同步到飞书。");
+      setConflictDetail(null);
+      setConflictOpKey(null);
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : "保存合并结果失败");
+    } finally {
+      setMergingConflict(false);
+    }
+  }
+
   async function handleCreateCredential(e: FormEvent) {
     e.preventDefault();
     setSavingCred(true);
@@ -758,7 +1103,8 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
           const prdBaselines = baselines.filter(
             (b) => b.prd_document_id === activePrd.prd_document_id,
           );
-          const selectedCasesForRun: BatchCaseOption[] = activePrd.cases
+          const selectableCases = activePrd.cases.filter((c) => !c.archived);
+          const selectedCasesForRun: BatchCaseOption[] = selectableCases
             .filter((c) => selectedCaseIds.includes(c.test_case_id))
             .map((c) => ({ id: c.test_case_id, title: c.title, platform: c.platform }));
 
@@ -818,14 +1164,14 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                     )}
                     <button
                       type="button"
-                      disabled={activePrd.cases.length === 0}
+                      disabled={selectableCases.length === 0}
                       onClick={() =>
                         setBatchModal({
                           prdDocumentId: activePrd.prd_document_id,
                           cases:
                             selectedCasesForRun.length > 0
                               ? selectedCasesForRun
-                              : activePrd.cases.map((c) => ({
+                              : selectableCases.map((c) => ({
                                   id: c.test_case_id,
                                   title: c.title,
                                   platform: c.platform,
@@ -885,6 +1231,14 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         {resplitting ? "Agent 拆分中..." : "用 Agent 重新拆分导图"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openCaseEditPanel}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        对话修改用例
                       </button>
                     </div>
                   )}
@@ -1156,7 +1510,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-xs text-slate-500">
-                          已选 {selectedCasesForRun.length} / {activePrd.cases.length} 条
+                          已选 {selectedCasesForRun.length} / {selectableCases.length} 条
                         </span>
                         <button
                           type="button"
@@ -1183,13 +1537,15 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                               <input
                                 type="checkbox"
                                 checked={
-                                  activePrd.cases.length > 0 &&
-                                  selectedCaseIds.length === activePrd.cases.length
+                                  selectableCases.length > 0 &&
+                                  selectableCases.every((c) =>
+                                    selectedCaseIds.includes(c.test_case_id),
+                                  )
                                 }
                                 onChange={(e) =>
                                   setSelectedCaseIds(
                                     e.target.checked
-                                      ? activePrd.cases.map((c) => c.test_case_id)
+                                      ? selectableCases.map((c) => c.test_case_id)
                                       : [],
                                   )
                                 }
@@ -1207,12 +1563,18 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                             const baseUrl = buildFeishuBaseLink(c);
                             const stepLines = summarizeSteps(c.steps_spec);
                             const checked = selectedCaseIds.includes(c.test_case_id);
+                            const syncBadge = caseSyncBadge(c);
+                            const archived = Boolean(c.archived);
                             return (
-                              <tr key={c.test_case_id} className="hover:bg-slate-50/70">
+                              <tr
+                                key={c.test_case_id}
+                                className={`hover:bg-slate-50/70 ${archived ? "opacity-60" : ""}`}
+                              >
                                 <td className="px-3 py-2.5 align-top">
                                   <input
                                     type="checkbox"
-                                    checked={checked}
+                                    disabled={archived}
+                                    checked={checked && !archived}
                                     onChange={(e) =>
                                       setSelectedCaseIds((prev) =>
                                         e.target.checked
@@ -1233,7 +1595,19 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                                   )}
                                 </td>
                                 <td className="px-3 py-2.5 align-top">
-                                  <div className="font-medium text-slate-900">{c.title}</div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-medium text-slate-900">{c.title}</span>
+                                    <span
+                                      className={`rounded-full border px-1.5 py-0.5 text-[10px] ${badgeClass(
+                                        syncBadge.tone,
+                                      )}`}
+                                    >
+                                      {syncBadge.label}
+                                    </span>
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                      rev {c.revision}
+                                    </span>
+                                  </div>
                                   {stepLines.length > 0 && (
                                     <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
                                       {stepLines.slice(0, 2).join("；")}
@@ -1282,6 +1656,35 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                                   </button>
                                   <button
                                     type="button"
+                                    onClick={() => void handleOpenRevisions(c)}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50"
+                                  >
+                                    <History className="w-3 h-3" />
+                                    修订
+                                  </button>
+                                  {canEdit && !archived && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditCase(c)}
+                                      className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-700 hover:bg-blue-100"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      编辑
+                                    </button>
+                                  )}
+                                  {canEdit && !archived && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleArchiveCase(c)}
+                                      className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-100"
+                                    >
+                                      <Archive className="w-3 h-3" />
+                                      归档
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={archived}
                                     onClick={() =>
                                       setBatchModal({
                                         prdDocumentId: activePrd.prd_document_id,
@@ -1294,7 +1697,7 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                                         ],
                                       })
                                     }
-                                    className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-700 hover:bg-blue-100"
+                                    className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-700 hover:bg-blue-100 disabled:opacity-40"
                                   >
                                     <Play className="w-3 h-3" />
                                     运行
@@ -1436,7 +1839,37 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                               >
                                 {st.label}
                               </span>
-                              {op.state !== "succeeded" && canEdit && (
+                              {op.state === "conflict" && canEdit && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleOpenConflictMerge(op.operation_key)}
+                                    className="inline-flex items-center gap-1 rounded border border-purple-200 bg-purple-50 px-2 py-1 text-[11px] text-purple-800 hover:bg-purple-100"
+                                  >
+                                    <GitMerge className="w-3 h-3" />
+                                    三方合并
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleResolveConflict(op.operation_key, "use_local")
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-800 hover:bg-amber-100"
+                                  >
+                                    采用本地
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleResolveConflict(op.operation_key, "use_remote")
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-700 hover:bg-blue-100"
+                                  >
+                                    采用远端
+                                  </button>
+                                </>
+                              )}
+                              {op.state !== "succeeded" && op.state !== "conflict" && canEdit && (
                                 <button
                                   type="button"
                                   onClick={() => void handleRetrySync(op.operation_key)}
@@ -2030,6 +2463,605 @@ export function RequirementsFeature({ api, projectId, permissions }: Requirement
                   </div>
                 ))}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 用例人工编辑抽屉 */}
+      {editingCase && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex justify-end"
+          onClick={() => setEditingCase(null)}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="编辑测试用例"
+            onSubmit={handleSaveCaseEdit}
+            className="w-full max-w-xl bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-blue-600">
+                  编辑测试用例（修订 {editingCase.revision} → {editingCase.revision + 1}）
+                </div>
+                <h3 className="text-base font-semibold text-slate-900 mt-0.5">
+                  {editingCase.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCase(null)}
+                aria-label="关闭编辑测试用例"
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+              {editError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700"
+                >
+                  {editError}
+                </div>
+              )}
+              {preflightResult && (
+                <div
+                  className={`rounded-lg border px-3 py-2 ${
+                    preflightResult.executable
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-rose-200 bg-rose-50 text-rose-800"
+                  }`}
+                >
+                  <div className="font-medium">
+                    {preflightResult.executable
+                      ? "执行前校验通过"
+                      : "执行前校验未通过：创建测试运行前需修正"}
+                  </div>
+                  {preflightResult.normalized_assertion && (
+                    <div className="mt-1 font-mono text-[11px]">
+                      断言：{preflightResult.normalized_assertion}
+                    </div>
+                  )}
+                  {preflightResult.errors.map((issue) => (
+                    <div key={`${issue.code}-${issue.message}`} className="mt-1 text-[11px]">
+                      {issue.code}：{issue.message}
+                    </div>
+                  ))}
+                  {preflightResult.warnings.map((issue) => (
+                    <div key={`${issue.code}-${issue.message}`} className="mt-1 text-[11px] text-amber-700">
+                      {issue.code}：{issue.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <label className="block space-y-1">
+                <span className="font-medium text-slate-700">用例标题</span>
+                <input
+                  required
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                />
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700">验收项 ID</span>
+                  <input
+                    value={editAcceptanceId}
+                    onChange={(e) => setEditAcceptanceId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700">平台</span>
+                  <select
+                    value={editPlatform}
+                    onChange={(e) => setEditPlatform(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="web">web</option>
+                    <option value="android">android</option>
+                    <option value="ios">ios</option>
+                    <option value="harmony">harmony</option>
+                    <option value="desktop_macos">desktop_macos</option>
+                    <option value="desktop_windows">desktop_windows</option>
+                  </select>
+                </label>
+              </div>
+              <label className="block space-y-1">
+                <span className="font-medium text-slate-700">模块路径</span>
+                <input
+                  value={editModulePath}
+                  onChange={(e) => setEditModulePath(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-slate-700">前置条件</span>
+                <textarea
+                  value={editPreconditions}
+                  onChange={(e) => setEditPreconditions(e.target.value)}
+                  rows={2}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-slate-700">步骤与断言（JSON）</span>
+                <textarea
+                  value={editStepsText}
+                  onChange={(e) => setEditStepsText(e.target.value)}
+                  rows={10}
+                  spellCheck={false}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs leading-relaxed"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-slate-700">修改原因（可选）</span>
+                <input
+                  value={editReason}
+                  onChange={(e) => setEditReason(e.target.value)}
+                  placeholder="例如：补充边界断言 / 修正验收项映射"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                />
+              </label>
+              {editingCase.base_record_id && (
+                <p className="text-[11px] text-slate-500">
+                  该用例已绑定飞书多维表格记录；保存后会生成新修订并登记出站同步。
+                </p>
+              )}
+            </div>
+            <div className="px-6 py-4 border-t border-slate-100 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingCase(null)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit}
+                className="rounded-lg bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {savingEdit ? "正在保存…" : "保存修订"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 用例修订历史抽屉 */}
+      {revisionCase && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex justify-end"
+          onClick={() => setRevisionCase(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="用例修订历史"
+            className="w-full max-w-xl bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-blue-600">用例修订历史</div>
+                <h3 className="text-base font-semibold text-slate-900 mt-0.5">
+                  {revisionCase.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRevisionCase(null)}
+                aria-label="关闭用例修订历史"
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-6 space-y-3 text-xs">
+              {loadingRevisions ? (
+                <div className="text-slate-500">正在读取修订历史…</div>
+              ) : caseRevisions.length === 0 ? (
+                <div className="text-slate-500">暂无修订记录。</div>
+              ) : (
+                caseRevisions.map((rev) => (
+                  <div
+                    key={rev.revision}
+                    className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-slate-800">
+                          rev {rev.revision}
+                        </span>
+                        <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] text-blue-700">
+                          {revisionSourceLabels[rev.source] ?? rev.source}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-500">
+                        {formatDateTime(rev.created_at)}
+                      </span>
+                    </div>
+                    <div className="font-medium text-slate-900">{rev.title}</div>
+                    {rev.change_reason && (
+                      <div className="text-[11px] text-slate-600">原因：{rev.change_reason}</div>
+                    )}
+                    <div className="text-[11px] text-slate-500">
+                      {rev.acceptance_id ? `验收项 ${rev.acceptance_id} · ` : ""}
+                      平台 {rev.platform}
+                    </div>
+                    <pre className="mt-1 max-h-40 overflow-auto rounded bg-white border border-slate-200 p-2 text-[10px] text-slate-700 whitespace-pre-wrap break-all">
+                      {JSON.stringify(rev.steps_spec, null, 2)}
+                    </pre>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 对话式用例修改 Agent 抽屉 */}
+      {caseEditOpen && activePrd && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex justify-end"
+          onClick={() => setCaseEditOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="对话修改测试用例"
+            className="w-full max-w-2xl bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-blue-600">对话修改测试用例（提案制）</div>
+                <h3 className="text-base font-semibold text-slate-900 mt-0.5">{activePrd.title}</h3>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  作用范围：
+                  {selectedCaseIds.length > 0
+                    ? `已选用例 ${selectedCaseIds.length} 条`
+                    : `当前需求全部用例 ${activePrd.cases.filter((c) => !c.archived).length} 条`}
+                  。Agent 只生成提案，确认后才会写入用例并同步飞书。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCaseEditOpen(false)}
+                aria-label="关闭对话修改测试用例"
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+              {!caseEditSession && (
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700">用例修改 Agent</span>
+                  <select
+                    value={caseEditAgentId}
+                    onChange={(e) => setCaseEditAgentId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                        {a.category === "case_edit" ? "（用例修改）" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {caseEditError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700"
+                >
+                  {caseEditError}
+                </div>
+              )}
+
+              {caseEditSession ? (
+                <div className="space-y-3">
+                  {caseEditSession.messages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`rounded-lg px-3 py-2 whitespace-pre-wrap ${
+                        msg.role === "user"
+                          ? "bg-blue-50 border border-blue-100 text-blue-900 ml-8"
+                          : "bg-slate-50 border border-slate-200 text-slate-800 mr-8"
+                      }`}
+                    >
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-0.5">
+                        {msg.role === "user" ? "我" : "Agent"}
+                      </div>
+                      {msg.content}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-4 text-slate-500">
+                  输入修改指令开始对话，例如：
+                  <span className="font-mono text-slate-700">
+                    {" "}新标题：登录失败提示校验；断言：visible_text:账号或密码错误
+                  </span>
+                </div>
+              )}
+
+              {caseEditSession?.proposal && (
+                <div className="space-y-3 rounded-xl border border-slate-200 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900">变更提案</div>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] ${badgeClass(
+                        caseEditSession.proposal.status === "applied"
+                          ? "emerald"
+                          : caseEditSession.proposal.status === "rejected"
+                            ? "rose"
+                            : "amber",
+                      )}`}
+                    >
+                      {caseEditSession.proposal.status === "applied"
+                        ? "已应用"
+                        : caseEditSession.proposal.status === "rejected"
+                          ? "已拒绝"
+                          : caseEditSession.proposal.status === "superseded"
+                            ? "已被新提案替代"
+                            : "待确认"}
+                    </span>
+                  </div>
+                  <p className="text-slate-600">{caseEditSession.proposal.summary}</p>
+                  {caseEditSession.proposal.items.length === 0 ? (
+                    <div className="text-slate-500">没有可应用的修改项。</div>
+                  ) : (
+                    <div className="space-y-2">
+                      {caseEditSession.proposal.items.map((item: ProposalItem) => {
+                        const actionable =
+                          caseEditSession.proposal?.status === "pending" ||
+                          caseEditSession.proposal?.status === "partially_applied";
+                        return (
+                          <div
+                            key={item.item_id}
+                            className={`rounded-lg border p-3 space-y-1.5 ${
+                              item.stale ? "border-amber-300 bg-amber-50/50" : "border-slate-200"
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="inline-flex items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  disabled={!actionable || item.stale}
+                                  checked={Boolean(caseEditSelectedItems[item.item_id])}
+                                  onChange={(e) =>
+                                    setCaseEditSelectedItems((prev) => ({
+                                      ...prev,
+                                      [item.item_id]: e.target.checked,
+                                    }))
+                                  }
+                                />
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-700">
+                                  {proposalActionLabels[item.action] ?? item.action}
+                                </span>
+                                <span className="font-medium text-slate-900">
+                                  {item.case_title ?? item.case_id ?? "新建用例"}
+                                </span>
+                              </label>
+                              <div className="flex items-center gap-1.5">
+                                {item.stale && (
+                                  <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] text-amber-800">
+                                    版本已变化（{item.base_revision} → {item.current_revision ?? "—"}）
+                                  </span>
+                                )}
+                                {item.base_revision !== null && (
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    基线 rev {item.base_revision}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            {item.change_reason && (
+                              <div className="text-[11px] text-slate-500">
+                                原因：{item.change_reason}
+                              </div>
+                            )}
+                            <div className="space-y-1">
+                              {item.changed_fields.map((field) => (
+                                <div
+                                  key={field}
+                                  className="rounded border border-slate-100 bg-slate-50 p-2"
+                                >
+                                  <div className="font-mono text-[10px] text-slate-500 mb-1">
+                                    {field}
+                                  </div>
+                                  <div className="grid grid-cols-1 gap-1">
+                                    <div className="text-rose-700 whitespace-pre-wrap break-all">
+                                      原：{formatProposalFieldValue(snapshotField(item.before, field))}
+                                    </div>
+                                    <div className="text-emerald-700 whitespace-pre-wrap break-all">
+                                      新：{formatProposalFieldValue(snapshotField(item.after, field))}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {(caseEditSession.proposal.status === "pending" ||
+                    caseEditSession.proposal.status === "partially_applied") && (
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={caseEditApplying}
+                        onClick={() => void handleRejectProposal()}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        拒绝提案
+                      </button>
+                      <button
+                        type="button"
+                        disabled={caseEditApplying}
+                        onClick={() => void handleApplyProposal()}
+                        className="rounded-lg bg-blue-600 px-4 py-1.5 font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        {caseEditApplying ? "应用中…" : "应用所选修改"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={handleSendCaseEdit} className="px-6 py-4 border-t border-slate-100 space-y-2">
+              <textarea
+                value={caseEditInput}
+                onChange={(e) => setCaseEditInput(e.target.value)}
+                rows={3}
+                placeholder="描述要修改的用例与内容，例如：把选中的登录用例标题改为…，断言改为 visible_text:…"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={caseEditSending || !caseEditInput.trim()}
+                  className="rounded-lg bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {caseEditSending ? "Agent 生成提案中…" : "发送"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 飞书同步冲突三方合并抽屉 */}
+      {conflictDetail && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex justify-end"
+          onClick={() => setConflictDetail(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="飞书同步冲突三方合并"
+            className="w-full max-w-3xl bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-purple-600">飞书同步冲突三方合并</div>
+                <h3 className="text-base font-semibold text-slate-900 mt-0.5">
+                  {conflictDetail.operation_key}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConflictDetail(null)}
+                aria-label="关闭飞书同步冲突三方合并"
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                {(
+                  [
+                    ["上次同步基线", conflictDetail.base],
+                    ["本地当前", conflictDetail.local],
+                    ["飞书远端", conflictDetail.remote],
+                  ] as const
+                ).map(([label, side]) => (
+                  <div key={label} className="rounded-lg border border-slate-200 p-3 space-y-2">
+                    <div className="font-semibold text-slate-800">
+                      {label}
+                      {side?.revision ? `（rev ${side.revision}）` : ""}
+                    </div>
+                    {side ? (
+                      <>
+                        <div className="rounded bg-slate-50 border border-slate-100 p-2 font-medium text-slate-900 break-all">
+                          {side.title}
+                        </div>
+                        <pre className="max-h-48 overflow-auto rounded bg-slate-50 border border-slate-100 p-2 text-[10px] text-slate-700 whitespace-pre-wrap break-all">
+                          {JSON.stringify(side.steps_spec, null, 2)}
+                        </pre>
+                      </>
+                    ) : (
+                      <div className="text-slate-400">无基线修订</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+                <div className="font-semibold text-slate-800">合并结果（将保存为新修订并写回飞书）</div>
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700">用例标题</span>
+                  <input
+                    value={mergedTitle}
+                    onChange={(e) => setMergedTitle(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="font-medium text-slate-700">步骤与断言（JSON）</span>
+                  <textarea
+                    value={mergedStepsText}
+                    onChange={(e) => setMergedStepsText(e.target.value)}
+                    rows={10}
+                    spellCheck={false}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs leading-relaxed"
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="px-6 py-4 border-t border-slate-100 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConflictDetail(null)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleResolveConflict(conflictDetail.operation_key, "use_local");
+                  setConflictDetail(null);
+                }}
+                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-sm text-amber-800 hover:bg-amber-100"
+              >
+                采用本地
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleResolveConflict(conflictDetail.operation_key, "use_remote");
+                  setConflictDetail(null);
+                }}
+                className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-100"
+              >
+                采用远端
+              </button>
+              <button
+                type="button"
+                disabled={mergingConflict || !mergedTitle.trim()}
+                onClick={() => void handleResolveMergedConflict()}
+                className="rounded-lg bg-purple-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+              >
+                {mergingConflict ? "保存中…" : "保存合并结果"}
+              </button>
             </div>
           </div>
         </div>
