@@ -1,25 +1,24 @@
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
-use shared_protocol::AuthorizedCodeWorkspace;
+use anyhow::{anyhow, bail, Result};
+use shared_protocol::{AuthorizedCodeWorkspace, WorkbenchStoragePaths};
 
-/// 本地代码目录授权与安全边界校验（04 专册 §3.5）：
-/// - `canonicalize()` 消除软链逃逸；
+/// 本地代码目录授权与安全边界校验：
+/// - 仅允许选择 `~/ai-workbench/workspace` 下的子目录（经 canonicalize 彻底阻断软链与 `..` 逃逸）；
 /// - 校验隔离模式仅允许 `git_worktree | snapshot | read_only`；
-/// - 统计 `.aiignore` 规则条目，防止密钥文件暴露给后续本地工具。
+/// - 统计 `.aiignore` 规则条目，防止敏感文件暴露。
 pub fn validate_and_register_workspace(
+    storage: &WorkbenchStoragePaths,
     raw_path: &Path,
     isolation_mode: &str,
 ) -> Result<AuthorizedCodeWorkspace> {
     if !matches!(isolation_mode, "git_worktree" | "snapshot" | "read_only") {
-        bail!("unsupported isolation_mode '{isolation_mode}'");
+        bail!("不支持的隔离模式 '{isolation_mode}'");
     }
-    let canonical = std::fs::canonicalize(raw_path)
-        .with_context(|| format!("workspace path does not exist: {}", raw_path.display()))?;
-    if !canonical.is_dir() {
-        bail!("authorized workspace path must be a directory");
-    }
+    let canonical = storage
+        .validate_authorized_workspace_dir(raw_path)
+        .map_err(|msg| anyhow!("{msg}"))?;
 
     let git_branch = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -41,7 +40,7 @@ pub fn validate_and_register_workspace(
         });
 
     if isolation_mode == "git_worktree" && git_branch.is_none() {
-        bail!("git_worktree isolation requires a valid git repository");
+        bail!("git_worktree 隔离模式要求目标目录是一个有效的 Git 仓库");
     }
 
     let aiignore_path = canonical.join(".aiignore");
@@ -67,19 +66,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_invalid_isolation_mode_and_nonexistent_path() {
-        assert!(validate_and_register_workspace(Path::new("/tmp"), "direct_write").is_err());
-        assert!(
-            validate_and_register_workspace(Path::new("/nonexistent/path/xyz"), "read_only")
-                .is_err()
-        );
-    }
+    fn rejects_paths_outside_workbench_workspace_and_invalid_modes() {
+        let base = std::env::temp_dir().join(format!("aiw_ws_test_{}", ulid::Ulid::generate()));
+        let outside =
+            std::env::temp_dir().join(format!("aiw_ws_outside_{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&outside).unwrap();
 
-    #[test]
-    fn validates_read_only_directory() {
-        let dir = std::env::temp_dir();
-        let res = validate_and_register_workspace(&dir, "read_only").expect("temp dir valid");
+        let storage = WorkbenchStoragePaths::from_root(base.clone()).unwrap();
+        let inside = storage.workspace_dir().join("demo-app");
+        std::fs::create_dir_all(&inside).unwrap();
+
+        // 合法子目录 + read_only 放行
+        let res = validate_and_register_workspace(&storage, &inside, "read_only")
+            .expect("dir inside workspace should be allowed");
         assert_eq!(res.isolation_mode, "read_only");
-        assert!(!res.workspace_path.is_empty());
+        assert!(Path::new(&res.workspace_path).starts_with(storage.workspace_dir()));
+
+        // 非法模式拒绝
+        assert!(validate_and_register_workspace(&storage, &inside, "direct_write").is_err());
+
+        // 外部目录与受保护的 data/ 目录必须拒绝
+        assert!(validate_and_register_workspace(&storage, &outside, "read_only").is_err());
+        assert!(
+            validate_and_register_workspace(&storage, &storage.data_dir(), "read_only").is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

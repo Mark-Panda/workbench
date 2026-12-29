@@ -1,4 +1,4 @@
-import type { CodingCliKind, RunStatus } from "./types";
+import type { CodingCliKind } from "./types";
 
 export const codingCliNames: Record<CodingCliKind, string> = {
   claude_code: "Claude Code",
@@ -7,97 +7,101 @@ export const codingCliNames: Record<CodingCliKind, string> = {
   open_code: "OpenCode",
 };
 
-export function formatRunStatus(status: RunStatus): {
+export const agentCategoryLabels: Record<string, string> = {
+  prd: "需求拆分",
+  test: "自动化测试",
+  device: "设备管理",
+  dev: "代码研发",
+  ops: "运维诊断",
+  general: "通用助手",
+};
+
+export const providerLabels: Record<string, string> = {
+  openai_compatible: "OpenAI 兼容",
+  deepseek: "DeepSeek",
+  anthropic: "Anthropic (Claude)",
+  gemini: "Google Gemini",
+  ollama: "本地 Ollama",
+  openrouter: "OpenRouter",
+};
+
+export const modelCapabilityLabels: Record<string, string> = {
+  chat: "对话",
+  vision: "视觉",
+  realtime: "实时多模态",
+  code: "代码",
+  embedding: "向量",
+};
+
+export function formatExecutionMode(mode: string): {
+  label: string;
+  shortLabel: string;
+  tone: "blue" | "emerald" | "neutral";
+} {
+  if (mode === "realtime_stream") {
+    return {
+      label: "Skydive 混合实时流 + 控件树",
+      shortLabel: "Skydive 实时流",
+      tone: "blue",
+    };
+  }
+  if (mode === "web_playwright") {
+    return {
+      label: "Playwright Web 回归",
+      shortLabel: "Playwright",
+      tone: "emerald",
+    };
+  }
+  return {
+    label: "屏幕截图 + 原生控件树",
+    shortLabel: "屏幕截图",
+    tone: "neutral",
+  };
+}
+
+export const platformLabels: Record<string, string> = {
+  web: "Web 浏览器",
+  android: "Android 真机",
+  harmony: "HarmonyOS 真机",
+  ios: "iOS 真机",
+  desktop_macos: "macOS 宿主机",
+  desktop_windows: "Windows 宿主机",
+  desktop_linux: "Linux 宿主机",
+};
+
+export function formatRunStatus(status: string): {
   label: string;
   tone: "neutral" | "blue" | "emerald" | "amber" | "rose";
 } {
   switch (status) {
-    case "queued":
-      return { label: "排队中", tone: "neutral" };
     case "running":
       return { label: "执行中", tone: "blue" };
-    case "pausing":
-      return { label: "正在暂停", tone: "amber" };
-    case "paused_manual":
-      return { label: "已暂停", tone: "amber" };
-    case "paused_waiting_device":
-      return { label: "等待设备", tone: "amber" };
-    case "paused_waiting_model":
-      return { label: "等待模型", tone: "amber" };
-    case "waiting_user":
-      return { label: "等待确认", tone: "amber" };
-    case "waiting_reconcile":
-      return { label: "结果待核对", tone: "amber" };
-    case "stopping":
-      return { label: "正在停止", tone: "amber" };
-    case "completed":
-      return { label: "已完成", tone: "emerald" };
+    case "passed":
+      return { label: "通过", tone: "emerald" };
     case "failed":
-      return { label: "执行失败", tone: "rose" };
+      return { label: "未通过", tone: "rose" };
     case "cancelled":
-      return { label: "已取消", tone: "neutral" };
-    case "timed_out":
-      return { label: "已超时", tone: "rose" };
-  }
-}
-
-export function formatReasonCode(reason?: string): string | null {
-  if (!reason) {
-    return null;
-  }
-  switch (reason) {
-    case "cancel_requested":
-      return "已按人工请求取消";
-    case "deadline_exceeded":
-      return "已达端到端总截止时间";
-    case "queue_timeout":
-      return "排队等待超时";
-    case "device_wait_timeout":
-      return "等待执行资源超时";
-    case "budget_exhausted":
-      return "已达任务预算上限";
-    case "authorization_revoked":
-      return "运行授权已撤销";
-    case "execution_failed":
-      return "执行过程发生明确失败";
+      return { label: "已取消", tone: "amber" };
+    case "circuit_broken":
+      return { label: "防循环熔断", tone: "rose" };
     default:
-      return reason;
+      return { label: status || "未知", tone: "neutral" };
   }
 }
 
-export function formatSyncState(state: string): {
+export function formatFeishuConnState(state: string): {
   label: string;
-  tone: "neutral" | "emerald" | "amber" | "rose";
+  tone: "neutral" | "blue" | "emerald" | "amber" | "rose";
 } {
   switch (state) {
-    case "succeeded":
-      return { label: "已同步", tone: "emerald" };
-    case "unknown":
-      return { label: "结果待核对", tone: "amber" };
-    case "retryable":
-      return { label: "待重试", tone: "amber" };
-    case "conflict":
-      return { label: "存在冲突", tone: "rose" };
-    case "failed":
-      return { label: "同步失败", tone: "rose" };
+    case "connected":
+      return { label: "长连接在线", tone: "emerald" };
+    case "connecting":
+      return { label: "连接中...", tone: "blue" };
+    case "error":
+      return { label: "连接异常", tone: "rose" };
     default:
-      return { label: "处理中", tone: "neutral" };
-  }
-}
-
-export function formatGateStatus(status: string): {
-  label: string;
-  tone: "neutral" | "emerald" | "amber" | "rose";
-} {
-  switch (status) {
-    case "passed":
-      return { label: "门禁通过", tone: "emerald" };
-    case "blocked":
-      return { label: "已阻断", tone: "rose" };
-    case "waived":
-      return { label: "已豁免", tone: "amber" };
-    default:
-      return { label: "待评估", tone: "neutral" };
+      return { label: "未连接", tone: "neutral" };
   }
 }
 
@@ -133,4 +137,14 @@ export function badgeClass(tone: "neutral" | "blue" | "emerald" | "amber" | "ros
     default:
       return "bg-slate-100 text-slate-700 border-slate-200";
   }
+}
+
+export function formatError(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim()) {
+    return err;
+  }
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  return fallback;
 }

@@ -8,8 +8,10 @@ use base64::Engine;
 use shared_protocol::{DevicePrivacyHygienePolicy, EdgeToCloudPacket, ViewportControlAction};
 use tracing::{debug, warn};
 
-use crate::discovery::{find_adb_binary, find_hdc_binary, parse_adb_devices_output};
-use crate::tunnel_client::{DeterministicEdgeExecutor, EdgeDeviceExecutor};
+use crate::discovery::{
+    find_adb_binary, find_hdc_binary, parse_adb_devices_output, parse_hdc_targets_verbose_output,
+};
+use crate::executor::{DeterministicEdgeExecutor, EdgeDeviceExecutor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhysicalTarget {
@@ -144,25 +146,141 @@ impl HardwareDeviceExecutor {
             if let Some(parent) = hdc_bin.parent() {
                 cmd.env("DYLD_LIBRARY_PATH", parent);
             }
-            if let Ok(out) = cmd.args(["list", "targets"]).output() {
+            if let Ok(out) = cmd.args(["list", "targets", "-v"]).output() {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
-                    for line in text.lines().map(str::trim) {
-                        if !line.is_empty()
-                            && !line.eq_ignore_ascii_case("[Empty]")
-                            && !line.starts_with('[')
-                        {
-                            if let Some(serial) = line.split_whitespace().next() {
-                                return Some(PhysicalTarget::Hdc {
-                                    serial: serial.to_string(),
-                                });
-                            }
-                        }
+                    if let Some((serial, _, _)) = parse_hdc_targets_verbose_output(&text)
+                        .into_iter()
+                        .find(|(_, _, state)| state.eq_ignore_ascii_case("connected"))
+                    {
+                        return Some(PhysicalTarget::Hdc { serial });
                     }
                 }
             }
         }
         None
+    }
+
+    pub fn query_hdc_screen_size(&self, hdc_bin: &PathBuf, serial: &str) -> (u32, u32) {
+        if let Ok(cache) = self.screen_sizes.lock() {
+            if let Some(&sz) = cache.get(serial) {
+                return sz;
+            }
+        }
+        let mut cmd = Command::new(hdc_bin);
+        if let Some(parent) = hdc_bin.parent() {
+            cmd.env("DYLD_LIBRARY_PATH", parent);
+        }
+        let parsed = cmd
+            .args([
+                "-t",
+                serial,
+                "shell",
+                "hidumper -s RenderService -a screen",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_hdc_render_screen_size(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or((1216, 2688));
+        if let Ok(mut cache) = self.screen_sizes.lock() {
+            cache.insert(serial.to_string(), parsed);
+        }
+        parsed
+    }
+
+    pub fn query_hdc_telemetry(&self, serial: &str) -> (Option<f32>, Option<u8>) {
+        let Some(hdc_bin) = find_hdc_binary() else {
+            return (None, None);
+        };
+        let mut cmd = Command::new(&hdc_bin);
+        if let Some(parent) = hdc_bin.parent() {
+            cmd.env("DYLD_LIBRARY_PATH", parent);
+        }
+        let Ok(out) = cmd
+            .args(["-t", serial, "shell", "hidumper -s BatteryService -a -i"])
+            .output()
+        else {
+            return (None, None);
+        };
+        if !out.status.success() {
+            return (None, None);
+        }
+        parse_hdc_battery_info(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// 枚举移动真机上已安装的应用包名（优先将第三方应用排在前面，便于快速定位如 `com.yangcong345.math`）。
+    pub fn list_installed_apps(&self, device_id: &str) -> Vec<String> {
+        match self.resolve_physical_target(device_id) {
+            Some(PhysicalTarget::Hdc { serial }) => {
+                let Some(hdc_bin) = find_hdc_binary() else {
+                    return Vec::new();
+                };
+                let mut cmd = Command::new(&hdc_bin);
+                if let Some(parent) = hdc_bin.parent() {
+                    cmd.env("DYLD_LIBRARY_PATH", parent);
+                }
+                let Ok(out) = cmd.args(["-t", &serial, "shell", "bm dump -a"]).output() else {
+                    return Vec::new();
+                };
+                if !out.status.success() {
+                    return Vec::new();
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut third_party = Vec::new();
+                let mut system_apps = Vec::new();
+                for line in text.lines().map(str::trim) {
+                    if line.is_empty()
+                        || line.contains(':')
+                        || line.contains(' ')
+                        || !line.contains('.')
+                    {
+                        continue;
+                    }
+                    if is_valid_bundle_ident(line) {
+                        if line.starts_with("com.huawei.")
+                            || line.starts_with("com.ohos.")
+                            || line.starts_with("ohos.")
+                        {
+                            system_apps.push(line.to_string());
+                        } else {
+                            third_party.push(line.to_string());
+                        }
+                    }
+                }
+                third_party.sort();
+                third_party.dedup();
+                system_apps.sort();
+                system_apps.dedup();
+                third_party.extend(system_apps);
+                third_party
+            }
+            Some(PhysicalTarget::Adb { serial }) => {
+                let Some(adb_bin) = find_adb_binary() else {
+                    return Vec::new();
+                };
+                let Ok(out) = Command::new(&adb_bin)
+                    .args(["-s", &serial, "shell", "pm", "list", "packages", "-3"])
+                    .output()
+                else {
+                    return Vec::new();
+                };
+                if !out.status.success() {
+                    return Vec::new();
+                }
+                let mut pkgs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("package:"))
+                    .map(str::trim)
+                    .filter(|s| is_valid_bundle_ident(s))
+                    .map(str::to_string)
+                    .collect();
+                pkgs.sort();
+                pkgs.dedup();
+                pkgs
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub fn query_adb_screen_size(&self, adb_bin: &PathBuf, serial: &str) -> (u32, u32) {
@@ -393,6 +511,49 @@ impl HardwareDeviceExecutor {
                     _ => (false, "[ADB 真机] 打开目标链接失败".to_string(), false),
                 }
             }
+            ViewportControlAction::LaunchApp {
+                bundle_name,
+                ability_name,
+            } => {
+                let pkg = bundle_name.trim();
+                if !is_valid_bundle_ident(pkg) {
+                    return (
+                        false,
+                        format!("[ADB 真机] 非法应用包名：{pkg}"),
+                        false,
+                    );
+                }
+                let res = if let Some(ab) = ability_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_valid_bundle_ident(s))
+                {
+                    let component = format!("{pkg}/{ab}");
+                    Command::new(adb_bin)
+                        .args(["-s", serial, "shell", "am", "start", "-n", &component])
+                        .output()
+                } else {
+                    Command::new(adb_bin)
+                        .args([
+                            "-s",
+                            serial,
+                            "shell",
+                            "monkey",
+                            "-p",
+                            pkg,
+                            "-c",
+                            "android.intent.category.LAUNCHER",
+                            "1",
+                        ])
+                        .output()
+                };
+                match res {
+                    Ok(o) if o.status.success() => {
+                        (true, format!("[ADB 真机] 已启动应用 {pkg}"), false)
+                    }
+                    _ => (false, format!("[ADB 真机] 启动应用 {pkg} 失败"), false),
+                }
+            }
             ViewportControlAction::ResumeAi { .. } => {
                 (true, "[ADB 真机] 已恢复自动化执行".to_string(), false)
             }
@@ -412,12 +573,7 @@ impl HardwareDeviceExecutor {
             }
             cmd.arg("-t").arg(serial).args(args).output()
         };
-        let (w, h) = self
-            .screen_sizes
-            .lock()
-            .ok()
-            .and_then(|c| c.get(serial).copied())
-            .unwrap_or((1216u32, 2688u32));
+        let (w, h) = self.query_hdc_screen_size(hdc_bin, serial);
         match command {
             ViewportControlAction::ManualPointer {
                 kind,
@@ -438,7 +594,9 @@ impl HardwareDeviceExecutor {
                         ((to_y.unwrap_or(*from_y).clamp(0.0, 1.0)) * (h as f32)).round() as u32;
                     let x2s = x2.to_string();
                     let y2s = y2.to_string();
-                    match run_hdc(&["shell", "uitest", "uiInput", "swipe", &x1s, &y1s, &x2s, &y2s, "800"]) {
+                    match run_hdc(&[
+                        "shell", "uitest", "uiInput", "swipe", &x1s, &y1s, &x2s, &y2s, "800",
+                    ]) {
                         Ok(o) if o.status.success() => (
                             true,
                             format!("[HDC 鸿蒙真机] 已滑动 ({x1},{y1}) -> ({x2},{y2})"),
@@ -448,16 +606,32 @@ impl HardwareDeviceExecutor {
                     }
                 } else {
                     match run_hdc(&["shell", "uitest", "uiInput", "click", &x1s, &y1s]) {
-                        Ok(o) if o.status.success() => {
-                            (true, format!("[HDC 鸿蒙真机] 已点击真实像素 ({x1}, {y1})"), false)
-                        }
+                        Ok(o) if o.status.success() => (
+                            true,
+                            format!("[HDC 鸿蒙真机] 已点击真实像素 ({x1}, {y1})"),
+                            false,
+                        ),
                         _ => (false, "[HDC 鸿蒙真机] 点击执行失败".to_string(), false),
                     }
                 }
             }
-            ViewportControlAction::ManualInputText { text, submit, .. } => {
-                let res = run_hdc(&["shell", "uitest", "uiInput", "text", text]);
+            ViewportControlAction::ManualInputText {
+                text,
+                submit,
+                clear_first,
+            } => {
+                if *clear_first {
+                    let _ = run_hdc(&[
+                        "shell",
+                        "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do uitest uiInput keyEvent 2055; done",
+                    ]);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                let quoted = shell_single_quote(text);
+                let shell_cmd = format!("uitest uiInput text {quoted}");
+                let res = run_hdc(&["shell", &shell_cmd]);
                 if *submit {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
                     let _ = run_hdc(&["shell", "uitest", "uiInput", "keyEvent", "2054"]);
                 }
                 match res {
@@ -486,6 +660,93 @@ impl HardwareDeviceExecutor {
                     _ => (false, format!("[HDC 鸿蒙真机] 按键 {k} 执行失败"), false),
                 }
             }
+            ViewportControlAction::NavigateUrl { url, .. } => {
+                let clean = url.trim();
+                if !(clean.starts_with("http://") || clean.starts_with("https://"))
+                    || clean.len() > 2048
+                    || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return (
+                        false,
+                        "[HDC 鸿蒙真机] 非法或不受支持的 URL 协议（仅允许 http/https）".to_string(),
+                        false,
+                    );
+                }
+                let quoted = shell_single_quote(clean);
+                let shell_cmd = format!("aa start -A ohos.want.action.viewData -U {quoted}");
+                match run_hdc(&["shell", &shell_cmd]) {
+                    Ok(o)
+                        if o.status.success()
+                            && !String::from_utf8_lossy(&o.stdout)
+                                .to_ascii_lowercase()
+                                .contains("error:") =>
+                    {
+                        (true, format!("[HDC 鸿蒙真机] 已拉起浏览器打开 {clean}"), false)
+                    }
+                    Ok(o) => (
+                        false,
+                        format!(
+                            "[HDC 鸿蒙真机] 打开链接失败：{}",
+                            String::from_utf8_lossy(&o.stdout).trim()
+                        ),
+                        false,
+                    ),
+                    Err(_) => (false, "[HDC 鸿蒙真机] 打开目标链接失败".to_string(), false),
+                }
+            }
+            ViewportControlAction::LaunchApp {
+                bundle_name,
+                ability_name,
+            } => {
+                let pkg = bundle_name.trim();
+                if !is_valid_bundle_ident(pkg) {
+                    return (
+                        false,
+                        format!("[HDC 鸿蒙真机] 非法应用包名：{pkg}"),
+                        false,
+                    );
+                }
+                let ability = ability_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_valid_bundle_ident(s))
+                    .map(str::to_string)
+                    .or_else(|| resolve_hdc_main_ability(hdc_bin, serial, pkg))
+                    .unwrap_or_else(|| "EntryAbility".to_string());
+
+                let shell_cmd = format!("aa start -a {ability} -b {pkg}");
+                match run_hdc(&["shell", &shell_cmd]) {
+                    Ok(o) => {
+                        let out_txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        let err_txt = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        let combined = format!("{out_txt} {err_txt}").to_ascii_lowercase();
+                        if o.status.success()
+                            && !combined.contains("error:")
+                            && !combined.contains("fail")
+                        {
+                            (
+                                true,
+                                format!("[HDC 鸿蒙真机] 已启动应用 {pkg} ({ability})"),
+                                false,
+                            )
+                        } else {
+                            (
+                                false,
+                                format!(
+                                    "[HDC 鸿蒙真机] 启动应用 {pkg} ({ability}) 失败：{}",
+                                    if !out_txt.is_empty() { out_txt } else { err_txt }
+                                ),
+                                false,
+                            )
+                        }
+                    }
+                    Err(e) => (
+                        false,
+                        format!("[HDC 鸿蒙真机] 调用 hdc 启动应用失败：{e}"),
+                        false,
+                    ),
+                }
+            }
             ViewportControlAction::InterruptAi { reason } => (
                 true,
                 format!("[HDC 鸿蒙真机] 已打断自动化接管（{reason}）"),
@@ -494,7 +755,14 @@ impl HardwareDeviceExecutor {
             ViewportControlAction::ResumeAi { .. } => {
                 (true, "[HDC 鸿蒙真机] 已恢复自动化执行".to_string(), false)
             }
-            _ => (true, "[HDC 鸿蒙真机] 已受理控制指令".to_string(), false),
+            ViewportControlAction::SyncClipboard { text } => (
+                true,
+                format!(
+                    "[HDC 鸿蒙真机] 已受理剪贴板文本（{} 字符，鸿蒙暂不支持直接写系统剪贴板）",
+                    text.chars().count()
+                ),
+                false,
+            ),
         }
     }
 }
@@ -581,6 +849,40 @@ impl EdgeDeviceExecutor for HardwareDeviceExecutor {
                 return (
                     true,
                     format!("adb_hygiene_ok:[{}];reason={reason}", done.join(",")),
+                );
+            }
+        }
+        if let Some(PhysicalTarget::Hdc { serial }) = self.resolve_physical_target(device_id) {
+            if let Some(hdc_bin) = find_hdc_binary() {
+                let mut done = Vec::new();
+                let run_hdc = |shell_cmd: &str| {
+                    let mut cmd = Command::new(&hdc_bin);
+                    if let Some(parent) = hdc_bin.parent() {
+                        cmd.env("DYLD_LIBRARY_PATH", parent);
+                    }
+                    cmd.args(["-t", &serial, "shell", shell_cmd]).output()
+                };
+                if policy.force_stop_app_on_release {
+                    for pkg in &policy.allowed_bundle_ids {
+                        let p = pkg.trim();
+                        if is_valid_bundle_ident(p) {
+                            let _ = run_hdc(&format!("aa force-stop {p}"));
+                        }
+                    }
+                    done.push("hdc_apps_force_stopped");
+                }
+                if policy.clear_app_data_on_release {
+                    for pkg in &policy.allowed_bundle_ids {
+                        let p = pkg.trim();
+                        if is_valid_bundle_ident(p) {
+                            let _ = run_hdc(&format!("bm clean -n {p} -d"));
+                        }
+                    }
+                    done.push("hdc_app_data_cleared");
+                }
+                return (
+                    true,
+                    format!("hdc_hygiene_ok:[{}];reason={reason}", done.join(",")),
                 );
             }
         }
@@ -700,6 +1002,16 @@ impl EdgeDeviceExecutor for HardwareDeviceExecutor {
                 battery_pct,
             };
         }
+        if let Some(PhysicalTarget::Hdc { serial }) = self.resolve_physical_target(device_id) {
+            let (temp_c, battery_pct) = self.query_hdc_telemetry(&serial);
+            return EdgeToCloudPacket::TelemetryTick {
+                device_id: device_id.to_string(),
+                cpu_pct: 0.0,
+                mem_mb: 0,
+                temp_c,
+                battery_pct,
+            };
+        }
         self.fallback.read_telemetry(device_id)
     }
 }
@@ -708,7 +1020,7 @@ impl EdgeDeviceExecutor for HardwareDeviceExecutor {
 pub fn capture_hdc_jpeg(hdc_bin: &std::path::Path, serial: &str) -> Option<(Vec<u8>, u32, u32)> {
     let uid = ulid::Ulid::generate();
     let remote = format!("/data/local/tmp/wb_snap_{uid}.jpeg");
-    let local = std::env::temp_dir().join(format!("wb_hdc_snap_{uid}.jpeg"));
+    let local = crate::runtime::workbench_tmp_dir().join(format!("wb_hdc_snap_{uid}.jpeg"));
     let run_hdc = |args: &[&str]| {
         let mut cmd = Command::new(hdc_bin);
         if let Some(parent) = hdc_bin.parent() {
@@ -833,6 +1145,91 @@ fn escape_adb_input_text(raw: &str) -> String {
     out
 }
 
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn is_valid_bundle_ident(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 160
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '$'))
+}
+
+/// 解析 `hdc shell hidumper -s RenderService -a screen` 中的真实渲染分辨率（例如 `render resolution=1216x2688`）。
+pub fn parse_hdc_render_screen_size(raw: &str) -> Option<(u32, u32)> {
+    for needle in ["render resolution=", "physical resolution=", "activeMode: "] {
+        if let Some(idx) = raw.find(needle) {
+            let rest = &raw[idx + needle.len()..];
+            let token = rest
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if let Some((w_str, h_str)) = token.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 解析 `hdc shell hidumper -s BatteryService -a -i` 中的电量与温度（0.1℃ 单位）。
+pub fn parse_hdc_battery_info(raw: &str) -> (Option<f32>, Option<u8>) {
+    let mut temp_c = None;
+    let mut capacity = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("capacity:") {
+            capacity = v.trim().parse::<u8>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("temperature:") {
+            temp_c = v.trim().parse::<f32>().ok().map(|t| t / 10.0);
+        }
+    }
+    (temp_c, capacity)
+}
+
+/// 从 `hdc shell bm dump -n <bundle>` 自动解析鸿蒙应用的主入口 Ability（如 `EntryAbility`）。
+fn resolve_hdc_main_ability(
+    hdc_bin: &PathBuf,
+    serial: &str,
+    bundle_name: &str,
+) -> Option<String> {
+    let mut cmd = Command::new(hdc_bin);
+    if let Some(parent) = hdc_bin.parent() {
+        cmd.env("DYLD_LIBRARY_PATH", parent);
+    }
+    let out = cmd
+        .args(["-t", serial, "shell", &format!("bm dump -n {bundle_name}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let json_start = raw.find('{')?;
+    let val: serde_json::Value = serde_json::from_str(&raw[json_start..]).ok()?;
+    if let Some(mods) = val.get("hapModuleInfos").and_then(|v| v.as_array()) {
+        for m in mods {
+            for key in ["mainElementName", "mainAbility"] {
+                if let Some(name) = m
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_valid_bundle_ident(s))
+                {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +1244,11 @@ mod tests {
 
         let bat = "Current Battery Service state:\n  level: 87\n  temperature: 342\n";
         assert_eq!(parse_dumpsys_battery(bat), (Some(34.2), Some(87)));
+
+        let hdc_screen = "screen[0]: id=0, render resolution=1216x2688, physical resolution=1216x2688";
+        assert_eq!(parse_hdc_render_screen_size(hdc_screen), Some((1216, 2688)));
+
+        let hdc_bat = "capacity: 73 \ntemperature: 320 \n";
+        assert_eq!(parse_hdc_battery_info(hdc_bat), (Some(32.0), Some(73)));
     }
 }

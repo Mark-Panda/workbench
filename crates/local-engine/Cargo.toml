@@ -1,0 +1,43 @@
+[package]
+name = "local-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+edge-runtime = { path = "../edge-runtime" }
+shared-protocol = { path = "../shared-protocol" }
+
+adk-rust = { workspace = true }
+adk-sandbox = { workspace = true }
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+dotenvy = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rmcp = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+url = { workspace = true }
+wasmparser = { workspace = true }
+wasmprinter = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+wat = "1"

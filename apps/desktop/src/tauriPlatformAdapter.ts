@@ -1,17 +1,49 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
+  AgentItem,
+  ApproveBaselineResult,
   AuthorizedCodeWorkspace,
-  CloudEndpointProbeResult,
-  CloudEndpointsState,
+  BatchExecuteResult,
+  CaseChangeProposal,
+  CaseEditSession,
+  CasePreflightResult,
+  ChatMessageItem,
   CodingCliCandidate,
-  CodingCliKind,
   DependencyHealthItem,
-  DevicePrivacyHygienePolicy,
+  DeviceFailureDiagnosis,
+  DiscoverRemoteModelsResult,
   EdgeRevokeResult,
+  EngineEvent,
+  ExportRunReportResult,
+  FeishuBotItem,
+  FeishuBotProbeResult,
+  HostProvisionReport,
+  ImportSkillArchiveResult,
+  LlmModelItem,
+  LocalDeviceActionResult,
+  LocalDeviceObservation,
   LocalDeviceSummary,
+  LocalRuntimeStatus,
+  McpProbeResult,
+  McpServerItem,
+  ModelBenchmarkResult,
+  ModelProbeResult,
   PlatformAdapter,
-  TunnelRuntimeMetrics,
-  UpsertCloudEndpointInput,
+  ProposalApplyResult,
+  RequirementBaselineItem,
+  RequirementImportJob,
+  RequirementItem,
+  SendChatMessageResponse,
+  SkillItem,
+  StoragePathsInfo,
+  SyncOperationItem,
+  TestCaseItem,
+  TestCaseRevisionItem,
+  TestCredentialItem,
+  TestRunDetail,
+  TestRunSummary,
+  WasmAssertionResult,
 } from "@ai-workbench/workbench-ui";
 
 function isTauriRuntime(): boolean {
@@ -19,177 +51,47 @@ function isTauriRuntime(): boolean {
 }
 
 /**
- * Tauri v2 桌面端平台适配器（唯一允许调用 @tauri-apps/api 的薄适配层）。
- * 凭据按云端环境命名空间写入系统钥匙串，严禁写入 localStorage / sessionStorage。
+ * Tauri v2 纯本地桌面端平台适配器（唯一允许调用 @tauri-apps/api 的薄适配层）。
+ * 零云端服务、零登录鉴权、直接调用本机 Rust SQLite 引擎与硬件运行时。
  */
 export function createTauriPlatformAdapter(): PlatformAdapter {
-  let memoryAccessToken: string | null = null;
-  let memoryEdgeToken: string | null = null;
-  let currentApiBaseUrl =
-    (import.meta.env.VITE_API_ORIGIN as string | undefined) ?? "http://127.0.0.1:18080";
-  let currentActiveProfileId = "local-docker";
-
-  function syncActiveCloudState(state: CloudEndpointsState): CloudEndpointsState {
-    const active =
-      state.profiles.find((p) => p.id === state.active_profile_id) ?? state.profiles[0];
-    if (active) {
-      const changed =
-        active.id !== currentActiveProfileId || active.api_base_url !== currentApiBaseUrl;
-      currentActiveProfileId = active.id;
-      currentApiBaseUrl = active.api_base_url;
-      if (changed) {
-        // 切换云端环境时立即清空内存态凭据，由目标环境的钥匙串命名空间重新载入
-        memoryAccessToken = null;
-        memoryEdgeToken = null;
-      }
-    }
-    return state;
-  }
-
   return {
     runtimeType: "desktop",
-    supportsLocalEdge: true,
-    get apiBaseUrl() {
-      return currentApiBaseUrl;
+
+    storage: {
+      getPaths: () => invoke<StoragePathsInfo>("storage_get_paths"),
+      exportFile: (filename, content) =>
+        invoke<string>("storage_export_file", { filename, content }),
+      saveCustomScript: (relativePath, content) =>
+        invoke<string>("storage_save_custom_script", { relativePath, content }),
     },
-    auth: {
-      async getAccessToken() {
-        if (!isTauriRuntime()) {
-          return memoryAccessToken;
-        }
-        try {
-          const token = await invoke<string | null>("edge_get_access_token");
-          memoryAccessToken = token;
-          return token;
-        } catch {
-          return memoryAccessToken;
-        }
-      },
-      async setAccessToken(token: string | null) {
-        memoryAccessToken = token;
-        if (isTauriRuntime()) {
-          try {
-            await invoke("edge_save_credentials", {
-              payload: { access_token: token, clear_access_token: token === null },
-            });
-          } catch {
-            // 系统钥匙串受限时降级保持进程内存态，避免阻塞登录或退出流程
-          }
-        }
-      },
-      async getEdgeAgentToken() {
-        if (!isTauriRuntime()) {
-          return memoryEdgeToken;
-        }
-        try {
-          const token = await invoke<string | null>("edge_get_edge_agent_token");
-          memoryEdgeToken = token;
-          return token;
-        } catch {
-          return memoryEdgeToken;
-        }
-      },
-      async setEdgeAgentToken(token: string | null) {
-        memoryEdgeToken = token;
-        if (isTauriRuntime()) {
-          try {
-            await invoke("edge_save_credentials", {
-              payload: { edge_agent_token: token, clear_edge_agent_token: token === null },
-            });
-          } catch {
-            // 系统钥匙串受限时保持内存态
-          }
-        }
-      },
-    },
-    system: {
-      async notify({ title, body }) {
-        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-          new Notification(title, { body });
-        }
-      },
-      async openExternalUrl(url: string) {
-        if (isTauriRuntime()) {
-          await invoke("edge_open_external_url", { url });
-        } else {
-          window.open(url, "_blank", "noopener,noreferrer");
-        }
-      },
-    },
-    cloudConnection: {
-      async getEndpoints(): Promise<CloudEndpointsState> {
-        if (!isTauriRuntime()) {
-          return {
-            active_profile_id: currentActiveProfileId,
-            profiles: [
-              {
-                id: "local-docker",
-                name: "本地 Docker 云端",
-                api_base_url: currentApiBaseUrl,
-                tunnel_ws_url: "ws://127.0.0.1:18081",
-                is_builtin: true,
-              },
-            ],
-          };
-        }
-        const state = await invoke<CloudEndpointsState>("cloud_get_endpoints");
-        return syncActiveCloudState(state);
-      },
-      async upsertEndpoint(payload: UpsertCloudEndpointInput): Promise<CloudEndpointsState> {
-        const state = await invoke<CloudEndpointsState>("cloud_upsert_endpoint", {
+
+    devices: {
+      getRuntimeStatus: () => invoke<LocalRuntimeStatus>("edge_get_runtime_status"),
+      listLocalDevices: () => invoke<LocalDeviceSummary[]>("edge_list_local_devices"),
+      captureDevice: (opts) =>
+        invoke<LocalDeviceObservation>("edge_capture_device", {
           payload: {
-            id: payload.id ?? null,
-            name: payload.name,
-            api_base_url: payload.api_base_url,
-            tunnel_ws_url: payload.tunnel_ws_url?.trim() ? payload.tunnel_ws_url.trim() : null,
-            activate: Boolean(payload.activate),
+            edge_ref: opts.edgeRef,
+            platform: opts.platform ?? null,
+            include_ui_tree: opts.includeUiTree ?? true,
+            max_width: opts.maxWidth ?? 960,
           },
-        });
-        return syncActiveCloudState(state);
-      },
-      async selectEndpoint(profileId: string): Promise<CloudEndpointsState> {
-        const state = await invoke<CloudEndpointsState>("cloud_select_endpoint", {
-          profileId,
-        });
-        return syncActiveCloudState(state);
-      },
-      async deleteEndpoint(profileId: string): Promise<CloudEndpointsState> {
-        const state = await invoke<CloudEndpointsState>("cloud_delete_endpoint", {
-          profileId,
-        });
-        return syncActiveCloudState(state);
-      },
-      async probeEndpoint(
-        apiBaseUrl: string,
-        tunnelWsUrl?: string,
-      ): Promise<CloudEndpointProbeResult> {
-        return invoke<CloudEndpointProbeResult>("cloud_probe_endpoint", {
+        }),
+      controlDevice: (opts) =>
+        invoke<LocalDeviceActionResult>("edge_control_device", {
           payload: {
-            api_base_url: apiBaseUrl,
-            tunnel_ws_url: tunnelWsUrl?.trim() ? tunnelWsUrl.trim() : null,
+            edge_ref: opts.edgeRef,
+            platform: opts.platform ?? null,
+            command: opts.command,
           },
-        });
-      },
-    },
-    localEdge: {
-      discoverCodingClis(): Promise<CodingCliCandidate[]> {
-        return invoke<CodingCliCandidate[]>("edge_discover_coding_clis");
-      },
-      registerCodingClis(tenantId: string, kinds: CodingCliKind[]): Promise<void> {
-        return invoke<void>("edge_register_coding_clis", { tenantId, kinds, expectedProfileId: currentActiveProfileId });
-      },
-      async getRuntimeStatus(): Promise<TunnelRuntimeMetrics> {
-        return invoke<TunnelRuntimeMetrics>("edge_get_runtime_status");
-      },
-      async listLocalDevices(): Promise<LocalDeviceSummary[]> {
-        return invoke<LocalDeviceSummary[]>("edge_list_local_devices");
-      },
-      async updateDevicePolicy(opts: {
-        edgeRef: string;
-        allowSchedule: boolean;
-        visibilityScope: "owner_only" | "project" | "tenant";
-        privacyPolicy: DevicePrivacyHygienePolicy;
-      }): Promise<void> {
+        }),
+      listDeviceApps: (edgeRef, platform) =>
+        invoke<string[]>("edge_list_device_apps", {
+          edgeRef,
+          platform: platform ?? null,
+        }),
+      updateDevicePolicy: async (opts) => {
         await invoke("edge_update_device_policy", {
           payload: {
             edge_ref: opts.edgeRef,
@@ -199,26 +101,210 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
           },
         });
       },
-      async ownerForceRevoke(edgeRef: string, reason: string): Promise<EdgeRevokeResult> {
-        return invoke<EdgeRevokeResult>("edge_owner_force_revoke", {
+      ownerForceRevoke: (edgeRef, reason) =>
+        invoke<EdgeRevokeResult>("edge_owner_force_revoke", {
           payload: { edge_ref: edgeRef, reason },
-        });
-      },
-      async pickAndAuthorizeCodeDirectory(
-        isolationMode: "git_worktree" | "snapshot" | "read_only",
-      ): Promise<AuthorizedCodeWorkspace | null> {
-        return invoke<AuthorizedCodeWorkspace | null>("edge_pick_and_authorize_code_dir", {
+        }),
+      listAuthorizedWorkspaces: () =>
+        invoke<AuthorizedCodeWorkspace[]>("edge_list_authorized_workspaces"),
+      pickAndAuthorizeCodeDirectory: (isolationMode) =>
+        invoke<AuthorizedCodeWorkspace | null>("edge_pick_and_authorize_code_dir", {
           isolationMode,
+        }),
+      runEnvironmentDoctor: () => invoke<DependencyHealthItem[]>("edge_run_env_doctor"),
+      inspectHostReadiness: () => invoke<HostProvisionReport>("edge_inspect_host_readiness"),
+      autoProvisionAndDebug: (opts) =>
+        invoke<HostProvisionReport>("edge_auto_provision_and_debug", {
+          installMissing: opts.installMissing,
+          requestedPlatforms: opts.requestedPlatforms ?? [],
+        }),
+      discoverCodingClis: () => invoke<CodingCliCandidate[]>("edge_discover_coding_clis"),
+      setPreventHostSleep: (enabled) => invoke<boolean>("edge_set_sleep_inhibitor", { enabled }),
+    },
+
+    models: {
+      list: () => invoke<LlmModelItem[]>("models_list"),
+      create: (payload) => invoke<LlmModelItem>("models_create", { payload }),
+      update: (id, payload) => invoke<LlmModelItem>("models_update", { id, payload }),
+      setDefault: (id) => invoke<LlmModelItem>("models_set_default", { id }),
+      delete: (id) => invoke<void>("models_delete", { id }),
+      probe: (id) => invoke<ModelProbeResult>("models_probe", { id }),
+      discoverRemote: (payload) =>
+        invoke<DiscoverRemoteModelsResult>("models_discover_remote", { payload }),
+      runBenchmark: (id) => invoke<ModelBenchmarkResult>("models_run_benchmark", { id }),
+      latestBenchmark: (id) =>
+        invoke<ModelBenchmarkResult | null>("models_latest_benchmark", { id }),
+    },
+
+    skills: {
+      list: () => invoke<SkillItem[]>("skills_list"),
+      create: (payload) => invoke<SkillItem>("skills_create", { payload }),
+      update: (id, payload) => invoke<SkillItem>("skills_update", { id, payload }),
+      delete: (id) => invoke<void>("skills_delete", { id }),
+      pickAndImportArchive: (opts) =>
+        invoke<ImportSkillArchiveResult | null>("skills_pick_and_import_archive", {
+          defaultCategory: opts?.defaultCategory ?? null,
+          overwriteExisting: opts?.overwriteExisting ?? true,
+        }),
+      importArchiveBase64: (opts) =>
+        invoke<ImportSkillArchiveResult>("skills_import_archive_base64", {
+          filename: opts.filename,
+          dataB64: opts.dataB64,
+          defaultCategory: opts.defaultCategory ?? null,
+          overwriteExisting: opts.overwriteExisting ?? true,
+        }),
+    },
+
+    mcps: {
+      list: () => invoke<McpServerItem[]>("mcp_list"),
+      create: (payload) => invoke<McpServerItem>("mcp_create", { payload }),
+      update: (id, payload) => invoke<McpServerItem>("mcp_update", { id, payload }),
+      delete: (id) => invoke<void>("mcp_delete", { id }),
+      probe: (payload) => invoke<McpProbeResult>("mcp_probe", { payload }),
+    },
+
+    agents: {
+      list: () => invoke<AgentItem[]>("agents_list"),
+      create: (payload) => invoke<AgentItem>("agents_create", { payload }),
+      update: (id, payload) => invoke<AgentItem>("agents_update", { id, payload }),
+      clone: (id) => invoke<AgentItem>("agents_clone", { id }),
+      setEnabled: (id, enabled) => invoke<AgentItem>("agents_set_enabled", { id, enabled }),
+      delete: (id) => invoke<void>("agents_delete", { id }),
+      bindFeishuBot: (agentId, feishuBotId) =>
+        invoke<AgentItem>("agents_bind_feishu_bot", {
+          agentId,
+          feishuBotId,
+        }),
+    },
+
+    feishuBots: {
+      list: () => invoke<FeishuBotItem[]>("feishu_bots_list"),
+      create: (payload) => invoke<FeishuBotItem>("feishu_bots_create", { payload }),
+      update: (id, payload) => invoke<FeishuBotItem>("feishu_bots_update", { id, payload }),
+      delete: (id) => invoke<void>("feishu_bots_delete", { id }),
+      probe: (id) => invoke<FeishuBotProbeResult>("feishu_bots_probe", { id }),
+      bindAgent: (botId, agentId) =>
+        invoke<FeishuBotItem>("feishu_bots_bind_agent", {
+          botId,
+          agentId,
+        }),
+      connect: (id) => invoke<void>("feishu_bots_connect", { id }),
+      disconnect: (id) => invoke<void>("feishu_bots_disconnect", { id }),
+    },
+
+    requirements: {
+      list: () => invoke<RequirementItem[]>("requirements_list"),
+      split: (payload) => invoke<RequirementItem>("requirements_split", { payload }),
+      splitFeishuDoc: (payload) =>
+        invoke<RequirementItem>("requirements_split_feishu_doc", { payload }),
+      resplit: (payload) => invoke<RequirementItem>("requirements_resplit", { payload }),
+      publishFeishuMindmap: (requirementId, feishuBotId) =>
+        invoke<RequirementItem>("requirements_publish_feishu_mindmap", {
+          requirementId,
+          feishuBotId: feishuBotId ?? null,
+        }),
+      queueImportJob: (payload) =>
+        invoke<RequirementImportJob>("requirements_queue_import_job", { payload }),
+      listImportJobs: () => invoke<RequirementImportJob[]>("requirements_list_import_jobs"),
+      approveBaseline: (payload) =>
+        invoke<ApproveBaselineResult>("requirements_approve_baseline", { payload }),
+      listBaselines: (requirementId) =>
+        invoke<RequirementBaselineItem[]>("requirements_list_baselines", {
+          requirementId: requirementId ?? null,
+        }),
+      withdrawBaseline: (id, reason) =>
+        invoke<RequirementBaselineItem>("requirements_withdraw_baseline", { id, reason }),
+      listSyncOperations: (requirementId) =>
+        invoke<SyncOperationItem[]>("requirements_list_sync_operations", {
+          requirementId: requirementId ?? null,
+        }),
+      retrySyncOperation: (operationKey, feishuBotId) =>
+        invoke<SyncOperationItem>("requirements_retry_sync_operation", {
+          operationKey,
+          feishuBotId: feishuBotId ?? null,
+        }),
+      delete: (id) => invoke<void>("requirements_delete", { id }),
+      listTestCases: (requirementId) =>
+        invoke<TestCaseItem[]>("test_cases_list", {
+          requirementId: requirementId ?? null,
+        }),
+      createTestCase: (payload) => invoke<TestCaseItem>("test_cases_create", { payload }),
+      updateTestCase: (id, payload) => invoke<TestCaseItem>("test_cases_update", { id, payload }),
+      archiveTestCase: (opts) =>
+        invoke<TestCaseItem>("test_cases_archive", {
+          id: opts.id,
+          archived: opts.archived,
+          expectedRevision: opts.expectedRevision ?? null,
+          reason: opts.reason ?? null,
+        }),
+      listTestCaseRevisions: (id) => invoke<TestCaseRevisionItem[]>("test_cases_revisions", { id }),
+      preflightTestCase: (id) => invoke<CasePreflightResult>("test_cases_preflight", { id }),
+      deleteTestCase: (id) => invoke<void>("test_cases_delete", { id }),
+    },
+
+    caseEdit: {
+      createSession: (payload) =>
+        invoke<CaseEditSession>("case_edit_create_session", { payload }),
+      listSessions: (requirementId) =>
+        invoke<CaseEditSession[]>("case_edit_list_sessions", { requirementId }),
+      getSession: (sessionId) =>
+        invoke<CaseEditSession>("case_edit_get_session", { sessionId }),
+      sendMessage: (payload) => invoke<CaseEditSession>("case_edit_send_message", { payload }),
+      applyProposal: (payload) =>
+        invoke<ProposalApplyResult>("case_edit_apply_proposal", { payload }),
+      rejectProposal: (proposalId) =>
+        invoke<CaseChangeProposal>("case_edit_reject_proposal", { proposalId }),
+    },
+
+    testCredentials: {
+      list: () => invoke<TestCredentialItem[]>("test_credentials_list"),
+      create: (payload) => invoke<TestCredentialItem>("test_credentials_create", { payload }),
+      delete: (id) => invoke<void>("test_credentials_delete", { id }),
+    },
+
+    testRuns: {
+      list: (limit) => invoke<TestRunSummary[]>("test_runs_list", { limit: limit ?? 50 }),
+      detail: (runId) => invoke<TestRunDetail>("test_runs_detail", { runId }),
+      executeWeb: (payload) => invoke<TestRunDetail>("test_runs_execute_web", { payload }),
+      executeDevice: (payload) => invoke<TestRunDetail>("test_runs_execute_device", { payload }),
+      executeBatch: (payload) =>
+        invoke<BatchExecuteResult>("test_runs_execute_batch", { payload }),
+      cancel: (runId) => invoke<boolean>("test_runs_cancel", { runId }),
+      diagnoseFailure: (runId) =>
+        invoke<DeviceFailureDiagnosis>("test_runs_diagnose_failure", { runId }),
+      exportReport: (runId, format) =>
+        invoke<ExportRunReportResult>("test_runs_export_report", { runId, format }),
+      runWasmAssertion: (payload) =>
+        invoke<WasmAssertionResult>("test_runs_wasm_assertion", { payload }),
+      delete: (runId) => invoke<void>("test_runs_delete", { runId }),
+    },
+
+    chat: {
+      listMessages: (agentId) => invoke<ChatMessageItem[]>("chat_list_messages", { agentId }),
+      sendMessage: (agentId, content) =>
+        invoke<SendChatMessageResponse>("chat_send_message", { agentId, content }),
+      clearMessages: (agentId) => invoke<void>("chat_clear_messages", { agentId }),
+    },
+
+    events: {
+      async subscribe(handler) {
+        if (!isTauriRuntime()) {
+          return () => {};
+        }
+        const unlisten = await listen<EngineEvent>("workbench:engine-event", (event) => {
+          handler(event.payload);
         });
+        return unlisten;
       },
-      async listAuthorizedWorkspaces(): Promise<AuthorizedCodeWorkspace[]> {
-        return invoke<AuthorizedCodeWorkspace[]>("edge_list_authorized_workspaces");
-      },
-      async runEnvironmentDoctor(): Promise<DependencyHealthItem[]> {
-        return invoke<DependencyHealthItem[]>("edge_run_env_doctor");
-      },
-      async setPreventHostSleep(enabled: boolean): Promise<boolean> {
-        return invoke<boolean>("edge_set_sleep_inhibitor", { enabled });
+    },
+
+    system: {
+      async openExternalUrl(url: string) {
+        if (isTauriRuntime()) {
+          await invoke("system_open_external_url", { url });
+        } else {
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
       },
     },
   };

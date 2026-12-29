@@ -70,6 +70,16 @@ pub fn resolve_tool_binary(
 
 pub fn find_adb_binary() -> Option<PathBuf> {
     let mut extras = Vec::new();
+    // 优先检查受控工作区 ~/ai-workbench/tools/android-platform-tools/adb
+    if let Ok(storage) = shared_protocol::WorkbenchStoragePaths::default_home() {
+        extras.push(
+            storage
+                .root_dir()
+                .join("tools")
+                .join("android-platform-tools")
+                .join("adb"),
+        );
+    }
     if let Ok(home) = std::env::var("HOME") {
         extras.push(
             PathBuf::from(home)
@@ -84,9 +94,14 @@ pub fn find_adb_binary() -> Option<PathBuf> {
 }
 
 pub fn find_hdc_binary() -> Option<PathBuf> {
-    let mut extras = vec![PathBuf::from(
+    let mut extras = Vec::new();
+    // 优先检查受控工作区 ~/ai-workbench/tools/hdc/hdc
+    if let Ok(storage) = shared_protocol::WorkbenchStoragePaths::default_home() {
+        extras.push(storage.root_dir().join("tools").join("hdc").join("hdc"));
+    }
+    extras.push(PathBuf::from(
         "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc",
-    )];
+    ));
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(&home);
         // 常见安装位置：DevEco Studio / hap_installer / Command Line Tools / OpenHarmony SDK / Huawei SDK
@@ -527,45 +542,69 @@ impl HardwareDiscovery {
         if let Some(parent) = hdc_bin.parent() {
             cmd.env("DYLD_LIBRARY_PATH", parent);
         }
-        let output = match cmd.args(["list", "targets"]).output() {
+        let output = match cmd.args(["list", "targets", "-v"]).output() {
             Ok(out) if out.status.success() => out,
             _ => return (Vec::new(), Vec::new(), serials),
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut parsed = Vec::new();
         let mut raws = Vec::new();
-        for line in stdout.lines().map(str::trim) {
-            if line.is_empty() || line.eq_ignore_ascii_case("[Empty]") || line.starts_with('[') {
-                continue;
-            }
-            let serial = line.split_whitespace().next().unwrap_or("").to_string();
-            if serial.is_empty() {
-                continue;
-            }
+        for (serial, transport, conn_state) in parse_hdc_targets_verbose_output(&stdout) {
             serials.insert(serial.clone());
             let edge_ref = format!("harmony:{serial}");
             let attach_session_id = self.session_id_for(&edge_ref);
             let policy = self.policy_for(&edge_ref);
-            let (display_name, os_ver) = query_hdc_device_metadata(&hdc_bin, &serial);
-            let caps = vec![
-                "hdc".to_string(),
-                "touch_input".to_string(),
-                "screencap".to_string(),
-                "webrtc_h264".to_string(),
-            ];
+            let state_lower = conn_state.to_ascii_lowercase();
+            let (readiness, reason, caps, display_name, os_ver) = if state_lower == "connected" {
+                let (name, ver) = query_hdc_device_metadata(&hdc_bin, &serial);
+                (
+                    DeviceReadiness::Ready,
+                    format!("HDC 调试通道已就绪（{transport}），可进行实时截屏、控件树感知与自动化测试"),
+                    vec![
+                        "hdc".to_string(),
+                        "touch_input".to_string(),
+                        "screencap".to_string(),
+                        "uitest_layout".to_string(),
+                        "webrtc_h264".to_string(),
+                    ],
+                    name,
+                    ver,
+                )
+            } else if state_lower.contains("unauth") {
+                (
+                    DeviceReadiness::NeedsAuthorization,
+                    "等待鸿蒙真机屏幕确认「允许 USB 调试」授权（请在手机端点击允许）".to_string(),
+                    vec![],
+                    format!("HarmonyOS 真机 ({})", &serial[..serial.len().min(6)]),
+                    Some("HarmonyOS".to_string()),
+                )
+            } else {
+                (
+                    DeviceReadiness::Unavailable,
+                    format!("鸿蒙设备当前 HDC 状态为 {conn_state}，暂不可用"),
+                    vec![],
+                    format!("HarmonyOS 真机 ({})", &serial[..serial.len().min(6)]),
+                    Some("HarmonyOS".to_string()),
+                )
+            };
+
             parsed.push(LocalDeviceSummary {
                 edge_ref: edge_ref.clone(),
                 attach_session_id: attach_session_id.clone(),
                 platform: "harmony".to_string(),
                 display_name: display_name.clone(),
                 masked_identity: mask_identity(&serial),
-                readiness: DeviceReadiness::Ready,
-                readiness_reason: "HDC 调试通道已就绪，可进行实时投屏与操控".to_string(),
+                readiness,
+                readiness_reason: reason,
                 capabilities: caps.clone(),
                 allow_schedule: policy.allow_schedule,
                 visibility_scope: policy.visibility_scope,
                 privacy_policy: policy.privacy_policy,
-                transport_mode: "usb_hdc".to_string(),
+                transport_mode: if transport.eq_ignore_ascii_case("TCP") {
+                    "tcp_hdc".to_string()
+                } else {
+                    "usb_hdc".to_string()
+                },
                 active_run_id: policy.active_run_id,
             });
             raws.push(RawObservedDevice {
@@ -576,7 +615,7 @@ impl HardwareDiscovery {
                 identity_value: serial,
                 display_name,
                 os_version: os_ver,
-                readiness: DeviceReadiness::Ready,
+                readiness,
                 capabilities: caps,
             });
         }
@@ -789,6 +828,24 @@ pub fn parse_adb_devices_output(stdout: &str) -> Vec<(String, String, Option<Str
             .find_map(|p| p.strip_prefix("model:"))
             .map(|m| m.replace('_', " "));
         rows.push((serial.to_string(), state.to_string(), model));
+    }
+    rows
+}
+
+/// 解析 `hdc list targets -v` 输出（例如 `3AP0224B14128490\tUSB\tConnected\tlocalhost\thdc`）。
+pub fn parse_hdc_targets_verbose_output(stdout: &str) -> Vec<(String, String, String)> {
+    let mut rows = Vec::new();
+    for line in stdout.lines().map(str::trim) {
+        if line.is_empty() || line.eq_ignore_ascii_case("[Empty]") || line.starts_with('[') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(serial) = cols.first().copied() else {
+            continue;
+        };
+        let transport = cols.get(1).copied().unwrap_or("USB").to_string();
+        let state = cols.get(2).copied().unwrap_or("Connected").to_string();
+        rows.push((serial.to_string(), transport, state));
     }
     rows
 }
@@ -1033,5 +1090,15 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(first[0].edge_ref, second[0].edge_ref);
         assert_eq!(first[0].attach_session_id, second[0].attach_session_id);
+    }
+
+    #[test]
+    fn parses_hdc_verbose_targets_and_distinguishes_unauthorized() {
+        let sample = "3AP0224B14128490\t\tUSB\tConnected\tlocalhost\thdc\nABC0001\t\tUSB\tUnauthorized\tlocalhost\thdc\nOFF999\t\tTCP\tOffline\tlocalhost\thdc\n";
+        let rows = parse_hdc_targets_verbose_output(sample);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], ("3AP0224B14128490".to_string(), "USB".to_string(), "Connected".to_string()));
+        assert_eq!(rows[1], ("ABC0001".to_string(), "USB".to_string(), "Unauthorized".to_string()));
+        assert_eq!(rows[2], ("OFF999".to_string(), "TCP".to_string(), "Offline".to_string()));
     }
 }

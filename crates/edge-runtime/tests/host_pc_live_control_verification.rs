@@ -4,13 +4,20 @@ use std::sync::Arc;
 use edge_runtime::credentials::InMemoryCredentialStore;
 use edge_runtime::host_pc_driver::probe_host_pc;
 use edge_runtime::mobile_driver::{HardwareDeviceExecutor, PhysicalTarget};
-use edge_runtime::tunnel_client::EdgeDeviceExecutor;
+use edge_runtime::executor::EdgeDeviceExecutor;
 use edge_runtime::EdgeRuntime;
 use shared_protocol::{DevicePrivacyHygienePolicy, EdgeToCloudPacket, ViewportControlAction};
 
 #[test]
 fn real_host_local_edge_control_panel_e2e_verification() {
-    let rt = EdgeRuntime::new_with_store(Arc::new(InMemoryCredentialStore::default()));
+    let test_root =
+        std::env::temp_dir().join(format!("aiw_host_e2e_root_{}", ulid::Ulid::generate()));
+    let storage = shared_protocol::WorkbenchStoragePaths::from_root(test_root.clone())
+        .expect("create isolated test workbench storage");
+    let rt = EdgeRuntime::new_with_storage_and_store(
+        storage.clone(),
+        Arc::new(InMemoryCredentialStore::default()),
+    );
 
     // 1. 实测防休眠锁（macOS 真实拉起并回收 /usr/bin/caffeinate -i -w <pid> 子进程）
     assert!(!rt.get_runtime_status().prevent_sleep);
@@ -46,8 +53,19 @@ fn real_host_local_edge_control_panel_e2e_verification() {
         println!("[Host Control 1/5] macOS caffeinate terminated cleanly (0 leaked processes)");
     }
 
-    // 2. 实测本地代码目录授权（真实 Git 仓库 + .aiignore 规则统计 + 非法模式拦截）
-    let tmp_repo = std::env::temp_dir().join(format!("wb-host-ws-{}", ulid::Ulid::generate()));
+    // 2. 实测本地代码目录授权（仅允许 ~/ai-workbench/workspace 下目录：放行合法 Git 仓库，拦截外部路径与非法模式）
+    let outside_dir =
+        std::env::temp_dir().join(format!("wb-outside-ws-{}", ulid::Ulid::generate()));
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+    assert!(
+        rt.authorize_code_dir(&outside_dir, "read_only").is_err(),
+        "directory outside ~/ai-workbench/workspace must be rejected"
+    );
+    let _ = std::fs::remove_dir_all(&outside_dir);
+
+    let tmp_repo = storage
+        .workspace_dir()
+        .join(format!("wb-host-ws-{}", ulid::Ulid::generate()));
     std::fs::create_dir_all(&tmp_repo).expect("create tmp repo");
     assert!(Command::new("git")
         .args(["init", "-q", "-b", "main"])
@@ -59,7 +77,7 @@ fn real_host_local_edge_control_panel_e2e_verification() {
 
     let ws_git = rt
         .authorize_code_dir(&tmp_repo, "git_worktree")
-        .expect("git_worktree authorization should succeed on real git repo");
+        .expect("git_worktree authorization should succeed on real git repo inside workspace");
     assert_eq!(ws_git.isolation_mode, "git_worktree");
     assert_eq!(ws_git.git_branch.as_deref(), Some("main"));
     assert_eq!(ws_git.aiignore_count, 2);
@@ -72,7 +90,9 @@ fn real_host_local_edge_control_panel_e2e_verification() {
         rt.authorize_code_dir(&tmp_repo, "direct_write").is_err(),
         "unsupported direct_write mode must be rejected"
     );
-    let tmp_non_git = std::env::temp_dir().join(format!("wb-host-nongit-{}", ulid::Ulid::generate()));
+    let tmp_non_git = storage
+        .workspace_dir()
+        .join(format!("wb-host-nongit-{}", ulid::Ulid::generate()));
     std::fs::create_dir_all(&tmp_non_git).expect("create non-git dir");
     assert!(
         rt.authorize_code_dir(&tmp_non_git, "git_worktree").is_err(),
@@ -80,11 +100,10 @@ fn real_host_local_edge_control_panel_e2e_verification() {
     );
     let ws_ro = rt
         .authorize_code_dir(&tmp_non_git, "read_only")
-        .expect("read_only works on non-git dir");
+        .expect("read_only works on non-git dir inside workspace");
     assert_eq!(ws_ro.isolation_mode, "read_only");
     assert_eq!(rt.list_authorized_workspaces().len(), 2);
-    let _ = std::fs::remove_dir_all(&tmp_repo);
-    let _ = std::fs::remove_dir_all(&tmp_non_git);
+    let _ = std::fs::remove_dir_all(&test_root);
 
     // 3. 实测环境医生（包含真实工具链与 macOS 宿主机屏幕录制/辅助功能 TCC 检查）
     let doctor = rt.run_env_doctor();
@@ -159,9 +178,11 @@ fn real_host_local_edge_control_panel_e2e_verification() {
             platform: probe.platform.clone()
         })
     );
-    assert_eq!(
-        exec.resolve_physical_target("dev_web_test"),
-        None,
+    assert!(
+        matches!(
+            exec.resolve_physical_target("dev_web_test"),
+            Some(PhysicalTarget::LocalBrowser { .. }) | None
+        ),
         "web slot must NOT hijack attached physical Android/Host devices"
     );
 

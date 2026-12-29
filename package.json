@@ -1,11 +1,7 @@
 {
-  "name": "ai-workbench-monorepo",
+  "name": "ai-workbench-desktop-monorepo",
   "private": true,
   "scripts": {
-    "web:dev": "pnpm --filter @ai-workbench/web dev",
-    "web:build": "pnpm --filter @ai-workbench/web build",
-    "web:typecheck": "pnpm --filter @ai-workbench/web typecheck",
-    "web:e2e": "node scripts/p0-web-e2e.mjs",
     "desktop:dev": "pnpm --filter @ai-workbench/desktop dev",
     "desktop:build": "pnpm --filter @ai-workbench/desktop build",
     "desktop:typecheck": "pnpm --filter @ai-workbench/desktop typecheck"

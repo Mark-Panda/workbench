@@ -3,16 +3,14 @@ resolver = "3"
 members = [
     "crates/shared-protocol",
     "crates/edge-runtime",
-    "apps/cloud-engine",
-    "apps/edge-daemon",
+    "crates/local-engine",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.101.0"
-license = "PROPRIETARY"
 
 [workspace.dependencies]
 adk-rust = { version = "3.1", default-features = false, features = [
@@ -26,64 +24,42 @@ adk-rust = { version = "3.1", default-features = false, features = [
     "openrouter",
     "decisions",
     "tools",
-    "mcp-http",
     "runner",
     "sessions",
-    "guardrail",
-    "graph",
-    "graph-time-travel",
-    "graph-node-cache",
     "eval",
-    "realtime",
-    "gemini-live",
-    "openai-realtime",
-    "realtime-recovery",
     "skills",
     "skills-progressive-disclosure",
-    "telemetry",
-    "telemetry-otlp",
     "sandbox",
-    "acp",
 ] }
+adk-sandbox = { version = "3.1", default-features = false, features = ["wasm"] }
 aes-gcm = "0.11"
 anyhow = "1.0"
-argon2 = "0.6"
-async-stream = "0.3"
 async-trait = "0.1"
-aws-config = "1.15"
-aws-credential-types = "1.4"
-aws-sdk-s3 = "1.167"
-axum = { version = "0.8", features = ["macros", "ws"] }
-axum-extra = { version = "0.12", features = ["cookie", "typed-header"] }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.6", features = ["derive", "env"] }
 dotenvy = "0.15"
+flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
-hmac = "0.13"
 http = "1.6"
-jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 rand = "0.10"
-redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "cookies", "stream", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 rmcp = { version = "3.17", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0" }
 sha2 = "0.11"
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "json", "migrate"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "json"] }
+tar = "0.4"
 thiserror = "2.0"
-time = "0.3"
 tokio = { version = "1.55", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-tower = "0.5"
-tower-http = { version = "0.7", features = ["trace", "cors", "request-id", "util"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "3.0"
-uuid = { version = "1.30", features = ["v4", "serde"] }
-webrtc = "0.17"
+url = "2"
+wasmparser = "0.254"
+wasmprinter = "0.254"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 strip = "symbols"

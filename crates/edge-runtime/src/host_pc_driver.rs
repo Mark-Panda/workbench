@@ -307,8 +307,8 @@ pub fn capture_local_browser_jpeg() -> Option<(Vec<u8>, u32, u32, String)> {
             return None;
         }
         let win = find_local_browser_window();
-        let tmp_path =
-            std::env::temp_dir().join(format!("wb-web-cap-{}.jpg", ulid::Ulid::generate()));
+        let tmp_path = crate::runtime::workbench_tmp_dir()
+            .join(format!("wb-web-cap-{}.jpg", ulid::Ulid::generate()));
         let mut capture_ok = false;
         let mut source_label = "宿主机桌面".to_string();
         if let Some(ref w) = win {
@@ -460,8 +460,8 @@ pub fn capture_host_pc_frame(
 
     #[cfg(target_os = "macos")]
     if probe.screen_recording_granted {
-        let tmp_path =
-            std::env::temp_dir().join(format!("wb-host-screen-{}.png", ulid::Ulid::generate()));
+        let tmp_path = crate::runtime::workbench_tmp_dir()
+            .join(format!("wb-host-screen-{}.png", ulid::Ulid::generate()));
         let capture_ok = Command::new("/usr/sbin/screencapture")
             .args(["-x", "-t", "png"])
             .arg(&tmp_path)

@@ -26,7 +26,7 @@ use crate::host_pc_driver::{
 use crate::mobile_driver::{capture_hdc_jpeg, PhysicalTarget};
 use crate::privacy_gate::{redact_capture_pixels, scrub_ui_tree, visual_privacy_enabled};
 
-const MAX_PRUNED_UI_NODES: usize = 80;
+const MAX_PRUNED_UI_NODES: usize = 120;
 
 /// 计算 8x8 感知差异哈希（64-bit dHash，04 专册 §3.3：边缘本地毫秒级静止帧过滤）。
 pub fn compute_dhash_from_image(img: &image::DynamicImage) -> u64 {
@@ -181,15 +181,33 @@ fn capture_ui_tree_only_observation(
             }
         }
         Some(PhysicalTarget::Hdc { serial }) => {
-            let ui_tree = find_hdc_binary()
-                .map(|bin| capture_hdc_pruned_ui_tree(&bin, &serial, 1216, 2688))
-                .unwrap_or_default();
+            let (w, h, ui_tree) = find_hdc_binary()
+                .map(|bin| {
+                    let mut cmd = Command::new(&bin);
+                    if let Some(parent) = bin.parent() {
+                        cmd.env("DYLD_LIBRARY_PATH", parent);
+                    }
+                    let (rw, rh) = cmd
+                        .args(["-t", &serial, "shell", "hidumper -s RenderService -a screen"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| {
+                            crate::mobile_driver::parse_hdc_render_screen_size(
+                                &String::from_utf8_lossy(&o.stdout),
+                            )
+                        })
+                        .unwrap_or((1216, 2688));
+                    let tree = capture_hdc_pruned_ui_tree(&bin, &serial, rw, rh);
+                    (rw, rh, tree)
+                })
+                .unwrap_or((1216, 2688, Vec::new()));
             EdgeToCloudPacket::ObservationResult {
                 request_id: request_id.to_string(),
                 device_id: device_id.to_string(),
                 ok: true,
-                width: 1216,
-                height: 2688,
+                width: w,
+                height: h,
                 mime_type: String::new(),
                 image_b64: String::new(),
                 dhash_hex: String::new(),
@@ -476,7 +494,7 @@ fn capture_hdc_pruned_ui_tree(
 ) -> Vec<PrunedUiNode> {
     let uid = ulid::Ulid::generate();
     let remote = format!("/data/local/tmp/wb_ui_{uid}.json");
-    let local = std::env::temp_dir().join(format!("wb_hdc_ui_{uid}.json"));
+    let local = crate::runtime::workbench_tmp_dir().join(format!("wb_hdc_ui_{uid}.json"));
     let run_hdc = |args: &[&str]| {
         let mut cmd = Command::new(hdc_bin);
         if let Some(parent) = hdc_bin.parent() {
@@ -506,25 +524,105 @@ fn capture_hdc_pruned_ui_tree(
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen_signatures = std::collections::HashSet::new();
     let sw = screen_w.max(1) as f32;
     let sh = screen_h.max(1) as f32;
-    collect_hdc_layout_nodes(&root, sw, sh, &mut out);
+    collect_hdc_layout_nodes(&root, sw, sh, None, &mut seen_signatures, &mut out);
     for (idx, n) in out.iter_mut().enumerate() {
         n.ref_id = format!("e{}", idx + 1);
     }
     out
 }
 
+fn collect_first_descendant_text(node: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(attrs) = node.get("attributes").and_then(|v| v.as_object()) {
+        if attrs
+            .get("visible")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let t = attrs
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !t.is_empty() {
+            return Some(t.chars().take(48).collect());
+        }
+        let d = attrs
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !d.is_empty() {
+            return Some(d.chars().take(48).collect());
+        }
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for ch in children {
+            if let Some(found) = collect_first_descendant_text(ch, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn is_meaningful_hdc_id(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && !t.eq_ignore_ascii_case("lottie")
+        && !t.chars().all(|c| c.is_ascii_digit())
+}
+
+fn sanitize_hdc_node_text(role: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // 安全脱敏：鸿蒙 Web 节点或链接文本可能携带 token/session 等 URL 查询参数，严禁进入模型上下文或前端态
+    if role.eq_ignore_ascii_case("web")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
 fn collect_hdc_layout_nodes(
     node: &serde_json::Value,
     sw: f32,
     sh: f32,
+    inherited_id: Option<&str>,
+    seen: &mut std::collections::HashSet<(u32, u32, u32, u32, String)>,
     out: &mut Vec<PrunedUiNode>,
 ) {
     if out.len() >= MAX_PRUNED_UI_NODES {
         return;
     }
+    let mut next_inherited = inherited_id.map(str::to_string);
     if let Some(attrs) = node.get("attributes").and_then(|v| v.as_object()) {
+        // 仅过滤明确不可见的节点（注意：鸿蒙 WebView 内部 DOM 节点普遍上报 opacity=0.000000，切勿按 opacity 剪枝）
+        let is_hidden = attrs
+            .get("visible")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        if is_hidden {
+            return;
+        }
+
         let clickable = attrs
             .get("clickable")
             .and_then(|v| v.as_str())
@@ -536,15 +634,13 @@ fn collect_hdc_layout_nodes(
             .unwrap_or("")
             .to_string();
         let is_pass = role.to_ascii_lowercase().contains("password");
-        let text = if is_pass {
+        let own_text = if is_pass {
             "[REDACTED_PASSWORD]".to_string()
         } else {
-            attrs
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string()
+            sanitize_hdc_node_text(
+                &role,
+                attrs.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+            )
         };
         let desc = attrs
             .get("description")
@@ -552,37 +648,80 @@ fn collect_hdc_layout_nodes(
             .unwrap_or("")
             .trim()
             .to_string();
-        let res_id = attrs
+        let raw_id = attrs
             .get("id")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                attrs
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or("")
             .trim()
             .to_string();
-        if (clickable || !text.is_empty() || !desc.is_empty())
-            && attrs.get("bounds").and_then(|v| v.as_str()).is_some()
+        if is_meaningful_hdc_id(&raw_id) {
+            next_inherited = Some(raw_id.clone());
+        }
+        let effective_id = if is_meaningful_hdc_id(&raw_id) {
+            raw_id
+        } else if clickable {
+            next_inherited.clone().unwrap_or(raw_id)
+        } else {
+            raw_id
+        };
+
+        if let Some(b) = attrs
+            .get("bounds")
+            .and_then(|v| v.as_str())
+            .and_then(parse_android_bounds)
         {
-            if let Some(b) = attrs
-                .get("bounds")
-                .and_then(|v| v.as_str())
-                .and_then(parse_android_bounds)
-            {
-                let cx = (((b[0] + b[2]) as f32) * 0.5 / sw).clamp(0.0, 1.0);
-                let cy = (((b[1] + b[3]) as f32) * 0.5 / sh).clamp(0.0, 1.0);
-                out.push(PrunedUiNode {
-                    ref_id: String::new(),
-                    role: if role.is_empty() {
-                        "Widget".to_string()
-                    } else {
-                        role
-                    },
-                    text: text.chars().take(64).collect(),
-                    content_desc: desc.chars().take(64).collect(),
-                    resource_id: res_id.chars().take(128).collect(),
-                    clickable,
-                    bounds: b,
-                    center_x: (cx * 1000.0).round() / 1000.0,
-                    center_y: (cy * 1000.0).round() / 1000.0,
-                });
+            let bw = b[2].saturating_sub(b[0]) as f32;
+            let bh = b[3].saturating_sub(b[1]) as f32;
+            let area_ratio = (bw * bh) / (sw * sh);
+            // 过滤掉无文本且占比超过 45% 的全屏背景容器，避免挤占控件预算
+            let is_giant_empty_wrapper =
+                own_text.is_empty() && desc.is_empty() && area_ratio > 0.45 && role != "Web";
+
+            let mut text = own_text;
+            // 对中小尺寸可点击容器（如 WebView 标签按钮），自动向上冒泡首个子文本
+            if clickable && text.is_empty() && desc.is_empty() && area_ratio < 0.30 {
+                if let Some(child_txt) = collect_first_descendant_text(node, 0) {
+                    text = child_txt;
+                }
+            }
+
+            let has_semantic = !text.is_empty()
+                || !desc.is_empty()
+                || (clickable && is_meaningful_hdc_id(&effective_id));
+            if !is_giant_empty_wrapper && (has_semantic || (clickable && area_ratio < 0.25)) {
+                let sig_label = if !text.is_empty() {
+                    text.clone()
+                } else if !desc.is_empty() {
+                    desc.clone()
+                } else {
+                    effective_id.clone()
+                };
+                if seen.insert((b[0], b[1], b[2], b[3], sig_label)) {
+                    let cx = (((b[0] + b[2]) as f32) * 0.5 / sw).clamp(0.0, 1.0);
+                    let cy = (((b[1] + b[3]) as f32) * 0.5 / sh).clamp(0.0, 1.0);
+                    out.push(PrunedUiNode {
+                        ref_id: String::new(),
+                        role: if role.is_empty() {
+                            "Widget".to_string()
+                        } else {
+                            role
+                        },
+                        text: text.chars().take(64).collect(),
+                        content_desc: desc.chars().take(64).collect(),
+                        resource_id: effective_id.chars().take(128).collect(),
+                        clickable,
+                        bounds: b,
+                        center_x: (cx * 1000.0).round() / 1000.0,
+                        center_y: (cy * 1000.0).round() / 1000.0,
+                    });
+                }
             }
         }
     }
@@ -591,7 +730,7 @@ fn collect_hdc_layout_nodes(
             if out.len() >= MAX_PRUNED_UI_NODES {
                 break;
             }
-            collect_hdc_layout_nodes(ch, sw, sh, out);
+            collect_hdc_layout_nodes(ch, sw, sh, next_inherited.as_deref(), seen, out);
         }
     }
 }
@@ -659,8 +798,8 @@ fn capture_host_pc_observation(
     let probe = probe_host_pc();
     #[cfg(target_os = "macos")]
     if probe.screen_recording_granted {
-        let tmp_path =
-            std::env::temp_dir().join(format!("wb-obs-host-{}.png", ulid::Ulid::generate()));
+        let tmp_path = crate::runtime::workbench_tmp_dir()
+            .join(format!("wb-obs-host-{}.png", ulid::Ulid::generate()));
         let ok = Command::new("/usr/sbin/screencapture")
             .args(["-x", "-D", "1", "-t", "png"])
             .arg(&tmp_path)

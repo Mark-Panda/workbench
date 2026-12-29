@@ -1,406 +1,92 @@
-export interface ApiErrorEnvelope {
-  code: string;
-  message: string;
-  request_id: string;
+export type DeviceReadiness = "ready" | "needs_authorization" | "unavailable";
+
+export interface DevicePrivacyHygienePolicy {
+  allowed_bundle_ids: string[];
+  blur_on_escape: boolean;
+  clear_clipboard_on_release: boolean;
+  force_stop_app_on_release: boolean;
+  clear_app_data_on_release: boolean;
 }
 
-export interface UserSummary {
-  id: string;
-  email: string;
+export interface LocalDeviceSummary {
+  edge_ref: string;
+  attach_session_id: string;
+  platform: string;
   display_name: string;
-  email_verified: boolean;
-  status: string;
-}
-
-export interface UserTenantSummary {
-  tenant_id: string;
-  name: string;
-  slug: string;
-  tenant_role: string;
-  authz_revision: number;
-}
-
-export interface AccountMe {
-  user: UserSummary;
-  tenants: UserTenantSummary[];
-}
-
-export interface LoginResult {
-  access_token: string;
-  expires_in: number;
-  user: UserSummary;
-  tenants: UserTenantSummary[];
-}
-
-export interface ProjectSummary {
-  id: string;
-  key_code: string;
-  name: string;
-  description: string | null;
-  project_role: string;
-  created_at: string;
-}
-
-export interface MyPermissions {
-  tenant_id: string;
-  project_id: string;
-  project_role: string;
-  authz_revision: number;
-  permissions: string[];
-}
-
-export type RunStatus =
-  | "queued"
-  | "running"
-  | "pausing"
-  | "paused_manual"
-  | "paused_waiting_device"
-  | "paused_waiting_model"
-  | "waiting_user"
-  | "waiting_reconcile"
-  | "stopping"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "timed_out";
-
-export type VisibilityScope = "private" | "project";
-
-export interface RunCounts {
-  total: number;
-  passed: number;
-  failed: number;
-  completed: number;
-  unknown: number;
-}
-
-export interface RunSummary {
-  test_run_id: string;
-  name: string;
-  status: RunStatus;
-  visibility_scope: VisibilityScope;
-  deadline_at: string | null;
-  projection_version: number;
-  observed_at: string;
-  reason_code?: string;
-  cleanup_pending: boolean;
-  counts: RunCounts;
-  allowed_actions: string[];
-}
-
-export interface RunListResponse {
-  items: RunSummary[];
-  next_cursor: string | null;
-}
-
-export interface ActiveStep {
-  execution_id: string;
-  case_id: string;
-  current_step: number;
-  total_steps: number;
-}
-
-export interface LiveMatrix {
-  run: RunSummary;
-  stream_cursor: string;
-  active_steps: ActiveStep[];
-}
-
-export interface EvidenceItem {
-  artifact_id: string;
-  content_type: string;
-}
-
-export interface FrozenItemReport {
-  execution_id: string;
-  case_id: string;
-  case_record_id: string;
-  case_revision: number;
-  title: string;
-  state: string;
-  first_outcome: string | null;
-  latest_outcome: string | null;
-  attempt_count: number;
-  acceptance_id?: string | null;
-  frozen_steps?: unknown;
-  verdict_reason?: string | null;
-  failure_category?: string | null;
-  execution_path?: string | null;
-  environment_fingerprint?: Record<string, unknown> | null;
-  artifact_id?: string | null;
-  executed_at?: string | null;
-}
-
-export interface RunReport {
-  run: RunSummary;
-  evidence: EvidenceItem[];
-  items?: FrozenItemReport[];
-}
-
-export interface ReviewedCaseListItem {
-  id: string;
-  title: string;
-  revision: number;
-  base_record_id: string | null;
-  acceptance_id: string | null;
-}
-
-export interface AcceptedRun {
-  test_run_id: string;
-  status: RunStatus;
-}
-
-export interface PrdMindmapLeafCase {
-  acceptance_id: string;
-  title: string;
-  platform?: string;
-  priority?: string;
-  test_case_id?: string | null;
-  base_record_id?: string | null;
-}
-
-export interface PrdMindmapScenario {
-  title: string;
-  cases: PrdMindmapLeafCase[];
-}
-
-export interface PrdMindmapModule {
-  title: string;
-  scenarios: PrdMindmapScenario[];
-}
-
-export interface PrdMindmapTree {
-  root: string;
-  modules: PrdMindmapModule[];
-}
-
-export interface DraftCaseSummary {
-  test_case_id: string;
-  acceptance_id: string | null;
-  title: string;
-  module_path?: string | null;
-  platform?: string;
-  preconditions?: string | null;
-  steps_spec?: unknown;
-  review_status: string;
-  revision: number;
-  base_record_id: string | null;
-  base_app_token?: string | null;
-  base_table_id?: string | null;
-  feishu_record_url?: string | null;
-  sync_state?: string | null;
-  last_synced_revision?: number | null;
-  has_unsynced_changes?: boolean;
-  archived?: boolean;
-}
-
-export interface TestCaseRevision {
-  revision: number;
-  title: string;
-  acceptance_id: string | null;
-  module_path: string | null;
-  platform: string;
-  preconditions: string | null;
-  steps_spec: unknown;
-  source: string;
-  change_reason: string | null;
-  created_by: string | null;
-  created_at: string;
-}
-
-export interface TestCaseSyncOutcome {
-  test_case_id: string;
-  operation_key: string;
-  state: string;
-  base_record_id: string | null;
-}
-
-export interface TestCaseEditResult {
-  case: DraftCaseSummary;
-  sync: TestCaseSyncOutcome | null;
-}
-
-export interface CaseContentSnapshot {
-  title: string;
-  acceptance_id: string | null;
-  module_path: string | null;
-  platform: string;
-  preconditions: string | null;
-  steps_spec: unknown;
-}
-
-export interface ProposalItem {
-  item_id: string;
-  action: "update" | "create" | "archive" | string;
-  case_id: string | null;
-  base_revision: number | null;
-  before: CaseContentSnapshot | null;
-  after: CaseContentSnapshot | null;
-  changed_fields: string[];
-  change_reason: string | null;
-  current_revision: number | null;
-  stale: boolean;
-  case_title: string | null;
-}
-
-export interface CaseChangeProposal {
-  id: string;
-  session_id: string;
-  status: string;
-  summary: string;
-  items: ProposalItem[];
-  created_at: string;
-  updated_at: string;
-  applied_at: string | null;
-}
-
-export interface CaseEditMessage {
-  id: string;
-  role: "user" | "assistant" | string;
-  content: string;
-  proposal_id: string | null;
-  created_at: string;
-}
-
-export interface CaseEditSession {
-  id: string;
-  prd_document_id: string;
-  title: string;
-  status: string;
-  scope_case_ids: string[];
-  agent_id: string | null;
-  agent_name: string | null;
-  messages: CaseEditMessage[];
-  proposal: CaseChangeProposal | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface CaseEditSessionSummary {
-  id: string;
-  prd_document_id: string;
-  title: string;
-  status: string;
-  agent_id: string | null;
-  agent_name: string | null;
-  scope_case_ids: string[];
-  latest_proposal_status: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface ProposalConflict {
-  item_id: string;
-  case_id: string | null;
-  reason: string;
-  base_revision: number | null;
-  current_revision: number | null;
-}
-
-export interface ProposalApplyResult {
-  proposal: CaseChangeProposal;
-  applied_item_ids: string[];
-  conflicts: ProposalConflict[];
-  sync_results: TestCaseSyncOutcome[];
-}
-
-export interface SyncConflictSide {
-  title: string;
-  steps_spec: unknown;
-  revision: number | null;
-}
-
-export interface SyncConflictDetail {
-  operation_key: string;
-  case_id: string;
-  base: SyncConflictSide | null;
-  local: SyncConflictSide;
-  remote: SyncConflictSide;
-}
-
-export interface CasePreflightIssue {
-  code: string;
-  message: string;
-}
-
-export interface CasePreflightResult {
-  executable: boolean;
-  normalized_assertion: string | null;
-  errors: CasePreflightIssue[];
-  warnings: CasePreflightIssue[];
-}
-
-export interface RequirementImportJob {
-  id: string;
-  source_ref: string;
-  revision: string;
-  state: "queued" | "running" | "succeeded" | "failed" | "needs_reconciliation";
-  stage: "queued" | "reading" | "drafting" | "publishing" | "saving" | "done";
-  error_message: string | null;
-  prd_document_id: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface PrdDocumentSummary {
-  prd_document_id: string;
-  title: string;
+  masked_identity: string;
+  readiness: DeviceReadiness;
+  readiness_reason: string;
+  capabilities: string[];
+  allow_schedule: boolean;
   visibility_scope: string;
-  status: string;
-  source_revision: string;
-  source_uri?: string | null;
-  feishu_doc_url?: string | null;
-  split_agent_id?: string | null;
-  split_agent_name?: string | null;
-  mindmap_json?: PrdMindmapTree | null;
-  mindmap_feishu_url?: string | null;
-  mindmap_whiteboard_token?: string | null;
-  raw_content?: string;
-  updated_at: string;
-  cases: DraftCaseSummary[];
+  privacy_policy: DevicePrivacyHygienePolicy;
+  transport_mode: string;
+  active_run_id: string | null;
 }
 
-export interface RequirementBaselineSummary {
+export interface StoragePathsInfo {
+  root_dir: string;
+  data_dir: string;
+  artifacts_dir: string;
+  scripts_builtin_dir: string;
+  scripts_custom_dir: string;
+  skills_dir: string;
+  exports_dir: string;
+  tmp_dir: string;
+  workspace_dir: string;
+}
+
+export interface LocalRuntimeStatus {
+  mode: string;
+  prevent_sleep: boolean;
+  os_type: string;
+  hostname: string;
+  local_device_count: number;
+}
+
+export interface DependencyHealthItem {
   id: string;
-  baseline_no: string;
-  source_revision: string;
+  name: string;
   status: string;
-  prd_document_id: string | null;
-  approved_at: string;
-  withdrawn_reason: string | null;
+  version: string | null;
+  detail: string;
 }
 
-export interface SyncOperation {
-  connector_id: string;
-  direction: string;
-  operation_key: string;
-  state: string;
-  reference: Record<string, unknown>;
-  attempts: number;
-  updated_at: string;
+export interface HostPackageCheckItem {
+  id: string;
+  name: string;
+  target_platform: string;
+  required_for_connected: boolean;
+  status: "ready" | "missing" | "needs_authorization" | string;
+  installed_path: string | null;
+  version: string | null;
+  auto_installable: boolean;
+  detail: string;
 }
 
-export interface CandidateDetail {
-  candidate_id: string;
-  registration_key: string;
-  baseline_id: string;
-  baseline_status: string;
-  repo_id: string;
-  pipeline_id: string;
-  commit_sha: string;
-  artifact_digest: string;
-  environment_version: string;
-  policy_version: string;
-  required_case_ids: string[];
-  evaluation_seq: number;
-  gate_mode: string;
-  gate_status: string;
-  blocking_reasons: string[];
-  required_passed_count: number;
-  required_total_count: number;
-  deployment_status: string;
-  deployed_at: string | null;
-  created_at: string;
+export interface DeviceDebugCheckStep {
+  check_name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DeviceAutoDebugReport {
+  edge_ref: string;
+  display_name: string;
+  platform: string;
+  comm_ok: boolean;
+  action_taken: string;
+  next_hint: string | null;
+  checks: DeviceDebugCheckStep[];
+}
+
+export interface HostProvisionReport {
+  connected_platforms: string[];
+  packages: HostPackageCheckItem[];
+  installed_actions: string[];
+  device_reports: DeviceAutoDebugReport[];
+  all_connected_ready: boolean;
+  summary: string;
 }
 
 export type CodingCliKind = "claude_code" | "codex" | "gemini_cli" | "open_code";
@@ -410,831 +96,132 @@ export interface CodingCliCandidate {
   acp_entrypoint_detected: boolean;
 }
 
-export interface WasmAssertionResult {
-  outcome: "passed" | "failed" | "timed_out" | "invalid_module" | "execution_error";
-  duration_ms: number;
+export interface AuthorizedCodeWorkspace {
+  workspace_path: string;
+  isolation_mode: string;
+  git_branch: string | null;
+  aiignore_count: number;
 }
 
-export interface EdgeAgentSummary {
-  id: string;
-  project_id: string | null;
-  owner_user_id: string | null;
-  visibility_scope: string;
-  agent_mode: string;
-  hostname: string;
-  os_type: string;
-  app_version: string;
-  status: string;
-  last_seen_at: string | null;
-  created_at: string;
-  coding_cli_inventory?: CodingCliCandidate[];
+export interface EdgeRevokeResult {
+  edge_ref: string;
+  revoked_run_id: string | null;
+  hygiene_applied: boolean;
+  reason: string;
 }
 
-export interface IssueEdgeTokenResult {
-  agent_id: string;
-  token: string;
-  deep_link: string;
-  visibility_scope: string;
+export interface PrunedUiNode {
+  ref_id: string;
+  role: string;
+  text: string;
+  content_desc: string;
+  resource_id: string;
+  clickable: boolean;
+  bounds: [number, number, number, number];
+  center_x: number;
+  center_y: number;
 }
 
-export interface BotPreferences {
-  blocked: boolean;
-  failed: boolean;
-  completed: boolean;
-  milestones: boolean;
-  test_reports?: boolean;
-  approvals?: boolean;
+export interface LocalDeviceObservation {
+  edge_ref: string;
+  ok: boolean;
+  width: number;
+  height: number;
+  mime_type: string;
+  image_b64: string;
+  dhash_hex: string;
+  ui_tree: PrunedUiNode[];
+  error: string | null;
 }
 
-export interface FeishuConnectionSummary {
-  id: string;
-  mode: string;
-  app_name: string;
-  feishu_tenant_key: string;
-  app_id: string;
-  status: string;
-  webhook_path: string;
+export interface LocalDeviceActionResult {
+  edge_ref: string;
+  ok: boolean;
+  summary: string;
+  privacy_blurred: boolean;
 }
 
-export interface BindAttemptCreated {
-  attempt_id: string;
-  connection_id: string;
-  mode: string;
-  state: string;
-  challenge: string;
-  expires_at: string;
-  webhook_path: string;
-}
-
-export interface BindAttemptStatus {
-  id: string;
-  connection_id: string;
-  mode: string;
-  state: string;
-  feishu_open_id_masked: string | null;
-  feishu_tenant_key: string | null;
-  expires_at: string;
-  verified_at: string | null;
-  confirmed_at: string | null;
-}
-
-export interface PersonalBotBinding {
-  binding_id: string;
-  mode: string;
-  connection_id: string;
-  app_name: string;
-  app_id: string;
-  feishu_open_id_masked: string;
-  status: string;
-  binding_version: number;
-  config_version: number;
-  etag: string;
-  preferences: BotPreferences;
-  activated_at: string | null;
-}
-
-export interface OutboxDeliverySummary {
-  id: string;
-  notice_kind: string;
-  state: string;
-  attempts: number;
-  last_error_code: string | null;
-  created_at: string;
-}
-
-export interface PersonalBotOverview {
-  active_binding: PersonalBotBinding | null;
-  latest_attempt: BindAttemptStatus | null;
-  shared_connections: FeishuConnectionSummary[];
-  recent_deliveries: OutboxDeliverySummary[];
-}
-
-export interface MyRunItem {
-  test_run_id: string;
-  project_id: string;
-  name: string;
-  visibility_scope: string;
-  status: RunStatus;
-  summary_metrics: Record<string, unknown>;
-  created_at: string;
-}
-
-export type ModelCapability = "chat" | "vision" | "realtime" | "code" | "embedding";
-export type WorkloadProfile = "chat" | "vision" | "realtime" | "code" | "summary" | "embedding";
-
-export interface LlmProviderSummary {
-  id: string;
-  name: string;
-  provider_type: string;
-  access_mode: "public" | "cloud_vpc";
-  base_url: string;
-  key_present: boolean;
-  revoked_at: string | null;
-  config_version: number;
-  etag: string;
-  last_check: {
-    check_id?: string;
-    status?: string;
-    reason_code?: string | null;
-    latency_ms?: number;
-    checked_at?: string;
-  };
-  enabled: boolean;
-  enabled_model_count: number;
-  updated_at: string;
-}
-
-export interface LlmModelSummary {
-  id: string;
-  provider_id: string;
-  provider_name: string;
-  upstream_model_id: string;
-  display_name: string;
-  capabilities: ModelCapability[];
-  scope: "tenant" | "projects";
-  project_ids: string[];
-  embedding_dimensions: number | null;
-  embedding_space_id: string | null;
-  config_version: number;
-  verified_version: number | null;
-  is_verified_current: boolean;
-  etag: string;
-  last_check: {
-    check_id?: string;
-    status?: string;
-    reason_code?: string | null;
-    latency_ms?: number;
-    checked_at?: string;
-  };
-  enabled: boolean;
-  route_references: string[];
-  agent_reference_count: number;
-  updated_at: string;
-}
-
-export interface LlmCheckResult {
-  id: string;
-  target_kind: "provider" | "model";
-  target_id: string;
-  target_config_version: number;
-  status: "running" | "succeeded" | "failed";
-  reason_code: string | null;
-  latency_ms: number | null;
-  checked_at: string | null;
-}
-
-export interface ModelBenchmarkResult {
-  id: string;
-  suite_version: string;
-  config_version: number;
-  passed_cases: number;
-  cases: Array<{
-    case_id: string;
-    passed: boolean;
-    latency_ms: number;
-    total_tokens: number | null;
-    reason_code: string | null;
-  }>;
-}
-
-export interface LlmRouteEntry {
-  profile: WorkloadProfile;
-  primary_model_id: string | null;
-  fallback_model_id: string | null;
-}
-
-export interface LlmRoutingConfig {
-  version: number;
-  etag: string;
-  routes: LlmRouteEntry[];
-  updated_at: string | null;
-}
-
-export interface HubModelOption {
-  id: string;
-  display_name: string;
-  capabilities: ModelCapability[];
-}
-
-export interface HubModelCatalog {
-  models: HubModelOption[];
-  default_route: LlmRouteEntry | null;
-}
-
-// --- Device Resource Center (08 专册) ---
-export interface DevicePrivacyPolicy {
-  allowed_bundle_ids: string[];
-  blur_on_escape: boolean;
-  clear_clipboard_on_release: boolean;
-  force_stop_app_on_release: boolean;
-  clear_app_data_on_release: boolean;
-}
-
-export interface DeviceDiscoveryItem {
-  discovery_id: string;
-  edge_agent_id: string;
-  agent_hostname: string;
-  platform: string;
-  display_name: string;
-  suggested_name?: string;
-  masked_identity: string;
-  attach_session_id: string;
-  readiness: string;
-  present: boolean;
-  capabilities: string[];
-  seen_at: string;
-  transfer_candidate_device_id: string | null;
-  transfer_source_agent_id: string | null;
-}
-
-export interface DeviceScanResult {
-  scanned_agents: number;
-  online_agents: number;
-  total_devices_observed: number;
-  online_registered_devices: number;
-  pending_discoveries: number;
-  message: string;
-}
-
-export interface RegisteredDevice {
-  id: string;
-  project_id: string | null;
-  edge_agent_id: string;
-  agent_hostname: string;
-  agent_status?: string;
-  agent_mode?: string;
-  agent_last_seen_at?: string | null;
-  effective_online?: boolean;
-  owner_display_name?: string | null;
-  standard_name?: string;
-  binding_generation: number;
-  masked_identity: string;
-  name: string;
-  platform: string;
-  os_version: string | null;
-  tags: string[];
-  visibility_scope: "owner_only" | "project" | "tenant" | string;
-  privacy_policy: Partial<DevicePrivacyPolicy>;
-  allow_schedule: boolean;
-  registry_state: string;
-  status: string;
-  owner_user_id: string | null;
-  config_version: number;
-  etag: string;
-  last_seen_at: string | null;
-}
-
-export interface DeviceListSummary {
-  total: number;
-  ready_schedulable: number;
-  offline: number;
-  disabled: number;
-}
-
-export interface DeviceListResponse {
-  items: RegisteredDevice[];
-  summary: DeviceListSummary;
-}
-
-export interface DeviceLeaseSummary {
-  lease_id: string;
-  device_id: string;
-  edge_agent_id: string;
-  binding_generation: number;
-  lease_epoch: number;
-  holder_user_id: string;
-  holder_display_name: string;
-  state: "active" | "releasing" | "quarantined" | "released" | "expired" | string;
-  acquired_at: string;
-  expires_at: string;
-  released_at: string | null;
-  hygiene_confirmed_at: string | null;
-  hygiene_detail: string | null;
-  etag: string;
-  is_held_by_me: boolean;
-}
-
-export interface ViewportTicket {
-  ticket: string;
-  tunnel_ws_url: string;
-  device_id: string;
-  binding_generation: number;
-  can_control: boolean;
-  lease_id: string | null;
-  lease_epoch: number | null;
-  expires_at: string;
-}
-
-export interface LeaseWithTicket {
-  lease: DeviceLeaseSummary;
-  viewport: ViewportTicket;
-}
-
-export interface TestPoolDevice {
-  id: string;
-  name: string;
-  platform: string;
-  os_version: string | null;
-  tags: string[];
-  visibility_scope: string;
-  allow_schedule: boolean;
-  registry_state: string;
-  status: string;
-  binding_generation: number;
-  edge_agent_id: string;
-  agent_hostname: string;
-  tunnel_online: boolean;
-  can_view_stream: boolean;
-  can_takeover: boolean;
-  active_lease: DeviceLeaseSummary | null;
-}
-
-export type ViewportServerEvent =
+export type ViewportControlAction =
   | {
-      type: "stream_meta";
-      width: number;
-      height: number;
-      transport: string;
-      privacy_blurred: boolean;
-      edge_online: boolean;
+      action: "manual_pointer";
+      kind: string;
+      from_x: number;
+      from_y: number;
+      to_x?: number;
+      to_y?: number;
+      duration_ms?: number;
     }
   | {
-      type: "webrtc_signal";
-      from_edge_id: string;
-      signal: Record<string, unknown>;
+      action: "manual_input_text";
+      text: string;
+      submit?: boolean;
+      clear_first?: boolean;
     }
   | {
-      type: "control_state";
-      mode: string;
-      can_control: boolean;
-      controller_user_id: string | null;
-      lease_id: string | null;
-      lease_epoch: number | null;
-      viewers: Array<{ id: string; name: string }>;
+      action: "manual_key";
+      key: string;
     }
   | {
-      type: "frame_update";
-      width: number;
-      height: number;
-      privacy_blurred: boolean;
-      mime_type: string;
-      frame_b64: string;
-      caption?: string | null;
+      action: "navigate_url";
+      url: string;
+      reuse_single_tab?: boolean;
     }
   | {
-      type: "command_ack";
-      call_uid: string;
-      ok: boolean;
-      summary: string;
-      privacy_blurred?: boolean;
-    }
-  | {
-      type: "telemetry_tick";
-      cpu_pct: number;
-      mem_mb: number;
-      temp_c?: number | null;
-      battery_pct?: number | null;
-    }
-  | {
-      type: "control_rejected";
-      code: string;
-      message: string;
-    }
-  | {
-      type: "session_closed";
-      reason: string;
+      action: "launch_app";
+      bundle_name: string;
+      ability_name?: string;
     };
 
-// --- AI Hub: Agents / SKILLs / MCP Servers (02 & 03 专册) ---
-export type AgentCategory = "test" | "ops" | "dev" | "prd" | "general";
-export type ToolSafetyPolicy =
-  | "read_only"
-  | "mutating_single"
-  | "critical_four_eyes"
-  | "blocked";
+// ============================================================================
+// 模型配置
+// ============================================================================
 
-export interface AgentItem {
+export type LlmProviderType =
+  | "openai_compatible"
+  | "deepseek"
+  | "anthropic"
+  | "gemini"
+  | "ollama"
+  | "openrouter";
+
+export type ModelCapability = "chat" | "vision" | "realtime" | "code" | "embedding";
+
+export interface LlmModelItem {
   id: string;
-  project_id: string | null;
-  visibility_scope: string;
   name: string;
-  category: AgentCategory | string;
-  description: string;
-  system_prompt: string;
-  model_mode: "default" | "pinned" | string;
-  primary_model_id: string | null;
-  fallback_model_id: string | null;
-  primary_model_label: string;
-  temperature: number;
-  bound_skill_ids: string[];
-  bound_mcp_ids: string[];
-  max_steps: number;
-  timeout_seconds: number;
-  is_builtin: boolean;
-  version: number;
+  provider: LlmProviderType | string;
+  base_url: string;
+  model_name: string;
+  api_key_present: boolean;
+  supports_vision: boolean;
+  capabilities: ModelCapability[];
+  embedding_dimensions: number | null;
+  embedding_space_key: string | null;
+  is_default: boolean;
   enabled: boolean;
-  created_by: string | null;
-  updated_at: string;
-}
-
-export interface UpsertAgentPayload {
-  name: string;
-  category: string;
-  description: string;
-  system_prompt: string;
-  visibility_scope: "private" | "project";
-  model_mode: "default" | "pinned";
-  primary_model_id?: string | null;
-  fallback_model_id?: string | null;
-  temperature: number;
-  bound_skill_ids: string[];
-  bound_mcp_ids: string[];
-  max_steps: number;
-  timeout_seconds: number;
-  enabled: boolean;
-}
-
-export interface ToolPolicyPreview {
-  mcp_name: string;
-  tool_name: string;
-  policy: ToolSafetyPolicy | string;
-  dry_run_disposition: string;
-}
-
-export interface RecalledMemoryRef {
-  id: string;
-  scope: string;
-  memory_type: string;
-  title: string;
-  final_score: number;
-  is_pinned: boolean;
-}
-
-export interface DebugRunAgentResponse {
-  response_text: string;
-  model_used: string;
-  live_model_invoked: boolean;
-  matched_skills: string[];
-  recalled_memories?: RecalledMemoryRef[];
-  tool_policy_preview: ToolPolicyPreview[];
-  dry_run_only: boolean;
-  latency_ms: number;
-}
-
-export interface SkillItem {
-  id: string;
-  project_id: string | null;
-  owner_user_id: string | null;
-  visibility_scope: string;
-  name: string;
-  category: string;
-  description: string;
-  content_md: string;
-  required_mcps: string[];
-  version: number;
-  enabled: boolean;
-  updated_at: string;
-}
-
-export interface UpsertSkillPayload {
-  name: string;
-  category: string;
-  description: string;
-  content_md: string;
-  visibility_scope: "private" | "project";
-  required_mcps: string[];
-  enabled: boolean;
-}
-
-export interface McpServerItem {
-  id: string;
-  project_id: string | null;
-  owner_user_id: string | null;
-  visibility_scope: string;
-  name: string;
-  transport: string;
-  endpoint_url: string;
-  credential_present: boolean;
-  tool_policies: Record<string, string>;
-  enabled: boolean;
-  updated_at: string;
-}
-
-export interface UpsertMcpServerPayload {
-  name: string;
-  transport: string;
-  endpoint_url: string;
-  visibility_scope: "private" | "project";
-  credential?: string;
-  tool_policies: Record<string, string>;
-  enabled: boolean;
-}
-
-export interface McpDiscoveredTool {
-  name: string;
-  description: string;
-  suggested_policy?: ToolSafetyPolicy | string;
-}
-
-export interface McpProbeResult {
-  ok: boolean;
-  server_name: string | null;
-  server_version: string | null;
-  protocol_version: string | null;
-  latency_ms: number;
-  tools: McpDiscoveredTool[];
-  message: string;
-}
-
-// --- Workspace Overview & Unified Inbox ---
-export interface ProjectOverview {
-  project_id: string;
-  active_runs: number;
-  completed_runs: number;
-  open_interventions: number;
-  draft_prds: number;
-  approved_baselines: number;
-  total_candidates: number;
-  blocked_candidates: number;
-  registered_devices: number;
-  pending_discoveries: number;
-  enabled_agents: number;
-  enabled_skills: number;
-  enabled_mcps: number;
-}
-
-export interface InboxInterventionChoice {
-  id: string;
-  label: string;
-}
-
-export interface InboxInterventionItem {
-  id: string;
-  project_id: string;
-  test_run_id: string;
-  run_name: string;
-  reason_code: string;
-  prompt_summary: string;
-  allowed_choices: InboxInterventionChoice[];
-  etag: string;
   created_at: string;
-}
-
-export interface InboxDraftPrdItem {
-  prd_document_id: string;
-  project_id: string;
-  title: string;
   updated_at: string;
 }
 
-export interface InboxDeviceDiscoveryItem {
-  discovery_id: string;
-  edge_agent_id: string;
-  display_name: string;
-  platform: string;
-  readiness: string;
-  seen_at: string;
+export interface UpsertLlmModelPayload {
+  name: string;
+  provider: LlmProviderType | string;
+  base_url: string;
+  model_name: string;
+  api_key?: string;
+  supports_vision: boolean;
+  capabilities?: ModelCapability[];
+  embedding_dimensions?: number | null;
+  embedding_space_key?: string | null;
+  is_default: boolean;
+  enabled: boolean;
 }
 
-export interface UnifiedInbox {
-  total_count: number;
-  interventions: InboxInterventionItem[];
-  draft_prds: InboxDraftPrdItem[];
-  pending_devices: InboxDeviceDiscoveryItem[];
-}
-
-// --- Governance: Members, Overrides, Invitations & Audit Hash Chain (12 专册) ---
-export type ProjectRoleName = "maintainer" | "developer" | "qa" | "sre" | "viewer";
-export type TenantRoleName = "owner" | "admin" | "member" | "viewer";
-
-export interface ProjectMemberItem {
-  user_id: string;
-  email: string;
-  display_name: string;
-  project_role: ProjectRoleName | string;
-  created_at: string;
-}
-
-export interface PermissionOverrideItem {
-  permission_key: string;
-  effect: "allow" | "deny";
-  expires_at: string | null;
-}
-
-export interface ProjectAssignmentSpec {
-  project_id: string;
-  project_role: ProjectRoleName;
-}
-
-export interface InvitationSummaryItem {
-  id: string;
-  email: string;
-  tenant_role: TenantRoleName | string;
-  project_assignments: ProjectAssignmentSpec[];
-  expires_at: string;
-  accepted_at: string | null;
-  revoked_at: string | null;
-}
-
-export interface AuditLogItem {
-  id: string;
-  tenant_id: string;
-  project_id: string | null;
-  actor_id: string;
-  actor_type: string;
-  action: string;
-  target_type: string;
-  target_id: string;
-  detail: Record<string, unknown>;
-  prev_hash: string;
-  entry_hash: string;
-  created_at: string;
-}
-
-export interface AuditLogListResponse {
-  items: AuditLogItem[];
-  hash_chain_valid?: boolean;
-}
-
-export type DeviceAgentMode = "turn_based" | "realtime_stream";
-
-export interface DeviceTestCaseItem {
-  id: string;
-  project_id: string;
-  prd_id?: string | null;
-  owner_user_id: string | null;
-  visibility_scope: string;
-  title: string;
-  platform: string;
-  revision: number;
-  review_status: "draft" | "reviewed" | "archived";
-  preconditions: string | null;
-  steps_spec: unknown;
-  tags: string[];
-  updated_at: string;
-}
-
-export interface CreateDeviceTestCasePayload {
-  title: string;
-  platform: string;
-  preconditions?: string | null;
-  steps_spec: unknown;
-  tags?: string[];
-  visibility_scope?: "private" | "project";
-}
-
-export interface DeviceAgentStep {
-  id: string;
-  step_index: number;
-  mode: DeviceAgentMode | string;
-  thought: string;
-  action_type: string;
-  action_payload: Record<string, unknown>;
-  input_payload?: Record<string, unknown>;
-  output_payload?: Record<string, unknown>;
-  receipt_ok: boolean;
-  receipt_summary: string;
-  dhash_hex: string | null;
-  changed_bits: number;
-  ui_nodes_count: number;
-  before_artifact_id: string | null;
-  after_artifact_id: string | null;
-  duration_ms: number;
-  created_at: string;
-}
-
-export interface DeviceAgentEvidenceProofFile {
-  artifact_id: string;
-  artifact_kind: string;
-  file_name: string;
-  content_type: string;
-  size_bytes: number;
-  sha256: string;
-}
-
-export interface DeviceAgentEvidenceSummary {
-  purpose?: "trial" | "acceptance";
-  case_snapshot?: {
-    id: string;
-    title: string;
-    revision: number;
-    review_status: string;
-    preconditions?: string | null;
-    steps_spec: unknown;
-  } | null;
-  assertions?: { id: string; step_index: number; expected: string; verification: string }[];
-  credential_usage?: "historical_unverified";
-  executor?: {
-    user_id: string;
-    display_name: string;
-    email: string;
-    project_role?: string;
-  };
-  target_device?: {
-    device_id: string;
-    device_name: string;
-    platform: string;
-    model: string;
-    edge_agent_id: string;
-    edge_hostname: string;
-    lease_id?: string;
-  };
-  used_credentials?: Array<{
-    credential_id: string;
-    label: string;
-    target_scope: string;
-    username_masked: string;
-    injection_protocol: string;
-  }>;
-  metrics?: {
-    engine?: string;
-    total_steps?: number;
-    passed_steps?: number;
-    failed_steps?: number;
-    total_duration_ms?: number;
-    compactions_triggered?: number;
-  };
-  proof_files?: DeviceAgentEvidenceProofFile[];
-  feishu_delivery?: {
-    state?: string;
-    reason?: string;
-    message_id?: string | null;
-    error_code?: string | null;
-    dispatched_at?: string;
-  };
-}
-
-export interface DeviceAgentRun {
-  id: string;
-  project_id: string;
-  device_id: string;
-  edge_agent_id: string;
-  owner_user_id: string;
-  visibility_scope: string;
-  agent_id?: string | null;
-  agent_name?: string | null;
-  prd_document_id?: string | null;
-  test_case_id?: string | null;
-  test_case_title?: string | null;
-  mode: DeviceAgentMode | string;
-  goal: string;
-  max_steps: number;
-  status: "running" | "completed" | "failed" | "cancelled" | "circuit_broken" | string;
-  acceptance_outcome?: "pending" | "passed" | "failed" | "unverified";
-  verdict: string | null;
-  model_name: string | null;
-  stream_frames_observed: number;
-  stream_frames_skipped_static: number;
-  started_at: string;
-  finished_at: string | null;
-  evidence_summary?: DeviceAgentEvidenceSummary | null;
-  steps?: DeviceAgentStep[];
-}
-
-export interface TestCredentialItem {
-  id: string;
-  project_id: string;
-  owner_user_id: string;
-  visibility_scope: "private" | "project" | string;
-  label: string;
-  target_scope: string;
-  username: string;
-  masked_password: string;
-  notes: string;
-  updated_at: string;
-}
-
-export interface CreateTestCredentialPayload {
-  label: string;
-  target_scope?: string;
-  username: string;
-  password: string;
-  notes?: string;
-  visibility_scope?: "private" | "project";
-}
-
-export interface StartBatchDeviceAgentRunPayload {
-  purpose?: "trial" | "acceptance";
-  agent_id?: string | null;
-  test_case_ids: string[];
-  device_ids: string[];
-  mode: DeviceAgentMode;
-  max_steps?: number;
-  stream_fps?: number;
-  dhash_threshold?: number;
-  hybrid_ui_tree?: boolean | null;
-  credential_ids?: string[];
-  prd_document_id?: string | null;
-  goal?: string;
-}
-
-export interface BatchRunDispatchResult {
-  started: DeviceAgentRun[];
-  errors: Array<{
-    device_id: string;
-    test_case_id: string | null;
-    reason: string;
-  }>;
+export interface DiscoverRemoteModelsPayload {
+  provider: LlmProviderType | string;
+  base_url: string;
+  api_key?: string;
+  saved_model_id?: string | null;
 }
 
 export interface DiscoveredModelItem {
@@ -1249,21 +236,165 @@ export interface DiscoveredModelItem {
   already_added: boolean;
 }
 
-export interface DiscoverProviderModelsResult {
-  provider_id: string;
-  provider_name: string;
+export interface DiscoverRemoteModelsResult {
+  provider: string;
+  base_url: string;
   fetched_count: number;
   latency_ms: number;
   items: DiscoveredModelItem[];
 }
 
-export interface FeishuLongConnStatus {
+export interface BenchmarkCaseResult {
+  case_id: string;
+  passed: boolean;
+  latency_ms: number;
+  total_tokens: number | null;
+  reason_code: string | null;
+}
+
+export interface ModelBenchmarkResult {
+  id: string;
+  model_id: string;
+  suite_version: string;
+  passed_cases: number;
+  total_cases: number;
+  avg_latency_ms: number;
+  cases: BenchmarkCaseResult[];
+  created_at: string;
+}
+
+export interface ModelProbeResult {
+  ok: boolean;
+  latency_ms: number;
+  response_model: string | null;
+  detail: string;
+}
+
+// ============================================================================
+// SKILL 管理
+// ============================================================================
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  content_md: string;
+  required_mcps: string[];
+  bundle_dir: string | null;
+  bundled_files: string[];
   enabled: boolean;
-  connected: boolean;
-  connection_id: string | null;
-  app_id: string | null;
-  bot_name: string | null;
-  bot_open_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertSkillPayload {
+  name: string;
+  category: string;
+  description: string;
+  content_md: string;
+  required_mcps: string[];
+  enabled: boolean;
+}
+
+export interface ImportSkillArchiveResult {
+  archive_name: string;
+  imported: SkillItem[];
+  updated: SkillItem[];
+  skipped: string[];
+}
+
+// ============================================================================
+// MCP 管理
+// ============================================================================
+
+export type ToolSafetyPolicy = "read_only" | "confirm" | "blocked";
+
+export interface McpToolSchema {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface McpServerItem {
+  id: string;
+  name: string;
+  transport: string;
+  endpoint_url: string;
+  credential_present: boolean;
+  tool_policies: Record<string, string>;
+  discovered_tools: McpToolSchema[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertMcpServerPayload {
+  name: string;
+  transport: string;
+  endpoint_url: string;
+  credential?: string;
+  tool_policies: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  server_name: string | null;
+  server_version: string | null;
+  protocol_version: string | null;
+  latency_ms: number;
+  tools: McpToolSchema[];
+  message: string;
+}
+
+// ============================================================================
+// Agent 管理（含 1-to-1 飞书机器人绑定）
+// ============================================================================
+
+export type AgentCategory = "prd" | "test" | "device" | "dev" | "ops" | "general";
+
+export interface AgentItem {
+  id: string;
+  name: string;
+  category: AgentCategory | string;
+  description: string;
+  system_prompt: string;
+  model_id: string | null;
+  model_label: string;
+  temperature: number;
+  max_steps: number;
+  bound_skill_ids: string[];
+  bound_mcp_ids: string[];
+  feishu_bot_id: string | null;
+  feishu_bot_name: string | null;
+  enabled: boolean;
+  is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertAgentPayload {
+  name: string;
+  category: AgentCategory | string;
+  description: string;
+  system_prompt: string;
+  model_id: string | null;
+  temperature: number;
+  max_steps: number;
+  bound_skill_ids: string[];
+  bound_mcp_ids: string[];
+  feishu_bot_id: string | null;
+  enabled: boolean;
+}
+
+// ============================================================================
+// 飞书机器人管理（严格 1-to-1 Agent 绑定 + 长连接状态）
+// ============================================================================
+
+export interface FeishuBotConnStatus {
+  bot_id: string;
+  state: "stopped" | "connecting" | "connected" | "error" | string;
   endpoint_host: string | null;
   last_connected_at: string | null;
   last_event_at: string | null;
@@ -1271,301 +402,563 @@ export interface FeishuLongConnStatus {
   last_error: string | null;
 }
 
-export interface FeishuBotDebugProbeResult {
-  auth_ok: boolean;
+export interface FeishuBotItem {
+  id: string;
+  name: string;
+  description: string;
+  app_id: string;
+  app_secret_present: boolean;
+  api_base: string;
   bot_name: string | null;
   bot_open_id: string | null;
-  feishu_tenant_key: string | null;
+  enabled: boolean;
+  bound_agent_id: string | null;
+  bound_agent_name: string | null;
+  bound_agent_category: string | null;
+  connection: FeishuBotConnStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertFeishuBotPayload {
+  name: string;
+  description: string;
+  app_id: string;
+  app_secret?: string;
+  api_base: string;
+  enabled: boolean;
+}
+
+export interface FeishuBotProbeResult {
+  ok: boolean;
+  auth_ok: boolean;
   ws_endpoint_ok: boolean;
-  ws_endpoint_detail: string;
-  long_connection: FeishuLongConnStatus;
-  active_binding_present: boolean;
+  bot_name: string | null;
+  bot_open_id: string | null;
+  ping_interval_secs: number | null;
   detail: string;
 }
 
 // ============================================================================
-// Long-Term Memory (pgvector halfvec + CJK/BM25 RRF)
+// 需求拆分为测试用例
 // ============================================================================
 
-export type MemoryScope = "project" | "tenant" | "user";
-export type MemoryType = "episodic" | "semantic" | "procedural";
-export type MemoryModule = "test" | "requirements" | "ops" | "dev" | "general";
-export type MemoryStatus = "active" | "archived" | "superseded";
-
-export interface ActiveEmbeddingStatus {
-  live_enabled: boolean;
-  model_name: string;
-  embedding_space_id: string;
-  original_dimensions: number;
-  stored_dimensions: number;
-  provider_name: string | null;
+export interface TestStepSpec {
+  action: string;
+  expected: string;
 }
 
-export interface MemoryScopeCounts {
-  project: number;
-  tenant: number;
-  user: number;
-}
-
-export interface MemoryPermissions {
-  can_create_user: boolean;
-  can_create_project: boolean;
-  can_create_tenant: boolean;
-  can_manage_project_all: boolean;
-  can_manage_tenant_all: boolean;
-}
-
-export interface LongTermMemoryItem {
-  id: string;
-  tenant_id: string;
-  scope: MemoryScope;
-  scope_id: string;
-  module: MemoryModule;
-  memory_type: MemoryType;
+export interface MindmapLeafCase {
+  acceptance_id: string;
   title: string;
-  content: string;
-  tags: string[];
-  source_run_id: string | null;
-  source_run_type: string | null;
-  embedding_model: string;
-  embedding_space_id: string;
-  embedding_dimensions: number;
-  embedding_provider: string;
-  importance_score: number;
-  is_pinned: boolean;
-  status: MemoryStatus;
-  superseded_by: string | null;
-  access_count: number;
-  last_accessed_at: string;
-  created_by: string | null;
-  created_by_name: string | null;
-  created_at: string;
-  updated_at: string;
-  can_edit: boolean;
-  can_delete: boolean;
-  can_promote_to_project: boolean;
+  platform: string;
+  priority: string;
+  test_case_id: string | null;
+  base_record_id?: string | null;
 }
 
-export interface CreateMemoryPayload {
-  scope: MemoryScope;
-  module: MemoryModule;
-  memory_type: MemoryType;
+export interface MindmapScenario {
   title: string;
-  content: string;
-  tags?: string[];
-  importance_score?: number;
-  is_pinned?: boolean;
-  dedup_on_conflict?: boolean;
+  cases: MindmapLeafCase[];
 }
 
-export interface UpdateMemoryPayload {
-  title?: string;
-  content?: string;
-  module?: MemoryModule;
-  memory_type?: MemoryType;
-  tags?: string[];
-  importance_score?: number;
-  is_pinned?: boolean;
-  status?: MemoryStatus;
+export interface MindmapModule {
+  title: string;
+  scenarios: MindmapScenario[];
 }
 
-export interface CreateMemoryResult {
-  memory: LongTermMemoryItem;
-  dedup_action: "created" | "superseded";
-  superseded_memory_id: string | null;
-  dedup_similarity: number | null;
-  secret_redacted: boolean;
+export interface PrdCoveragePoint {
+  acceptance_id: string;
+  source_section: number;
+  source_line?: number | null;
+  source_excerpt: string;
+  source_acceptance_ids: string[];
 }
 
-export interface ListMemoriesResponse {
-  items: LongTermMemoryItem[];
-  total: number;
-  page: number;
-  page_size: number;
-  scope_counts: MemoryScopeCounts;
-  embedding_status: ActiveEmbeddingStatus;
-  permissions: MemoryPermissions;
+export interface PrdSourceCoverage {
+  section_count: number;
+  sections_without_testable_requirements: number;
+  points: PrdCoveragePoint[];
 }
 
-export interface HybridScoreBreakdown {
-  vector_similarity: number | null;
-  lexical_score: number | null;
-  rrf_score: number;
-  time_decay: number;
-  final_score: number;
-  matched_via: string[];
+export interface PrdMindmapTree {
+  root: string;
+  modules: MindmapModule[];
+  source_coverage?: PrdSourceCoverage | null;
 }
 
-export interface MemorySearchHit {
-  memory: LongTermMemoryItem;
-  scores: HybridScoreBreakdown;
-}
-
-export interface SearchMemoriesResponse {
-  query: string;
-  embedding_status: ActiveEmbeddingStatus;
-  hits: MemorySearchHit[];
-  injected_prompt_preview: string;
-}
-
-export interface ExtractFromRunResult {
-  run_id: string;
-  extracted_count: number;
-  results: CreateMemoryResult[];
-}
-
-// ============================================================================
-// AgentOps Trace Center & Real MCP Tool Calling / Approvals
-// ============================================================================
-
-export interface TokenUsageSummary {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  cached_tokens: number;
-  kv_cache_hit_rate: number;
-  compressed_tokens_saved: number;
-  estimated_cost_usd: number;
-}
-
-export interface AgentRunSummary {
+export interface TestCaseItem {
   id: string;
-  project_id: string | null;
-  agent_id: string | null;
-  agent_name: string;
-  owner_user_id: string | null;
-  visibility_scope: "private" | "project" | string;
-  module: string;
-  execution_mode: "live" | "dry_run" | string;
-  status: "running" | "waiting_approval" | "loop_broken" | "completed" | "failed" | string;
-  user_prompt: string;
-  final_response: string | null;
-  model_label: string;
-  step_count: number;
-  max_steps: number;
-  tool_call_count: number;
-  total_duration_ms: number;
-  loop_breaker_triggered: boolean;
-  token_usage: TokenUsageSummary;
-  pending_approval_count: number;
-  error_message: string | null;
-  created_at: string;
-  updated_at: string;
-  completed_at: string | null;
-}
-
-export interface TraceCenterStats {
-  total_runs: number;
-  running_runs: number;
-  waiting_approval_runs: number;
-  loop_broken_runs: number;
-  completed_runs: number;
-  failed_runs: number;
-  total_tool_calls: number;
-  total_tokens: number;
-  avg_kv_cache_hit_rate: number;
-  total_compressed_tokens_saved: number;
-}
-
-export interface ListAgentRunsResponse {
-  stats: TraceCenterStats;
-  items: AgentRunSummary[];
-}
-
-export interface AgentTraceSpan {
-  id: string;
-  agent_run_id: string;
-  parent_span_id: string | null;
-  span_kind:
-    | "agent_run"
-    | "memory_recall"
-    | "mcp_discovery"
-    | "context_compression"
-    | "llm_call"
-    | "mcp_tool_call"
-    | "approval_gate"
-    | "loop_breaker"
-    | "human_guidance"
-    | string;
-  name: string;
-  status: string;
-  started_at: string;
-  ended_at: string;
-  offset_ms: number;
-  duration_ms: number;
-  attributes: Record<string, unknown>;
-}
-
-export interface ApprovalSignatureItem {
-  user_id: string;
-  email: string;
-  display_name: string;
-  decision: "approve" | "reject" | string;
-  note: string;
-  decided_at: string;
-}
-
-export interface AgentToolApprovalItem {
-  id: string;
-  agent_run_id: string;
-  call_uid: string;
-  mcp_server_id: string;
-  mcp_server_name: string;
-  tool_name: string;
-  arguments_json: Record<string, unknown>;
-  arguments_hash: string;
-  policy: "mutating_single" | "critical_four_eyes" | string;
-  required_approvals: number;
-  approvals: ApprovalSignatureItem[];
-  status: "pending" | "approved" | "rejected" | "executed" | "expired" | string;
-  execution_outcome?: "dispatching" | "succeeded" | "failed" | "not_run" | "outcome_unknown" | null;
-  requested_by: string;
-  reason: string;
+  requirement_id: string | null;
+  acceptance_id: string;
+  module_path: string;
+  title: string;
+  platform: string;
+  priority: string;
+  preconditions: string;
+  target_url: string;
+  steps: TestStepSpec[];
+  assertion_spec: string;
+  review_status: string;
+  revision: number;
+  archived: boolean;
+  base_app_token: string | null;
+  base_table_id: string | null;
+  base_record_id: string | null;
+  feishu_record_url: string | null;
+  sync_state: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export interface AgentRunTraceDetail {
-  run: AgentRunSummary;
-  spans: AgentTraceSpan[];
-  approvals: AgentToolApprovalItem[];
-  checkpoints?: { step_index: number; node_name: string; summary: string }[];
-  evaluations?: AgentTraceEvaluation[];
-}
-
-export interface AgentCheckpointPreview {
-  from_step: number;
-  recorded_events_count: number;
-  state_digest: string;
-}
-
-export interface AgentTraceEvaluation {
+export interface TestCaseRevisionItem {
   id: string;
-  source_run_id: string;
-  source_duration_ms: number;
-  source_total_tokens: number;
-  source_model: string;
-  score: {
-    response_score: number;
-    tool_trajectory_score: number | null;
-    threshold: number;
-    passed: boolean;
-  };
+  test_case_id: string;
+  revision: number;
+  title: string;
+  acceptance_id: string;
+  module_path: string;
+  platform: string;
+  priority: string;
+  preconditions: string;
+  target_url: string;
+  steps: TestStepSpec[];
+  assertion_spec: string;
+  source: string;
+  change_reason: string | null;
+  created_at: string;
 }
 
-export interface StartAgentRunPayload {
+export interface PreflightIssue {
+  code: string;
   message: string;
-  execution_mode?: "live" | "dry_run";
-  visibility_scope?: "private" | "project";
-  routing_strategy?: "single" | "fallback" | "routed_decision";
+}
+
+export interface CasePreflightResult {
+  executable: boolean;
+  normalized_assertion: string | null;
+  errors: PreflightIssue[];
+  warnings: PreflightIssue[];
+}
+
+export interface RequirementItem {
+  id: string;
+  title: string;
+  source_type: string;
+  source_uri: string | null;
+  source_revision: string;
+  split_agent_id: string | null;
+  split_agent_name: string | null;
+  mindmap_feishu_url: string | null;
+  content_md: string;
+  mindmap: PrdMindmapTree | null;
+  status: string;
+  cases: TestCaseItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RequirementBaselineItem {
+  id: string;
+  requirement_id: string;
+  baseline_no: string;
+  source_revision: string;
+  status: string;
+  base_app_token: string;
+  base_table_id: string;
+  withdraw_reason: string | null;
+  approved_at: string;
+  updated_at: string;
+}
+
+export interface SyncOperationItem {
+  operation_key: string;
+  requirement_id: string | null;
+  test_case_id: string | null;
+  connector_id: string;
+  direction: string;
+  state: string;
+  attempts: number;
+  base_app_token: string;
+  base_table_id: string;
+  detail: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RequirementImportJob {
+  id: string;
+  source_ref: string;
+  source_type: string;
+  revision: string;
+  platforms: string[];
+  state: string;
+  stage: string;
+  error_message: string | null;
+  requirement_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SplitRequirementPayload {
+  title: string;
+  content_md: string;
+  source_type?: string;
+  source_uri?: string | null;
+  default_platform: string;
+  platforms?: string[];
+  default_target_url: string;
+  agent_id?: string | null;
+}
+
+export interface SplitFeishuDocPayload {
+  doc_url_or_token: string;
+  default_platform: string;
+  platforms?: string[];
+  default_target_url: string;
+  feishu_bot_id?: string | null;
+  agent_id?: string | null;
+  publish_feishu_mindmap?: boolean;
+}
+
+export interface ResplitRequirementPayload {
+  requirement_id: string;
+  agent_id?: string | null;
+  platforms?: string[];
+  publish_feishu_mindmap?: boolean;
+  feishu_bot_id?: string | null;
+}
+
+export interface QueueImportJobPayload {
+  doc_url_or_token: string;
+  revision?: string;
+  default_platform?: string;
+  platforms?: string[];
+  default_target_url?: string;
+  feishu_bot_id?: string | null;
+  agent_id?: string | null;
+  publish_feishu_mindmap?: boolean;
+}
+
+export interface ApproveBaselinePayload {
+  requirement_id: string;
+  baseline_no: string;
+  case_ids?: string[];
+  base_app_token?: string;
+  base_table_id?: string;
+  feishu_bot_id?: string | null;
+}
+
+export interface ApproveBaselineResult {
+  baseline: RequirementBaselineItem;
+  synced_count: number;
+  failed_count: number;
+  sync_operations: SyncOperationItem[];
+}
+
+export interface UpsertTestCasePayload {
+  requirement_id?: string | null;
+  acceptance_id: string;
+  module_path: string;
+  title: string;
+  platform: string;
+  priority: string;
+  preconditions: string;
+  target_url: string;
+  steps: TestStepSpec[];
+  assertion_spec: string;
+  review_status: string;
+  expected_revision?: number | null;
+  change_reason?: string | null;
+}
+
+// ============================================================================
+// 对话式修改用例（Proposal-Based Case-Edit Agent）
+// ============================================================================
+
+export interface CaseContentSnapshot {
+  title: string;
+  acceptance_id: string;
+  module_path: string;
+  platform: string;
+  priority: string;
+  preconditions: string;
+  target_url: string;
+  steps: TestStepSpec[];
+  assertion_spec: string;
+  archived: boolean;
+}
+
+export interface ProposalItem {
+  item_id: string;
+  action: "create" | "update" | "archive" | string;
+  case_id: string | null;
+  case_title: string | null;
+  base_revision: number | null;
+  current_revision: number | null;
+  stale: boolean;
+  changed_fields: string[];
+  before: CaseContentSnapshot | null;
+  after: CaseContentSnapshot | null;
+  change_reason: string | null;
+  applied: boolean;
+}
+
+export interface CaseChangeProposal {
+  id: string;
+  session_id: string;
+  requirement_id: string;
+  summary: string;
+  status: "pending" | "applied" | "partially_applied" | "rejected" | "superseded" | string;
+  items: ProposalItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseEditMessage {
+  id: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  created_at: string;
+}
+
+export interface CaseEditSession {
+  id: string;
+  requirement_id: string;
+  agent_id: string | null;
+  scope_case_ids: string[];
+  messages: CaseEditMessage[];
+  proposal: CaseChangeProposal | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCaseEditSessionPayload {
+  requirement_id: string;
+  case_ids?: string[];
+  agent_id?: string | null;
+}
+
+export interface SendCaseEditMessagePayload {
+  session_id: string;
+  content: string;
+}
+
+export interface ApplyCaseProposalPayload {
+  proposal_id: string;
+  item_ids?: string[];
+  allow_partial?: boolean;
+}
+
+export interface ProposalConflictItem {
+  item_id: string;
+  case_id: string | null;
+  reason: string;
+}
+
+export interface ProposalApplyResult {
+  applied_item_ids: string[];
+  conflicts: ProposalConflictItem[];
+  proposal: CaseChangeProposal;
+}
+
+// ============================================================================
+// 本地加密测试账号库
+// ============================================================================
+
+export interface TestCredentialItem {
+  id: string;
+  label: string;
+  target_scope: string;
+  username: string;
+  masked_password: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateTestCredentialPayload {
+  label: string;
+  target_scope?: string;
+  username: string;
+  password: string;
+  notes?: string;
+}
+
+// ============================================================================
+// 测试用例自动化测试
+// ============================================================================
+
+export type DeviceAgentMode = "turn_based" | "realtime_stream";
+
+export interface TestRunStep {
+  id: string;
+  run_id: string;
+  step_index: number;
+  test_case_id: string | null;
+  title: string;
+  action_summary: string;
+  outcome: string;
+  detail: string;
+  screenshot_data_url: string | null;
+  duration_ms: number;
+  ui_nodes_count: number;
+  dhash_hex: string | null;
+  changed_bits: number;
+  created_at: string;
+}
+
+export interface TestRunSummary {
+  id: string;
+  name: string;
+  requirement_id: string | null;
+  test_case_id: string | null;
+  agent_id: string | null;
+  runner_type: "web_playwright" | "device_agent" | string;
+  mode: DeviceAgentMode | "web_playwright" | string;
+  platform: string;
+  model_name: string | null;
+  device_ref: string | null;
+  device_name: string | null;
+  goal: string;
+  status: "running" | "passed" | "failed" | "cancelled" | "circuit_broken" | string;
+  verdict: string;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  stream_frames_observed: number;
+  stream_frames_skipped_static: number;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface TestRunDetail {
+  run: TestRunSummary;
+  steps: TestRunStep[];
+}
+
+export interface ExecuteWebTestPayload {
+  name?: string;
+  requirement_id?: string | null;
+  test_case_ids?: string[];
+  target_url?: string;
+  assertion?: string;
+  agent_id?: string | null;
+}
+
+export interface ExecuteDeviceTestPayload {
+  name?: string;
+  device_ref: string;
+  test_case_id?: string | null;
+  goal: string;
+  target_url?: string;
+  agent_id?: string | null;
+  mode?: DeviceAgentMode;
   max_steps?: number;
-  draft_system_prompt?: string;
-  draft_bound_skill_ids?: string[];
-  draft_bound_mcp_ids?: string[];
+  stream_fps?: number;
+  dhash_threshold?: number;
+  hybrid_ui_tree?: boolean | null;
+}
+
+export interface ExecuteBatchTestPayload {
+  name?: string;
+  requirement_id?: string | null;
+  test_case_ids?: string[];
+  platforms?: string[];
+  device_refs?: string[];
+  mode?: DeviceAgentMode;
+  agent_id?: string | null;
+  goal?: string;
+  target_url?: string;
+  max_steps?: number;
+  stream_fps?: number;
+  dhash_threshold?: number;
+  hybrid_ui_tree?: boolean | null;
+}
+
+export interface BatchRunErrorItem {
+  target: string;
+  test_case_id: string | null;
+  reason: string;
+}
+
+export interface BatchExecuteResult {
+  runs: TestRunDetail[];
+  errors: BatchRunErrorItem[];
+}
+
+export interface DiagnosisBranch {
+  specialist: string;
+  focus: string;
+  findings: string;
 }
 
 export interface DeviceFailureDiagnosis {
   run_id: string;
-  duration_ms: number;
-  branches: { specialist: string; focus: string; findings: string }[];
+  generated_at: string;
+  model_name: string | null;
+  branches: DiagnosisBranch[];
 }
+
+export interface ExportRunReportResult {
+  run_id: string;
+  format: string;
+  file_path: string;
+  bytes_written: number;
+}
+
+export interface WasmAssertionPayload {
+  module_b64: string;
+  document: unknown;
+}
+
+export interface WasmAssertionResult {
+  outcome: "passed" | "failed" | "timed_out" | "invalid_module" | "execution_error";
+  duration_ms: number;
+}
+
+// ============================================================================
+// 全局 Agent 对话（含飞书同步）
+// ============================================================================
+
+export interface ToolExecutionRecord {
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+  navigate_target?: string | null;
+  image_data_url?: string | null;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  agent_id: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  source: "desktop" | "feishu" | string;
+  feishu_chat_id: string | null;
+  feishu_sender_name: string | null;
+  tool_calls: ToolExecutionRecord[];
+  created_at: string;
+}
+
+export interface SendChatMessageResponse {
+  user_message: ChatMessageItem;
+  assistant_message: ChatMessageItem;
+}
+
+export type EngineEvent =
+  | { type: "chat_updated"; agent_id: string }
+  | { type: "feishu_bot_status"; status: FeishuBotConnStatus }
+  | { type: "data_changed"; domain: string };
+
+export type NavSection =
+  | "chat"
+  | "devices"
+  | "requirements"
+  | "test-runs"
+  | "agents"
+  | "skills"
+  | "mcp-servers"
+  | "feishu-bots"
+  | "models";

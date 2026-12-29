@@ -1,141 +1,254 @@
+import type {
+  AgentItem,
+  ApplyCaseProposalPayload,
+  ApproveBaselinePayload,
+  ApproveBaselineResult,
+  AuthorizedCodeWorkspace,
+  BatchExecuteResult,
+  CaseChangeProposal,
+  CaseEditSession,
+  CasePreflightResult,
+  ChatMessageItem,
+  CodingCliCandidate,
+  CreateCaseEditSessionPayload,
+  CreateTestCredentialPayload,
+  DependencyHealthItem,
+  DeviceFailureDiagnosis,
+  DevicePrivacyHygienePolicy,
+  DiscoverRemoteModelsPayload,
+  DiscoverRemoteModelsResult,
+  EdgeRevokeResult,
+  EngineEvent,
+  ExecuteBatchTestPayload,
+  ExecuteDeviceTestPayload,
+  ExecuteWebTestPayload,
+  ExportRunReportResult,
+  FeishuBotItem,
+  FeishuBotProbeResult,
+  HostProvisionReport,
+  ImportSkillArchiveResult,
+  LlmModelItem,
+  LocalDeviceActionResult,
+  LocalDeviceObservation,
+  LocalDeviceSummary,
+  LocalRuntimeStatus,
+  McpProbeResult,
+  McpServerItem,
+  ModelBenchmarkResult,
+  ModelProbeResult,
+  ProposalApplyResult,
+  QueueImportJobPayload,
+  RequirementBaselineItem,
+  RequirementImportJob,
+  RequirementItem,
+  ResplitRequirementPayload,
+  SendCaseEditMessagePayload,
+  SendChatMessageResponse,
+  SkillItem,
+  SplitFeishuDocPayload,
+  SplitRequirementPayload,
+  StoragePathsInfo,
+  SyncOperationItem,
+  TestCaseItem,
+  TestCaseRevisionItem,
+  TestCredentialItem,
+  TestRunDetail,
+  TestRunSummary,
+  UpsertAgentPayload,
+  UpsertFeishuBotPayload,
+  UpsertLlmModelPayload,
+  UpsertMcpServerPayload,
+  UpsertSkillPayload,
+  UpsertTestCasePayload,
+  ViewportControlAction,
+  WasmAssertionPayload,
+  WasmAssertionResult,
+} from "../lib/types";
+
 /**
- * 同构平台适配层接口契约（04 专册 §2.2）。
- * 共享业务组件严禁直接调用浏览器持久存储或 Tauri IPC，统一通过 usePlatformAdapter() 访问。
+ * 纯本地桌面端平台适配器接口。
+ * 共享业务组件严禁直接引入 @tauri-apps/api，所有本地引擎与硬件能力统一通过 usePlatformAdapter() 访问。
  */
-
-import type { CodingCliCandidate, CodingCliKind } from "../lib/types";
-
-export type DeviceReadiness = "ready" | "needs_authorization" | "unavailable";
-
-export interface DevicePrivacyHygienePolicy {
-  allowed_bundle_ids: string[];
-  blur_on_escape: boolean;
-  clear_clipboard_on_release: boolean;
-  force_stop_app_on_release: boolean;
-  clear_app_data_on_release: boolean;
-}
-
-export interface LocalDeviceSummary {
-  edge_ref: string;
-  attach_session_id: string;
-  platform: string;
-  display_name: string;
-  masked_identity: string;
-  readiness: DeviceReadiness;
-  readiness_reason: string;
-  capabilities: string[];
-  allow_schedule: boolean;
-  visibility_scope: string;
-  privacy_policy: DevicePrivacyHygienePolicy;
-  transport_mode: string;
-  active_run_id: string | null;
-}
-
-export interface TunnelRuntimeMetrics {
-  state: string;
-  rtt_ms: number | null;
-  gateway_endpoint: string | null;
-  pending_spool: number;
-  prevent_sleep: boolean;
-  edge_agent_paired: boolean;
-  os_type: string;
-  hostname: string;
-}
-
-export interface DependencyHealthItem {
-  id: string;
-  name: string;
-  status: string;
-  version: string | null;
-  detail: string;
-}
-
-export interface AuthorizedCodeWorkspace {
-  workspace_path: string;
-  isolation_mode: string;
-  git_branch: string | null;
-  aiignore_count: number;
-}
-
-export interface EdgeRevokeResult {
-  edge_ref: string;
-  revoked_run_id: string | null;
-  hygiene_applied: boolean;
-  reason: string;
-}
-
-export interface CloudEndpointProfile {
-  id: string;
-  name: string;
-  api_base_url: string;
-  tunnel_ws_url: string;
-  is_builtin: boolean;
-}
-
-export interface CloudEndpointsState {
-  active_profile_id: string;
-  profiles: CloudEndpointProfile[];
-}
-
-export interface CloudEndpointProbeResult {
-  reachable: boolean;
-  api_status: number | null;
-  latency_ms: number;
-  message: string;
-  normalized_api_url: string;
-  normalized_tunnel_url: string;
-}
-
-export interface UpsertCloudEndpointInput {
-  id?: string;
-  name: string;
-  api_base_url: string;
-  tunnel_ws_url?: string;
-  activate?: boolean;
-}
-
-export interface CloudConnectionBridge {
-  getEndpoints(): Promise<CloudEndpointsState>;
-  upsertEndpoint(payload: UpsertCloudEndpointInput): Promise<CloudEndpointsState>;
-  selectEndpoint(profileId: string): Promise<CloudEndpointsState>;
-  deleteEndpoint(profileId: string): Promise<CloudEndpointsState>;
-  probeEndpoint(apiBaseUrl: string, tunnelWsUrl?: string): Promise<CloudEndpointProbeResult>;
-}
-
-export interface LocalEdgeBridge {
-  getRuntimeStatus(): Promise<TunnelRuntimeMetrics>;
-  listLocalDevices(): Promise<LocalDeviceSummary[]>;
-  discoverCodingClis(): Promise<CodingCliCandidate[]>;
-  registerCodingClis(tenantId: string, kinds: CodingCliKind[]): Promise<void>;
-  updateDevicePolicy(opts: {
-    edgeRef: string;
-    allowSchedule: boolean;
-    visibilityScope: "owner_only" | "project" | "tenant";
-    privacyPolicy: DevicePrivacyHygienePolicy;
-  }): Promise<void>;
-  ownerForceRevoke(edgeRef: string, reason: string): Promise<EdgeRevokeResult>;
-  pickAndAuthorizeCodeDirectory(
-    isolationMode: "git_worktree" | "snapshot" | "read_only",
-  ): Promise<AuthorizedCodeWorkspace | null>;
-  listAuthorizedWorkspaces(): Promise<AuthorizedCodeWorkspace[]>;
-  runEnvironmentDoctor(): Promise<DependencyHealthItem[]>;
-  setPreventHostSleep(enabled: boolean): Promise<boolean>;
-}
-
 export interface PlatformAdapter {
-  readonly runtimeType: "web" | "desktop";
-  readonly supportsLocalEdge: boolean;
-  readonly apiBaseUrl: string;
-  auth: {
-    getAccessToken(): Promise<string | null>;
-    setAccessToken(token: string | null): Promise<void>;
-    getEdgeAgentToken?(): Promise<string | null>;
-    setEdgeAgentToken?(token: string | null): Promise<void>;
+  readonly runtimeType: "desktop";
+
+  storage: {
+    getPaths(): Promise<StoragePathsInfo>;
+    exportFile(filename: string, content: string): Promise<string>;
+    saveCustomScript(relativePath: string, content: string): Promise<string>;
   };
+
+  devices: {
+    getRuntimeStatus(): Promise<LocalRuntimeStatus>;
+    listLocalDevices(): Promise<LocalDeviceSummary[]>;
+    captureDevice(opts: {
+      edgeRef: string;
+      platform?: string;
+      includeUiTree?: boolean;
+      maxWidth?: number;
+    }): Promise<LocalDeviceObservation>;
+    controlDevice(opts: {
+      edgeRef: string;
+      platform?: string;
+      command: ViewportControlAction;
+    }): Promise<LocalDeviceActionResult>;
+    listDeviceApps(edgeRef: string, platform?: string): Promise<string[]>;
+    updateDevicePolicy(opts: {
+      edgeRef: string;
+      allowSchedule: boolean;
+      visibilityScope: "owner_only" | "local";
+      privacyPolicy: DevicePrivacyHygienePolicy;
+    }): Promise<void>;
+    ownerForceRevoke(edgeRef: string, reason: string): Promise<EdgeRevokeResult>;
+    listAuthorizedWorkspaces(): Promise<AuthorizedCodeWorkspace[]>;
+    pickAndAuthorizeCodeDirectory(
+      isolationMode: "git_worktree" | "snapshot" | "read_only",
+    ): Promise<AuthorizedCodeWorkspace | null>;
+    runEnvironmentDoctor(): Promise<DependencyHealthItem[]>;
+    inspectHostReadiness(): Promise<HostProvisionReport>;
+    autoProvisionAndDebug(opts: {
+      installMissing: boolean;
+      requestedPlatforms?: string[];
+    }): Promise<HostProvisionReport>;
+    discoverCodingClis(): Promise<CodingCliCandidate[]>;
+    setPreventHostSleep(enabled: boolean): Promise<boolean>;
+  };
+
+  models: {
+    list(): Promise<LlmModelItem[]>;
+    create(payload: UpsertLlmModelPayload): Promise<LlmModelItem>;
+    update(id: string, payload: UpsertLlmModelPayload): Promise<LlmModelItem>;
+    setDefault(id: string): Promise<LlmModelItem>;
+    delete(id: string): Promise<void>;
+    probe(id: string): Promise<ModelProbeResult>;
+    discoverRemote(payload: DiscoverRemoteModelsPayload): Promise<DiscoverRemoteModelsResult>;
+    runBenchmark(id: string): Promise<ModelBenchmarkResult>;
+    latestBenchmark(id: string): Promise<ModelBenchmarkResult | null>;
+  };
+
+  skills: {
+    list(): Promise<SkillItem[]>;
+    create(payload: UpsertSkillPayload): Promise<SkillItem>;
+    update(id: string, payload: UpsertSkillPayload): Promise<SkillItem>;
+    delete(id: string): Promise<void>;
+    pickAndImportArchive(opts?: {
+      defaultCategory?: string | null;
+      overwriteExisting?: boolean;
+    }): Promise<ImportSkillArchiveResult | null>;
+    importArchiveBase64(opts: {
+      filename: string;
+      dataB64: string;
+      defaultCategory?: string | null;
+      overwriteExisting?: boolean;
+    }): Promise<ImportSkillArchiveResult>;
+  };
+
+  mcps: {
+    list(): Promise<McpServerItem[]>;
+    create(payload: UpsertMcpServerPayload): Promise<McpServerItem>;
+    update(id: string, payload: UpsertMcpServerPayload): Promise<McpServerItem>;
+    delete(id: string): Promise<void>;
+    probe(payload: {
+      server_id?: string | null;
+      endpoint_url: string;
+      credential?: string | null;
+    }): Promise<McpProbeResult>;
+  };
+
+  agents: {
+    list(): Promise<AgentItem[]>;
+    create(payload: UpsertAgentPayload): Promise<AgentItem>;
+    update(id: string, payload: UpsertAgentPayload): Promise<AgentItem>;
+    clone(id: string): Promise<AgentItem>;
+    setEnabled(id: string, enabled: boolean): Promise<AgentItem>;
+    delete(id: string): Promise<void>;
+    bindFeishuBot(agentId: string, feishuBotId: string | null): Promise<AgentItem>;
+  };
+
+  feishuBots: {
+    list(): Promise<FeishuBotItem[]>;
+    create(payload: UpsertFeishuBotPayload): Promise<FeishuBotItem>;
+    update(id: string, payload: UpsertFeishuBotPayload): Promise<FeishuBotItem>;
+    delete(id: string): Promise<void>;
+    probe(id: string): Promise<FeishuBotProbeResult>;
+    bindAgent(botId: string, agentId: string | null): Promise<FeishuBotItem>;
+    connect(id: string): Promise<void>;
+    disconnect(id: string): Promise<void>;
+  };
+
+  requirements: {
+    list(): Promise<RequirementItem[]>;
+    split(payload: SplitRequirementPayload): Promise<RequirementItem>;
+    splitFeishuDoc(payload: SplitFeishuDocPayload): Promise<RequirementItem>;
+    resplit(payload: ResplitRequirementPayload): Promise<RequirementItem>;
+    publishFeishuMindmap(
+      requirementId: string,
+      feishuBotId?: string | null,
+    ): Promise<RequirementItem>;
+    queueImportJob(payload: QueueImportJobPayload): Promise<RequirementImportJob>;
+    listImportJobs(): Promise<RequirementImportJob[]>;
+    approveBaseline(payload: ApproveBaselinePayload): Promise<ApproveBaselineResult>;
+    listBaselines(requirementId?: string | null): Promise<RequirementBaselineItem[]>;
+    withdrawBaseline(id: string, reason: string): Promise<RequirementBaselineItem>;
+    listSyncOperations(requirementId?: string | null): Promise<SyncOperationItem[]>;
+    retrySyncOperation(
+      operationKey: string,
+      feishuBotId?: string | null,
+    ): Promise<SyncOperationItem>;
+    delete(id: string): Promise<void>;
+    listTestCases(requirementId?: string | null): Promise<TestCaseItem[]>;
+    createTestCase(payload: UpsertTestCasePayload): Promise<TestCaseItem>;
+    updateTestCase(id: string, payload: UpsertTestCasePayload): Promise<TestCaseItem>;
+    archiveTestCase(opts: {
+      id: string;
+      archived: boolean;
+      expectedRevision?: number | null;
+      reason?: string | null;
+    }): Promise<TestCaseItem>;
+    listTestCaseRevisions(id: string): Promise<TestCaseRevisionItem[]>;
+    preflightTestCase(id: string): Promise<CasePreflightResult>;
+    deleteTestCase(id: string): Promise<void>;
+  };
+
+  caseEdit: {
+    createSession(payload: CreateCaseEditSessionPayload): Promise<CaseEditSession>;
+    listSessions(requirementId: string): Promise<CaseEditSession[]>;
+    getSession(sessionId: string): Promise<CaseEditSession>;
+    sendMessage(payload: SendCaseEditMessagePayload): Promise<CaseEditSession>;
+    applyProposal(payload: ApplyCaseProposalPayload): Promise<ProposalApplyResult>;
+    rejectProposal(proposalId: string): Promise<CaseChangeProposal>;
+  };
+
+  testCredentials: {
+    list(): Promise<TestCredentialItem[]>;
+    create(payload: CreateTestCredentialPayload): Promise<TestCredentialItem>;
+    delete(id: string): Promise<void>;
+  };
+
+  testRuns: {
+    list(limit?: number): Promise<TestRunSummary[]>;
+    detail(runId: string): Promise<TestRunDetail>;
+    executeWeb(payload: ExecuteWebTestPayload): Promise<TestRunDetail>;
+    executeDevice(payload: ExecuteDeviceTestPayload): Promise<TestRunDetail>;
+    executeBatch(payload: ExecuteBatchTestPayload): Promise<BatchExecuteResult>;
+    cancel(runId: string): Promise<boolean>;
+    diagnoseFailure(runId: string): Promise<DeviceFailureDiagnosis>;
+    exportReport(runId: string, format: "json" | "markdown"): Promise<ExportRunReportResult>;
+    runWasmAssertion(payload: WasmAssertionPayload): Promise<WasmAssertionResult>;
+    delete(runId: string): Promise<void>;
+  };
+
+  chat: {
+    listMessages(agentId: string): Promise<ChatMessageItem[]>;
+    sendMessage(agentId: string, content: string): Promise<SendChatMessageResponse>;
+    clearMessages(agentId: string): Promise<void>;
+  };
+
+  events: {
+    subscribe(handler: (evt: EngineEvent) => void): Promise<() => void>;
+  };
+
   system: {
-    notify(opts: { title: string; body: string; urgent?: boolean }): Promise<void>;
-    openExternalUrl?(url: string): Promise<void>;
+    openExternalUrl(url: string): Promise<void>;
   };
-  cloudConnection?: CloudConnectionBridge;
-  localEdge?: LocalEdgeBridge;
 }

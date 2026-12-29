@@ -1,14 +1,35 @@
 #!/usr/bin/env node
 /**
- * 确定性 Playwright Web 用例执行器（P0-04 / AC-05）。
- * 原则：零 AI 决策、零模型密钥；仅执行已审阅的确定性步骤与确定性断言，
- * 捕获真实 Chromium 截图并输出 JSON 结果给云端 Worker。
+ * 确定性 Playwright Web 用例执行器（同步运行于 ~/ai-workbench/scripts/builtin/run-case.mjs）。
+ * 原则：零 AI 决策、零模型密钥；仅执行受控步骤与确定性断言，
+ * 严格限制截图输出在 ~/ai-workbench/artifacts 内并输出 JSON 结果。
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { chromium } from "playwright-core";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+function loadPlaywrightCore() {
+  const req = createRequire(import.meta.url);
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.WORKBENCH_PLAYWRIGHT_CORE_PATH,
+    path.join(scriptDir, "node_modules", "playwright-core"),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      return req(candidate);
+    } catch {
+      // try next candidate
+    }
+  }
+  return req("playwright-core");
+}
+
+const { chromium } = loadPlaywrightCore();
 
 function findChromiumExecutable() {
   if (process.env.CHROMIUM_EXECUTABLE_PATH && fs.existsSync(process.env.CHROMIUM_EXECUTABLE_PATH)) {
@@ -17,10 +38,22 @@ function findChromiumExecutable() {
 
   const cacheDir = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
   if (fs.existsSync(cacheDir)) {
-    const entries = fs.readdirSync(cacheDir).filter((d) => d.startsWith("chromium-")).sort().reverse();
+    const entries = fs
+      .readdirSync(cacheDir)
+      .filter((d) => d.startsWith("chromium-"))
+      .sort()
+      .reverse();
     for (const dir of entries) {
       const candidates = [
-        path.join(cacheDir, dir, "chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+        path.join(
+          cacheDir,
+          dir,
+          "chrome-mac-arm64",
+          "Google Chrome for Testing.app",
+          "Contents",
+          "MacOS",
+          "Google Chrome for Testing"
+        ),
         path.join(cacheDir, dir, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
         path.join(cacheDir, dir, "chrome-linux", "chrome"),
       ];
@@ -56,6 +89,13 @@ function isUrlAllowed(rawUrl, allowedHosts) {
   return allowedHosts.includes(parsed.hostname) || allowedHosts.includes(parsed.host);
 }
 
+function isPathInsideDir(targetPath, allowedDir) {
+  if (!allowedDir) return true;
+  const resolvedBase = fs.realpathSync(allowedDir);
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget === resolvedBase || resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) {
@@ -82,6 +122,20 @@ async function main() {
         ok: false,
         outcome: "failed",
         verdict_reason: `target url rejected by domain allowlist: ${targetUrl}`,
+        screenshot_path: null,
+        environment_fingerprint: null,
+      }) + "\n"
+    );
+    process.exit(0);
+  }
+
+  const allowedOutDir = process.env.WORKBENCH_ALLOWED_OUTPUT_DIR || "";
+  if (screenshotPath && allowedOutDir && !isPathInsideDir(screenshotPath, allowedOutDir)) {
+    process.stdout.write(
+      JSON.stringify({
+        ok: false,
+        outcome: "failed",
+        verdict_reason: "screenshot path rejected: must reside inside ~/ai-workbench/artifacts",
         screenshot_path: null,
         environment_fingerprint: null,
       }) + "\n"

@@ -166,7 +166,11 @@ fn probe_resolved_path(
             detail: format!("未检测到工具 `{id}`"),
         };
     };
-    match Command::new(&bin).args(args).output() {
+    let mut cmd = Command::new(&bin);
+    if let Some(parent) = bin.parent() {
+        cmd.env("DYLD_LIBRARY_PATH", parent);
+    }
+    match cmd.args(args).output() {
         Ok(out) if out.status.success() => {
             let raw = String::from_utf8_lossy(&out.stdout);
             let first = raw
