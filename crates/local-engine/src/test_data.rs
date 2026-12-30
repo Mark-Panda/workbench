@@ -31,7 +31,7 @@ use shared_protocol::{PrunedUiNode, ViewportControlAction, WorkbenchStoragePaths
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tracing::{info, warn};
 
 use crate::adk_runtime::{
@@ -359,6 +359,7 @@ pub struct TestDataService {
     credentials: TestCredentialService,
     feishu_bots: FeishuBotService,
     events: broadcast::Sender<EngineEvent>,
+    active_plan_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
 }
 
 impl TestDataService {
@@ -386,6 +387,7 @@ impl TestDataService {
             credentials,
             feishu_bots,
             events,
+            active_plan_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -869,10 +871,159 @@ impl TestDataService {
         Ok(())
     }
 
-    /// 驱动 `data_prep` Agent（动态装载全部已绑定 MCP 工具 + SKILL + 凭据库 + 可选真机操作）按序执行造数计划。
+    /// 异步非阻塞启动造数计划执行（专供桌面客户端调用）：
+    /// 立即返回 `status = running` 的计划快照并在后台执行，每完成一步实时落库并推送 `test_data` 事件，支持随时调用 `cancel_plan` 中止。
+    pub async fn start_execute_plan(
+        &self,
+        req: ExecuteTestDataPlanRequest,
+    ) -> EngineResult<TestDataPlanDetailDto> {
+        let detail = self.get_plan_detail(&req.plan_id).await?;
+        {
+            let guard = self.active_plan_cancels.lock().await;
+            if guard.contains_key(&req.plan_id) {
+                return Ok(detail);
+            }
+        }
+        let target_items: Vec<TestDataItemDto> = if req.item_ids.is_empty() {
+            detail
+                .items
+                .iter()
+                .filter(|it| {
+                    it.status != "ready"
+                        && it.status != "skipped"
+                        && it.execution_mode != "manual_confirm"
+                })
+                .cloned()
+                .collect()
+        } else {
+            detail
+                .items
+                .iter()
+                .filter(|it| {
+                    req.item_ids.iter().any(|id| id == &it.id)
+                        && it.execution_mode != "manual_confirm"
+                })
+                .cloned()
+                .collect()
+        };
+        if target_items.is_empty() {
+            return Ok(detail);
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_plan_cancels
+            .lock()
+            .await
+            .insert(req.plan_id.clone(), cancel_tx);
+
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE test_data_plans SET status = 'running', updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&req.plan_id)
+            .execute(&self.pool)
+            .await?;
+        if let Some(first) = target_items.first() {
+            let _ = sqlx::query(
+                "UPDATE test_data_items
+                 SET status = 'running', actual_result_md = '正在初始化跨端 UI 造数引擎...', tool_calls_json = '[]', updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&first.id)
+            .execute(&self.pool)
+            .await;
+        }
+        self.emit_changed();
+
+        let svc = self.clone();
+        let req_bg = req.clone();
+        tokio::spawn(async move {
+            let _ = svc.run_plan_items_inner(req_bg, cancel_rx).await;
+        });
+
+        self.get_plan_detail(&req.plan_id).await
+    }
+
+    /// 中止正在后台执行的造数计划，立即中断 ADK Runner、关闭 Playwright 浏览器与真机 Skydive 帧流。
+    pub async fn cancel_plan(&self, plan_id: &str) -> EngineResult<bool> {
+        let signaled = {
+            let guard = self.active_plan_cancels.lock().await;
+            if let Some(tx) = guard.get(plan_id) {
+                let _ = tx.send(true);
+                true
+            } else {
+                false
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE test_data_items
+             SET status = 'failed',
+                 actual_result_md = CASE
+                     WHEN actual_result_md = '' THEN '造数任务已被操作者中止'
+                     ELSE actual_result_md || '\n（造数任务已被操作者中止）'
+                 END,
+                 updated_at = ?
+             WHERE plan_id = ? AND status = 'running'",
+        )
+        .bind(&now)
+        .bind(plan_id)
+        .execute(&self.pool)
+        .await?;
+        self.recompute_plan_status(plan_id).await?;
+        self.emit_changed();
+        Ok(signaled || res.rows_affected() > 0)
+    }
+
+    /// 驱动 `data_prep` Agent（动态装载全部已绑定 MCP 工具 + SKILL + 凭据库 + Web Playwright / 真机 Skydive UI）同步按序执行造数计划。
     pub async fn execute_plan(
         &self,
         req: ExecuteTestDataPlanRequest,
+    ) -> EngineResult<TestDataPlanDetailDto> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_plan_cancels
+            .lock()
+            .await
+            .insert(req.plan_id.clone(), cancel_tx);
+        self.run_plan_items_inner(req, cancel_rx).await
+    }
+
+    async fn flush_item_live_progress(
+        &self,
+        item_id: &str,
+        audits: &[AgentToolCallAudit],
+    ) {
+        let audits_json = serde_json::to_string(audits).unwrap_or_else(|_| "[]".to_string());
+        let latest_note = audits
+            .last()
+            .map(|a| {
+                format!(
+                    "【实时执行中 · 已完成 {} 步】最近动作：`{}` ({}ms) — {}",
+                    audits.len(),
+                    a.tool_name,
+                    a.duration_ms,
+                    a.summary.chars().take(180).collect::<String>()
+                )
+            })
+            .unwrap_or_else(|| "【实时执行中】正在准备下一步操作...".to_string());
+        let _ = sqlx::query(
+            "UPDATE test_data_items
+             SET tool_calls_json = ?, actual_result_md = ?, updated_at = ?
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(&audits_json)
+        .bind(&latest_note)
+        .bind(Utc::now().to_rfc3339())
+        .bind(item_id)
+        .execute(&self.pool)
+        .await;
+        self.emit_changed();
+    }
+
+    async fn run_plan_items_inner(
+        &self,
+        req: ExecuteTestDataPlanRequest,
+        cancel_rx: watch::Receiver<bool>,
     ) -> EngineResult<TestDataPlanDetailDto> {
         let detail = self.get_plan_detail(&req.plan_id).await?;
         let caps = resolve_agent_capabilities(
@@ -909,6 +1060,9 @@ impl TestDataService {
         };
 
         if target_items.is_empty() {
+            self.active_plan_cancels.lock().await.remove(&req.plan_id);
+            self.recompute_plan_status(&req.plan_id).await?;
+            self.emit_changed();
             return self.get_plan_detail(&req.plan_id).await;
         }
 
@@ -921,15 +1075,22 @@ impl TestDataService {
 
         let mut prior_results_summary = String::new();
         for item in target_items {
+            if *cancel_rx.borrow() {
+                break;
+            }
             if item.execution_mode == "manual_confirm" {
                 continue;
             }
             let now = Utc::now().to_rfc3339();
-            sqlx::query("UPDATE test_data_items SET status = 'running', updated_at = ? WHERE id = ?")
-                .bind(&now)
-                .bind(&item.id)
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE test_data_items
+                 SET status = 'running', actual_result_md = '【实时执行中】正在初始化 UI 造数通道...', tool_calls_json = '[]', updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&item.id)
+            .execute(&self.pool)
+            .await?;
             self.emit_changed();
 
             let (status, result_md, audits, evidence) = if let Some((ref llm_cfg, ref adk_llm)) =
@@ -948,6 +1109,7 @@ impl TestDataService {
                     &llm_cfg.model_name,
                     llm_cfg.supports_vision,
                     Arc::clone(adk_llm),
+                    cancel_rx.clone(),
                 )
                 .await
             } else {
@@ -987,8 +1149,9 @@ impl TestDataService {
             }
         }
 
+        self.active_plan_cancels.lock().await.remove(&req.plan_id);
         self.recompute_plan_status(&req.plan_id).await?;
-        if req.auto_sync_feishu {
+        if req.auto_sync_feishu && !*cancel_rx.borrow() {
             let _ = self
                 .publish_plan_to_feishu(PublishDataPlanFeishuRequest {
                     plan_id: req.plan_id.clone(),
@@ -1331,7 +1494,7 @@ impl TestDataService {
              规划要求（UI 自动化造数优先）：\n\
              1. 针对复杂多系统需求（如备授课 Web 端创建课时/练习并布置 → 多梯度学生在真机 App 完成学习/练习/错题/自学 → 数据库只读核验），按真实业务依赖顺序拆出清晰、可落地的造数步骤；\n\
              2. **明确采用 UI 自动化造数而非直接写接口**：\n\
-                - Web 教师端/后台管理系统（如备授课系统）统一设 `execution_mode=\"web_ui\"` 并尽量填入已知测试环境入口 `target_url`（如 `https://xy-test.yangcong345.com`）；\n\
+                - Web 教师端/后台管理系统（如备授课系统）统一设 `execution_mode=\"web_ui\"` 并尽量填入已知测试环境入口 `target_url`（如 `https://school-test.yangcongxueyuan.com/`）；\n\
                 - 移动端学生 App（如智课学生端）统一设 `execution_mode=\"device_ui\"` 并填入 `target_app_bundle`（如 `com.yangcong345.zhike`）；\n\
                 - 仅账号入班/落库状态只读核验项设 `execution_mode=\"mcp_tool\"`（调用 Archery / CodeWiki 等只读 MCP）；跨端核验设 `execution_mode=\"hybrid\"`；\n\
                 - 飞书账本同步由系统自动完成，无需单独设置阻塞型 `manual_confirm` 项；\n\
@@ -1617,6 +1780,7 @@ impl TestDataService {
         model_name: &str,
         supports_vision: bool,
         adk_llm: Arc<dyn adk_rust::Llm>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> (String, String, Vec<AgentToolCallAudit>, Vec<String>) {
         let audits: Arc<Mutex<Vec<AgentToolCallAudit>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded: Arc<Mutex<Option<(String, String, Vec<String>)>>> =
@@ -1811,7 +1975,7 @@ impl TestDataService {
             .static_instruction(system_prompt)
             .model(Arc::clone(&adk_llm))
             .generate_content_config(gen_cfg.clone())
-            .max_iterations(if ui_mode_active { 28 } else { 14 })
+            .max_iterations(if ui_mode_active { 42 } else { 14 })
             .tool_execution_strategy(ToolExecutionStrategy::Sequential)
             .history_processor(Box::new(|_cb_ctx, mut contents| {
                 Box::pin(async move {
@@ -2107,39 +2271,80 @@ impl TestDataService {
             }
         };
 
+        let interrupt = invocation.interrupt_token();
+        let mut cancel_watch = cancel_rx.clone();
+        let cancel_task = tokio::spawn(async move {
+            if *cancel_watch.borrow() {
+                interrupt.cancel();
+                return;
+            }
+            while cancel_watch.changed().await.is_ok() {
+                if *cancel_watch.borrow() {
+                    interrupt.cancel();
+                    break;
+                }
+            }
+        });
+
         let mut stream = invocation.into_events();
         let mut last_text = String::new();
-        let run_timeout = Duration::from_secs(if ui_mode_active { 300 } else { 150 });
+        let mut last_flushed_audits = 0usize;
+        let run_timeout = Duration::from_secs(if ui_mode_active { 420 } else { 150 });
         let _ = tokio::time::timeout(run_timeout, async {
-            while let Some(ev) = stream.next().await {
-                if let Ok(ev) = ev {
-                    if let Some(ref emsg) = ev.llm_response.error_message {
-                        last_text = format!("模型调用异常：{emsg}");
-                        break;
+            let mut cancel_loop = cancel_rx.clone();
+            loop {
+                tokio::select! {
+                    _ = cancel_loop.changed() => {
+                        if *cancel_loop.borrow() {
+                            break;
+                        }
                     }
-                    if ev.author != "user" {
-                        if let Some(ref content) = ev.llm_response.content {
-                            if !content.has_function_calls() {
-                                let t: String = content
-                                    .parts
-                                    .iter()
-                                    .filter_map(|p| p.text())
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                if !t.trim().is_empty() {
-                                    last_text = t;
+                    ev_opt = stream.next() => {
+                        let Some(ev) = ev_opt else { break; };
+                        if let Ok(ev) = ev {
+                            if let Some(ref emsg) = ev.llm_response.error_message {
+                                last_text = format!("模型调用异常：{emsg}");
+                                break;
+                            }
+                            if ev.author != "user" {
+                                if let Some(ref content) = ev.llm_response.content {
+                                    if !content.has_function_calls() {
+                                        let t: String = content
+                                            .parts
+                                            .iter()
+                                            .filter_map(|p| p.text())
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        if !t.trim().is_empty() {
+                                            last_text = t;
+                                        }
+                                    }
                                 }
                             }
                         }
+                        // 每产生新的 UI/MCP 工具调用立即持久化并推送 test_data 事件，客户端实时可见进度
+                        let snapshot = {
+                            let guard = audits.lock().await;
+                            if guard.len() > last_flushed_audits {
+                                Some(guard.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snap) = snapshot {
+                            last_flushed_audits = snap.len();
+                            self.flush_item_live_progress(&item.id, &snap).await;
+                        }
+                        if recorded.lock().await.is_some() {
+                            break;
+                        }
                     }
-                }
-                if recorded.lock().await.is_some() {
-                    break;
                 }
             }
         })
         .await;
 
+        cancel_task.abort();
         drop(stream);
         // 清理 Playwright 浏览器会话与真机 Skydive 流，严防僵尸进程与端口占用
         if let Some(ref sess) = web_session {
@@ -2155,6 +2360,14 @@ impl TestDataService {
         }
 
         let final_audits = audits.lock().await.clone();
+        if *cancel_rx.borrow() {
+            return (
+                "failed".to_string(),
+                format!("造数任务已被操作者中止（已执行 {} 步）。", final_audits.len()),
+                final_audits,
+                Vec::new(),
+            );
+        }
         if let Some((st, md, ev)) = recorded.lock().await.clone() {
             return (normalize_item_status(&st).to_string(), md, final_audits, ev);
         }

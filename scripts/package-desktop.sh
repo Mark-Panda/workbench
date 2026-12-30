@@ -19,9 +19,15 @@ if ! strings "$BIN_SRC" | grep -c "/assets/index-" | grep -qv '^0$'; then
   exit 1
 fi
 
-echo "[3/4] Updating $APP_BUNDLE and ad-hoc signing..."
+echo "[3/4] Updating $APP_BUNDLE, bundling playwright-core runtime, and ad-hoc signing..."
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 cp "$BIN_SRC" "$BIN_DST"
+if [ -d "$ROOT_DIR/mcp-servers/playwright-web-mcp/node_modules/playwright-core" ]; then
+  PW_DST="$APP_BUNDLE/Contents/Resources/mcp-servers/playwright-web-mcp/node_modules/playwright-core"
+  rm -rf "$APP_BUNDLE/Contents/Resources/mcp-servers/playwright-web-mcp/node_modules"
+  mkdir -p "$PW_DST"
+  rsync -aL --delete --exclude '.bin' "$ROOT_DIR/mcp-servers/playwright-web-mcp/node_modules/playwright-core/" "$PW_DST/"
+fi
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 

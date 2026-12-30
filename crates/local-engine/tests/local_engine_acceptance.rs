@@ -1764,6 +1764,51 @@ async fn data_prep_builtin_agent_dynamic_mcp_binding_and_stage3_context_stay_sec
     assert_eq!(seeded_item.target_url, "https://xy-test.yangcong345.com");
     assert_eq!(seeded_item.target_app_bundle, "com.yangcong345.zhike");
 
+    // 验证非阻塞异步启动与随时中止接口（供桌面客户端调用）
+    let pending_item = engine
+        .test_data
+        .upsert_item(
+            &plan_detail.plan.id,
+            UpsertTestDataItemRequest {
+                id: None,
+                seq_order: 10,
+                title: "异步造数取消验证项".to_string(),
+                system_name: "备授课系统".to_string(),
+                execution_mode: "web_ui".to_string(),
+                target_url: "https://school-test.yangcongxueyuan.com/".to_string(),
+                target_app_bundle: String::new(),
+                required_account_role: "teacher_math".to_string(),
+                credential_id: None,
+                linked_case_ids: Vec::new(),
+                spec_md: "验证 start_execute_plan 与 cancel_plan".to_string(),
+                expected_artifact: "测试".to_string(),
+                status: "pending".to_string(),
+                actual_result_md: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let started = engine
+        .test_data
+        .start_execute_plan(local_engine::test_data::ExecuteTestDataPlanRequest {
+            plan_id: plan_detail.plan.id.clone(),
+            item_ids: vec![pending_item.id.clone()],
+            web_target_url: Some("https://school-test.yangcongxueyuan.com/".to_string()),
+            web_headless: Some(true),
+            device_ref: None,
+            target_app_bundle: None,
+            agent_id: None,
+            auto_sync_feishu: false,
+            feishu_bot_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.plan.status, "running");
+    let _ = engine.test_data.cancel_plan(&plan_detail.plan.id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let after_cancel = engine.test_data.get_plan_detail(&plan_detail.plan.id).await.unwrap();
+    assert_ne!(after_cancel.plan.status, "running");
+
     let updated_plan = engine
         .test_data
         .update_plan_account_bindings(

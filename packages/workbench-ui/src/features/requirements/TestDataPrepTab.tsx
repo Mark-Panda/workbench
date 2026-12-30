@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Square,
   Trash2,
   Wrench,
   XCircle,
@@ -174,6 +175,16 @@ export function TestDataPrepTab({
         if (targetId) {
           const d = await adapter.testData.getPlan(targetId);
           setDetail(d);
+          // 自动从造数项回填默认的 Web 入口 URL 与移动端 App 包名（用户未手填时），避免漏填导致执行报错
+          const firstUrl = d.items.find((it) => it.target_url.trim())?.target_url.trim() ?? "";
+          if (firstUrl) {
+            setExecWebTargetUrl((prev) => (prev.trim() ? prev : firstUrl));
+          }
+          const firstBundle =
+            d.items.find((it) => it.target_app_bundle.trim())?.target_app_bundle.trim() ?? "";
+          if (firstBundle) {
+            setExecAppBundle((prev) => (prev.trim() ? prev : firstBundle));
+          }
         } else {
           setDetail(null);
         }
@@ -194,7 +205,15 @@ export function TestDataPrepTab({
     void loadPlansAndDetail(null);
     void adapter.devices
       .listLocalDevices()
-      .then((list) => setDevices(list.filter((d) => d.readiness === "ready")))
+      .then((list) => {
+        const ready = list.filter((d) => d.readiness === "ready");
+        setDevices(ready);
+        const preferredMobile =
+          ready.find((d) => d.platform === "android" || d.platform === "harmony") ?? ready[0];
+        if (preferredMobile) {
+          setExecDeviceRef((prev) => (prev ? prev : preferredMobile.edge_ref));
+        }
+      })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requirement.id]);
@@ -287,12 +306,26 @@ export function TestDataPrepTab({
     }
   }
 
+  const isPlanRunning = Boolean(
+    detail &&
+      (detail.plan.status === "running" || detail.items.some((it) => it.status === "running")),
+  );
+
+  // 运行中每 2.5 秒兜底刷新一次（配合 engine-event 实时推送，确保每步 Playwright/真机进度立即可见）
+  useEffect(() => {
+    if (!isPlanRunning || !selectedPlanId) return;
+    const timer = window.setInterval(() => {
+      void loadPlansAndDetail(selectedPlanId);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [isPlanRunning, selectedPlanId, loadPlansAndDetail]);
+
   async function handleExecuteItems(itemIds?: string[]) {
     if (!detail) return;
     setBusyAction(itemIds && itemIds.length === 1 ? `exec:${itemIds[0]}` : "execute_all");
     setFeedback(null);
     try {
-      const updated = await adapter.testData.executePlan({
+      const started = await adapter.testData.startExecutePlan({
         plan_id: detail.plan.id,
         item_ids: itemIds,
         web_target_url: execWebTargetUrl.trim() || null,
@@ -303,13 +336,31 @@ export function TestDataPrepTab({
         auto_sync_feishu: execAutoSyncFeishu,
         feishu_bot_id: execFeishuBotId || null,
       });
-      setDetail(updated);
-      await loadPlansAndDetail(updated.plan.id);
-      const msg = `造数执行完成：就绪 ${updated.plan.ready_items}/${updated.plan.total_items}，失败 ${updated.plan.failed_items}，待处理 ${updated.plan.pending_items}。`;
-      setFeedback({ kind: updated.plan.failed_items === 0 ? "ok" : "err", text: msg });
-      pushToast(updated.plan.failed_items === 0 ? "success" : "info", msg);
+      setDetail(started);
+      const msg =
+        "已启动后台 UI 自动化造数任务，实时步骤与 Jev 画面决策将逐条回传（支持随时中止）。";
+      setFeedback({ kind: "ok", text: msg });
+      pushToast("info", msg);
     } catch (err) {
-      const msg = formatError(err, "执行测试数据构造失败");
+      const msg = formatError(err, "启动测试数据构造失败");
+      setFeedback({ kind: "err", text: msg });
+      pushToast("error", msg);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCancelPlan() {
+    if (!detail) return;
+    setBusyAction("cancel_plan");
+    try {
+      await adapter.testData.cancelPlan(detail.plan.id);
+      await loadPlansAndDetail(detail.plan.id);
+      const msg = "已中止当前造数任务，并关闭关联的浏览器与真机控制会话。";
+      setFeedback({ kind: "ok", text: msg });
+      pushToast("info", msg);
+    } catch (err) {
+      const msg = formatError(err, "中止造数任务失败");
       setFeedback({ kind: "err", text: msg });
       pushToast("error", msg);
     } finally {
@@ -525,19 +576,35 @@ export function TestDataPrepTab({
             </button>
             {detail && (
               <>
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleExecuteItems()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {busyAction === "execute_all" ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Cpu className="w-3.5 h-3.5" />
-                  )}
-                  {busyAction === "execute_all" ? "造数执行中..." : "一键执行待造项"}
-                </button>
+                {isPlanRunning ? (
+                  <button
+                    type="button"
+                    disabled={busyAction === "cancel_plan"}
+                    onClick={() => void handleCancelPlan()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    {busyAction === "cancel_plan" ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    )}
+                    中止造数
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleExecuteItems()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {busyAction === "execute_all" ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Cpu className="w-3.5 h-3.5" />
+                    )}
+                    {busyAction === "execute_all" ? "正在启动..." : "一键执行待造项"}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={busyAction !== null}
@@ -937,7 +1004,7 @@ export function TestDataPrepTab({
                 <input
                   value={execWebTargetUrl}
                   onChange={(e) => setExecWebTargetUrl(e.target.value)}
-                  placeholder="https://xy-test.yangcong345.com"
+                  placeholder="https://school-test.yangcongxueyuan.com/"
                   className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono"
                 />
               </label>
@@ -1217,7 +1284,7 @@ export function TestDataPrepTab({
                     <input
                       value={itemForm.target_url ?? ""}
                       onChange={(e) => setItemForm({ ...itemForm, target_url: e.target.value })}
-                      placeholder="https://xy-test.yangcong345.com"
+                      placeholder="https://school-test.yangcongxueyuan.com/"
                       className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
                     />
                   </label>
@@ -1306,17 +1373,17 @@ export function TestDataPrepTab({
                         {item.execution_mode !== "manual_confirm" && (
                           <button
                             type="button"
-                            disabled={busyAction !== null}
+                            disabled={busyAction !== null || isPlanRunning}
                             onClick={() => void handleExecuteItems([item.id])}
-                            title="使用当前挂载 MCP/SKILL 执行本造数项"
+                            title="使用当前挂载 MCP/SKILL 与 UI 自动化执行本造数项"
                             className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                           >
-                            {busyAction === `exec:${item.id}` ? (
+                            {item.status === "running" || busyAction === `exec:${item.id}` ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
                             ) : (
                               <Play className="w-3 h-3" />
                             )}
-                            AI 执行
+                            {item.status === "running" ? "执行中..." : "AI 执行"}
                           </button>
                         )}
                         <button
@@ -1375,7 +1442,33 @@ export function TestDataPrepTab({
                       </div>
                     )}
 
-                    {item.actual_result_md && (
+                    {item.status === "running" && (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2.5 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between text-blue-900 font-medium">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                            实时执行轨迹（已完成 {item.tool_calls.length} 步）
+                          </span>
+                          <span className="text-[11px] text-blue-600">自动刷新中</span>
+                        </div>
+                        {item.tool_calls.length > 0 && (
+                          <div className="space-y-1 text-[11px] text-slate-700">
+                            {item.tool_calls.slice(-5).map((tc, i) => (
+                              <div key={`${tc.tool_name}-live-${i}`} className="flex items-center gap-1.5 truncate">
+                                <span className="font-mono text-blue-800 shrink-0">
+                                  #{item.tool_calls.length - Math.min(5, item.tool_calls.length) + i + 1}{" "}
+                                  {tc.tool_name}
+                                </span>
+                                <span className="text-slate-400 shrink-0">({tc.duration_ms}ms)</span>
+                                <span className="truncate">{tc.summary}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {item.actual_result_md && item.status !== "running" && (
                       <div
                         className={`text-xs rounded-lg px-3 py-2 border whitespace-pre-wrap ${
                           item.status === "ready"

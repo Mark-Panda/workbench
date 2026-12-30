@@ -1206,6 +1206,30 @@ async fn test_data_execute_plan(
 }
 
 #[tauri::command]
+async fn test_data_start_execute_plan(
+    engine: State<'_, LocalEngine>,
+    payload: ExecuteTestDataPlanRequest,
+) -> Result<TestDataPlanDetailDto, String> {
+    engine
+        .test_data
+        .start_execute_plan(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_cancel_plan(
+    engine: State<'_, LocalEngine>,
+    plan_id: String,
+) -> Result<bool, String> {
+    engine
+        .test_data
+        .cancel_plan(&plan_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn test_data_publish_feishu(
     engine: State<'_, LocalEngine>,
     payload: PublishDataPlanFeishuRequest,
@@ -1574,6 +1598,8 @@ pub fn run() {
             test_data_update_accounts,
             test_data_delete_item,
             test_data_execute_plan,
+            test_data_start_execute_plan,
+            test_data_cancel_plan,
             test_data_publish_feishu,
             test_runs_list,
             test_runs_detail,

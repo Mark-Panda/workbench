@@ -169,7 +169,8 @@ async function captureObservation(screenshotPath) {
         if (
           style.display === "none" ||
           style.visibility === "hidden" ||
-          Number(style.opacity || "1") < 0.05
+          Number(style.opacity || "1") < 0.05 ||
+          (el.offsetParent === null && style.position !== "fixed" && style.position !== "sticky")
         ) {
           return;
         }
@@ -342,9 +343,21 @@ async function handleCommand(cmd) {
     } else if (action === "click") {
       const loc = await resolveLocator(cmd);
       if (loc) {
-        await loc.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
-        await loc.click({ timeout: 8000 });
-        summary = `已点击元素 ${cmd.ref_id || cmd.selector}`;
+        await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+        try {
+          await loc.click({ timeout: 3500 });
+          summary = `已点击元素 ${cmd.ref_id || cmd.selector || cmd.match_text}`;
+        } catch (clickErr) {
+          // 兼容 NaiveUI / AntDesign 下拉遮罩层（如 .n-base-selection-input）拦截标准 click：回退 force click 或中心坐标点击
+          const box = await loc.boundingBox().catch(() => null);
+          if (box && box.width > 0 && box.height > 0) {
+            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+            summary = `已坐标点击元素 ${cmd.ref_id || cmd.selector || cmd.match_text} (穿透遮罩)`;
+          } else {
+            await loc.click({ force: true, timeout: 3000 });
+            summary = `已强制点击元素 ${cmd.ref_id || cmd.selector || cmd.match_text}`;
+          }
+        }
       } else if (typeof cmd.x === "number" && typeof cmd.y === "number") {
         const px = Math.round(Math.max(0, Math.min(1, cmd.x)) * viewportW);
         const py = Math.round(Math.max(0, Math.min(1, cmd.y)) * viewportH);

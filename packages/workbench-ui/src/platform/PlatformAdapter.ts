@@ -253,6 +253,8 @@ export interface PlatformAdapter {
     ): Promise<TestDataPlanDetail>;
     deleteItem(planId: string, itemId: string): Promise<void>;
     executePlan(payload: ExecuteTestDataPlanPayload): Promise<TestDataPlanDetail>;
+    startExecutePlan(payload: ExecuteTestDataPlanPayload): Promise<TestDataPlanDetail>;
+    cancelPlan(planId: string): Promise<boolean>;
     publishFeishu(payload: PublishDataPlanFeishuPayload): Promise<PublishDataPlanFeishuResult>;
   };
 

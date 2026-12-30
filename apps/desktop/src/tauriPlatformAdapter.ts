@@ -289,6 +289,9 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
         invoke<void>("test_data_delete_item", { planId, itemId }),
       executePlan: (payload) =>
         invoke<TestDataPlanDetail>("test_data_execute_plan", { payload }),
+      startExecutePlan: (payload) =>
+        invoke<TestDataPlanDetail>("test_data_start_execute_plan", { payload }),
+      cancelPlan: (planId) => invoke<boolean>("test_data_cancel_plan", { planId }),
       publishFeishu: (payload) =>
         invoke<PublishDataPlanFeishuResult>("test_data_publish_feishu", { payload }),
     },
