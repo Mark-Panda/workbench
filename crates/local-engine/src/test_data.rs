@@ -1348,13 +1348,17 @@ impl TestDataService {
             lines.push("【可用加密测试账号映射（严禁猜测密码，必须原样传入占位符）】".to_string());
             for b in &detail.plan.account_bindings {
                 if let Some(cid) = b.credential_id.as_deref().filter(|s| !s.is_empty()) {
-                    let uname = cred_map
-                        .get(cid)
+                    let cred = cred_map.get(cid).copied();
+                    let uname = cred
                         .map(|c| c.username.as_str())
                         .unwrap_or(&b.username_display);
+                    let label = cred
+                        .map(|c| c.label.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&b.role_label);
                     lines.push(format!(
-                        "  - 角色「{}」({}) | 范围/班级：{} | 账号：{} | 用户名占位符：`{{{{CRED:{cid}:username}}}}` | 密码占位符：`{{{{CRED:{cid}:password}}}}`",
-                        b.role_label, b.role_key, b.class_or_scope, uname
+                        "  - 角色「{}」({}) | 账号标签/页面昵称：「{}」 | 范围/班级：{} | 登录账号：{} | 用户名占位符：`{{{{CRED:{cid}:username}}}}` | 密码占位符：`{{{{CRED:{cid}:password}}}}`",
+                        b.role_label, b.role_key, label, b.class_or_scope, uname
                     ));
                 } else {
                     lines.push(format!(
@@ -1363,6 +1367,9 @@ impl TestDataService {
                     ));
                 }
             }
+            lines.push(
+                "【账号识别与切换硬约束】请先观察页面顶部/右上角当前已登录昵称，对照上方「账号标签/页面昵称」确认当前角色：若当前已登录账号正是本用例所需角色，**严禁退出重登同一账号**！仅当当前账号的数据梯度或所属班级不满足本用例前提时，再退出切换为目标角色账号；测试环境切号登录若弹出短信验证码，按已挂载的短信验证码 SKILL 执行。".to_string(),
+            );
         }
 
         let mut ready_lines = Vec::new();
@@ -1388,9 +1395,22 @@ impl TestDataService {
                     actual.chars().take(240).collect::<String>()
                 ));
             } else {
+                let actual_note = if it.actual_result_md.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "，实际已落地进展：{}",
+                        it.actual_result_md.trim().chars().take(220).collect::<String>()
+                    )
+                };
                 pending_lines.push(format!(
-                    "  - ⚠️ #{} [{}] {}（当前状态：{}，预期产物：{}）",
-                    it.seq_order, it.system_name, it.title, it.status, it.expected_artifact
+                    "  - ⚠️ #{} [{}] {}（当前状态：{}，预期产物：{}{}）",
+                    it.seq_order,
+                    it.system_name,
+                    it.title,
+                    it.status,
+                    it.expected_artifact.trim().chars().take(120).collect::<String>(),
+                    actual_note
                 ));
             }
         }

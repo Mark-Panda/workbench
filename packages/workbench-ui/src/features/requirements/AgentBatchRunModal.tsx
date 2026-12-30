@@ -119,7 +119,7 @@ export function AgentBatchRunModal({
   const [selectedDeviceRefs, setSelectedDeviceRefs] = useState<string[]>([]);
   const [targetAppBundle, setTargetAppBundle] = useState(defaultAppBundle ?? "");
   const [mode, setMode] = useState<DeviceAgentMode>("realtime_stream");
-  const [maxSteps, setMaxSteps] = useState(16);
+  const [maxSteps, setMaxSteps] = useState(22);
   const [streamFps, setStreamFps] = useState(3);
   const [dhashThreshold, setDhashThreshold] = useState(4);
   const [hybridUiTree, setHybridUiTree] = useState(true);
@@ -182,6 +182,28 @@ export function AgentBatchRunModal({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adapter]);
+
+  // 关联造数计划后，若尚未指定移动端目标 App 包名，自动从造数项中回填（如 com.yangcong345.zhike）
+  useEffect(() => {
+    if (!selectedDataPlanId || targetAppBundle.trim()) return;
+    let alive = true;
+    void adapter.testData
+      .getPlan(selectedDataPlanId)
+      .then((planDetail) => {
+        if (!alive) return;
+        const bundle =
+          planDetail.items
+            .find((it) => it.target_app_bundle.trim().length > 0)
+            ?.target_app_bundle.trim() ?? "";
+        if (bundle) {
+          setTargetAppBundle((prev) => (prev.trim() ? prev : bundle));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [adapter, selectedDataPlanId, targetAppBundle]);
 
   // 选中移动端设备时自动拉取已安装应用列表，供步骤 0 确定性预拉起
   const primaryMobileDevice = useMemo(
@@ -664,7 +686,7 @@ export function AgentBatchRunModal({
               <input
                 type="number"
                 min={1}
-                max={30}
+                max={40}
                 value={maxSteps}
                 onChange={(e) => setMaxSteps(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"

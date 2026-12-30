@@ -2419,7 +2419,7 @@ impl TestRunService {
             )
         };
 
-        let max_steps = req.max_steps.clamp(1, 30);
+        let max_steps = req.max_steps.clamp(1, 40);
         let goal_brief: String = goal.chars().take(600).collect();
         let ctx = Arc::new(LocalDeviceAdkContext {
             service: self.clone(),
@@ -2446,6 +2446,7 @@ impl TestRunService {
                 guard: RunBudgetGuard::default(),
                 repeat_warning: false,
                 consecutive_disconnects: 0,
+                consecutive_swipes: 0,
                 consecutive_minimal_ui_steps: if initial_screen.ui_tree.len() <= 2 {
                     1
                 } else {
@@ -2496,18 +2497,19 @@ impl TestRunService {
                 .apply(&mut gen_cfg);
         }
 
+        // ADK 迭代预算必须始终大于设备操作步数上限 max_steps（预留凭据查询 / SKILL 读取 / MCP 调用与最终 device_finish_test 汇总回合），
+        // 严禁被 agent_profile.max_steps 截断到 <= max_steps 导致最后一步前触发 Max iterations exceeded。
+        let adk_max_iterations = compute_device_adk_max_iterations(
+            max_steps,
+            agent_profile.map(|p| p.max_steps),
+        );
+
         let mut builder = LlmAgentBuilder::new(&agent_name)
             .description("AI Workbench Local Device & PC Automation Agent (ADK-Rust 3.1)")
             .static_instruction(system_instruction)
             .model(Arc::clone(&adk_llm))
             .generate_content_config(gen_cfg)
-            .max_iterations(
-                (u32::from(max_steps) + 4).min(
-                    agent_profile
-                        .map(|p| p.max_steps.clamp(8, 36) as u32)
-                        .unwrap_or(34),
-                ),
-            )
+            .max_iterations(adk_max_iterations)
             .tool_execution_strategy(ToolExecutionStrategy::Sequential)
             .history_processor(Box::new(|_cb_ctx, mut contents| {
                 Box::pin(async move {
@@ -3217,6 +3219,7 @@ struct DeviceAdkMutableState {
     guard: RunBudgetGuard,
     repeat_warning: bool,
     consecutive_disconnects: u8,
+    consecutive_swipes: u8,
     consecutive_minimal_ui_steps: u8,
     last_jev_stage: String,
     current_ui_tree: Vec<PrunedUiNode>,
@@ -3487,8 +3490,24 @@ impl Tool for LocalDeviceControlTool {
             }));
         }
 
-        // 2. 步数上限检查
+        // 2. 步数上限检查：首次超限时给模型 1 次强制汇总机会调用 device_finish_test，避免裸报 budget_exhausted；二次超限再硬截断。
         if step_num > self.ctx.max_steps {
+            let exceeded_by = step_num.saturating_sub(self.ctx.max_steps);
+            if exceeded_by == 1 {
+                {
+                    let mut st = self.ctx.state.lock().await;
+                    st.step_count = step_num;
+                }
+                return Ok(json!({
+                    "status": "budget_reached_finish_now",
+                    "step": step_num,
+                    "max_steps": self.ctx.max_steps,
+                    "message": format!(
+                        "已达到最大操作步数上限（{} 步），本次动作未下发设备。请立即基于前面已观测到的真实画面与数据，直接调用 `device_finish_test` 提交最终测试结论（说明已验证通过项、失败差异或前置缺口）。",
+                        self.ctx.max_steps
+                    )
+                }));
+            }
             {
                 let mut st = self.ctx.state.lock().await;
                 st.final_outcome = Some((
@@ -3503,17 +3522,23 @@ impl Tool for LocalDeviceControlTool {
             }));
         }
 
-        // 3. `RunBudgetGuard` 重复指纹熔断检测
-        let fp = format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            self.kind.name(),
-            args.get("bundle_name").and_then(Value::as_str).unwrap_or(""),
-            args.get("ref_id").and_then(Value::as_str).unwrap_or(""),
-            args.get("x").and_then(Value::as_f64).unwrap_or(-1.0),
-            args.get("y").and_then(Value::as_f64).unwrap_or(-1.0),
-            args.get("text").and_then(Value::as_str).unwrap_or(""),
-            args.get("key").and_then(Value::as_str).unwrap_or(""),
-        );
+        // 3. `RunBudgetGuard` 重复指纹熔断检测（对 swipe 纳入 to_x/to_y 与当前画面 dhash，避免长页正常多屏滚动误报死循环）
+        let cur_consec_swipes = {
+            let st = self.ctx.state.lock().await;
+            st.consecutive_swipes
+        };
+        if matches!(self.kind, DeviceToolKind::Swipe) && cur_consec_swipes >= 6 {
+            let mut st = self.ctx.state.lock().await;
+            st.consecutive_swipes = st.consecutive_swipes.saturating_add(1);
+            if cur_consec_swipes == 6 {
+                return Ok(json!({
+                    "status": "swipe_oscillation_blocked",
+                    "consecutive_swipes": cur_consec_swipes,
+                    "message": "已连续执行 6 次滑动而未进行任何点击/输入或结论提交，为防在同一页面上下震荡空转，本次滑动已拦截。请改用点击/切换筛选/切换账号，或立即基于已观测画面调用 `device_finish_test` 提交最终验收结论！"
+                }));
+            }
+        }
+        let fp = build_device_action_fingerprint(self.kind, &args, &cur_dhash);
         let (budget_check, repeat_warning) = {
             let mut st = self.ctx.state.lock().await;
             let chk = st.guard.record_and_check(fp);
@@ -3907,15 +3932,41 @@ impl Tool for LocalDeviceControlTool {
         }
 
         // 7. 更新会话状态并回传多模态/控件树观测给 `adk-rust`
+        let consecutive_swipes = {
+            let mut st = self.ctx.state.lock().await;
+            if matches!(self.kind, DeviceToolKind::Swipe) {
+                st.consecutive_swipes = st.consecutive_swipes.saturating_add(1);
+            } else {
+                st.consecutive_swipes = 0;
+            }
+            st.consecutive_swipes
+        };
         let remaining_steps = self.ctx.max_steps.saturating_sub(step_num);
+        let tap_unchanged = matches!(self.kind, DeviceToolKind::Tap)
+            && !cur_dhash.is_empty()
+            && after_dhash.as_deref() == Some(cur_dhash.as_str());
         let next_hint = if remaining_steps == 0 {
-            "已达到最大操作步数上限，请立即基于下方最新画面对照【本轮固定测试目标与验收步骤】调用 device_finish_test 提交最终测试结论。"
+            "【步数已满】已达到最大操作步数上限，请立即基于下方最新画面对照【本轮固定测试目标与验收步骤】调用 device_finish_test 提交最终测试结论，切勿再调用其他设备操作工具！".to_string()
         } else if capture_err.is_some() {
-            "警告：动作后实时画面采集失败，请核对回执错误；若设备已断开连接请直接调用 device_finish_test 上报环境阻塞，不要盲目空等。"
+            "警告：动作后实时画面采集失败，请核对回执错误；若设备已断开连接请直接调用 device_finish_test 上报环境阻塞，不要盲目空等。".to_string()
+        } else if remaining_steps <= 2 {
+            format!(
+                "【步数预警】仅剩 {remaining_steps} 步操作预算（已用 {step_num}/{} 步）！请勿继续来回滑动或重复切换，尽快核验最后关键项并调用 device_finish_test 提交完整结构化结论。",
+                self.ctx.max_steps
+            )
+        } else if consecutive_swipes >= 4 {
+            format!(
+                "警告：已连续滑动 {consecutive_swipes} 次！请勿在同一区域反复上下翻滚；若目标筛选控件不在当前卡片内，请回到页面顶部检查全局筛选栏，或若目标数据/功能确实不存在，请直接调用 device_finish_test 如实记录结论。"
+            )
         } else if repeat_warning {
-            "警告：前几步出现重复操作，请立即切换新策略（改用控件树 ref_id / launch_app / swipe），或调用 device_finish_test 给出结论！"
+            "警告：前几步出现重复操作，请立即切换新策略（改用控件树 ref_id / launch_app / swipe），或调用 device_finish_test 给出结论！".to_string()
+        } else if tap_unchanged {
+            "警告：刚才点击后画面 dHash 完全未变化，极可能未命中目标按钮！请重新对照截图位置调整归一化坐标（上下/左右微调 0.06~0.12），切勿原坐标重复点击。".to_string()
         } else {
-            "请结合最新画面与控件树，严格对照【本轮固定测试目标与验收步骤】继续执行下一步；切勿仅完成登录或前置动作就提前结束，待全部业务步骤与断言核验完毕后再调用 device_finish_test。"
+            format!(
+                "（步数进度 {step_num}/{}，剩余 {remaining_steps} 步）请结合最新画面与控件树，严格对照【本轮固定测试目标与验收步骤】继续执行下一步；切勿仅完成登录或前置动作就提前结束，待全部业务步骤与断言核验完毕后再调用 device_finish_test。",
+                self.ctx.max_steps
+            )
         };
 
         let (screen_meta, ui_summary, inline_part) = if let Some(screen) = next_screen {
@@ -4289,7 +4340,7 @@ fn build_device_adk_system_instruction(
         "\nPC 浏览器单标签页纪律：跳转网页请务必使用 device_navigate_url，不要打开大量冗余标签页。"
     } else if let Some(pkg) = target_app_bundle.map(str::trim).filter(|s| !s.is_empty()) {
         &format!(
-            "\n移动真机纪律：本次被测目标应用已锁定为 `{pkg}`；若不在前台可调用 `device_launch_app(bundle_name=\"{pkg}\")`，**严禁拉起其他无关应用包名**，也**严禁点击 App 内浮动调试齿轮擅自切换服务器环境**（除非用例明确要求）。"
+            "\n移动真机纪律：本次被测目标应用已锁定为 `{pkg}`；若不在前台可调用 `device_launch_app(bundle_name=\"{pkg}\")`，**严禁拉起其他无关应用包名**，也**严禁点击 App 内浮动调试齿轮擅自切换服务器环境**（若不慎点开 Console/Eruda 调试抽屉，再次点击该悬浮齿轮即可关闭）；测试环境切号登录若弹出短信验证码，严格按上方已挂载的 SKILL 规范处理。"
         )
     } else {
         "\n移动真机纪律：若目标 App 尚未在前台，请优先调用 device_launch_app 直接按包名启动；严禁点击浮动调试入口擅自切换服务器环境。"
@@ -4336,8 +4387,47 @@ fn build_device_adk_system_instruction(
          执行纪律：\n\
          1. 严格按【本轮固定测试目标与验收步骤】中的前置条件、关联测试数据账本、分步动作与每步预期推进，每轮只调用 1 个设备控制工具（device_launch_app / device_tap / device_swipe / device_input_text / device_key / device_navigate_url / device_wait），需要后端数据/日志核验或前置补数时主动调用已挂载的 MCP 工具；\n\
          2. 定位点击目标时：若控件树有对应 ref_id 则优先传 ref_id；若当前为 WebView / Canvas / Flutter 界面（控件树节点极少），请直接根据附带的高清截图画面视觉定位目标控件，并向 device_tap 传入精确的归一化坐标 x、y（范围 0.0~1.0，左上角为 (0,0)，右下角为 (1,1)），滑动列表或弹层内容请用 device_swipe(x, y, to_x, to_y)；`device_input_text` 成功后底层已自动收起软键盘，切勿在未确认键盘展开时盲发物理 `back` 键以免意外退出应用；\n\
-         3. 不要重复点击已经成功且页面未改变目标的步骤；\n\
+         3. 不要重复点击已经成功且页面未改变目标的步骤，也不要在同一区域反复上下滑动超过 3 次；若某卡片内未找到日期/范围/学科筛选控件，请先回到页面顶部检查全局筛选栏；\n\
          4. **严禁仅完成登录或前置准备工作就提前调用 `device_finish_test(passed=true)`**！必须逐项走完测试目标中的全部业务验证步骤并对照每条验收断言，只有所有核心断言在真实画面中得到满足才可判 `passed=true`；若因真实账号学段/数据前置不满足、页面功能缺失或与断言存在实质差异，必须如实判 `passed=false` 并客观列明已验证通过项与实际差异点。"
+    )
+}
+
+/// 计算设备自动化 ADK 循环的最大迭代次数：
+/// 必须严格大于设备动作上限 `max_steps`，为凭据查询 / SKILL 读取 / MCP 工具与最终 `device_finish_test` 留足余量，
+/// 避免出现执行完最后 1 步后还未调用 `device_finish_test` 就触发 `Max iterations exceeded` 的截断失败。
+fn compute_device_adk_max_iterations(device_max_steps: u8, agent_max_steps: Option<i64>) -> u32 {
+    let required = u32::from(device_max_steps).saturating_add(6);
+    let profile_hint = agent_max_steps
+        .map(|s| (s.clamp(8, 44) as u32).saturating_add(6))
+        .unwrap_or(required);
+    required.max(profile_hint).min(52)
+}
+
+/// 构造设备控制动作防死循环指纹：
+/// - 对 `device_swipe` 纳入终点坐标 `(to_x, to_y)` 及当前画面 `dhash`，避免长页面正常连续下滑多屏被误判死循环；
+/// - 若页面已到底部/顶部不动（`dhash` 相同且起终点相同），则 4 次仍精确触发熔断。
+fn build_device_action_fingerprint(kind: DeviceToolKind, args: &Value, cur_dhash: &str) -> String {
+    let x = args.get("x").and_then(Value::as_f64).unwrap_or(-1.0);
+    let y = args.get("y").and_then(Value::as_f64).unwrap_or(-1.0);
+    let to_x = args.get("to_x").and_then(Value::as_f64).unwrap_or(-1.0);
+    let to_y = args.get("to_y").and_then(Value::as_f64).unwrap_or(-1.0);
+    let screen_tag = if matches!(kind, DeviceToolKind::Swipe) {
+        cur_dhash
+    } else {
+        ""
+    };
+    format!(
+        "{}:{}:{}:{:.2}:{:.2}:{:.2}:{:.2}:{}:{}:{}",
+        kind.name(),
+        args.get("bundle_name").and_then(Value::as_str).unwrap_or(""),
+        args.get("ref_id").and_then(Value::as_str).unwrap_or(""),
+        x,
+        y,
+        to_x,
+        to_y,
+        args.get("text").and_then(Value::as_str).unwrap_or(""),
+        args.get("key").and_then(Value::as_str).unwrap_or(""),
+        screen_tag,
     )
 }
 
@@ -5002,5 +5092,34 @@ mod tests {
                 ("c5", None, false),
             ]
         );
+    }
+
+    #[test]
+    fn adk_max_iterations_always_reserves_headroom_over_device_max_steps() {
+        // 回归验证：即使 Agent 配置 max_steps=16 且批量弹窗传 16，ADK 迭代上限仍必须严格大于 16，
+        // 给最终 device_finish_test 与凭据/SKILL/MCP 调用留出余量，不再在最后一步报 Max iterations exceeded。
+        assert_eq!(compute_device_adk_max_iterations(16, Some(16)), 22);
+        assert_eq!(compute_device_adk_max_iterations(22, Some(16)), 28);
+        assert_eq!(compute_device_adk_max_iterations(40, Some(16)), 46);
+        assert_eq!(compute_device_adk_max_iterations(40, Some(60)), 50);
+    }
+
+    #[test]
+    fn swipe_across_distinct_screens_does_not_false_trigger_circuit_break() {
+        let mut guard = RunBudgetGuard::default();
+        let swipe_args = json!({ "x": 0.5, "y": 0.8, "to_x": 0.5, "to_y": 0.2 });
+        // 连续下滑 4 个不同屏幕（dHash 均不同）不应触发死循环熔断
+        for hash in ["1111aaaa", "2222bbbb", "3333cccc", "4444dddd"] {
+            let fp = build_device_action_fingerprint(DeviceToolKind::Swipe, &swipe_args, hash);
+            assert_eq!(guard.record_and_check(fp), BudgetCheck::Allow);
+        }
+        // 页面到底后画面 dHash 不再变化，连续 4 次同方向滑动仍应精确触发熔断
+        let mut stuck_guard = RunBudgetGuard::default();
+        let mut last = BudgetCheck::Allow;
+        for _ in 0..4 {
+            let fp = build_device_action_fingerprint(DeviceToolKind::Swipe, &swipe_args, "deadbeef");
+            last = stuck_guard.record_and_check(fp);
+        }
+        assert_eq!(last, BudgetCheck::CircuitBreak);
     }
 }

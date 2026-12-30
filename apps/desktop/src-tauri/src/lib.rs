@@ -1325,11 +1325,25 @@ async fn test_runs_start_batch(
     engine: State<'_, LocalEngine>,
     payload: ExecuteBatchTestRequest,
 ) -> Result<TestBatchDto, String> {
-    engine
-        .test_runs
-        .start_batch_tests(payload)
-        .await
-        .map_err(map_err)
+    tracing::info!(
+        name = ?payload.name,
+        cases = payload.test_case_ids.len(),
+        devices = ?payload.device_refs,
+        platforms = ?payload.platforms,
+        data_plan_id = ?payload.data_plan_id,
+        target_app_bundle = ?payload.target_app_bundle,
+        "IPC test_runs_start_batch invoked"
+    );
+    match engine.test_runs.start_batch_tests(payload).await {
+        Ok(batch) => {
+            tracing::info!(batch_id = %batch.id, total = batch.total_items, "IPC test_runs_start_batch started");
+            Ok(batch)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "IPC test_runs_start_batch failed");
+            Err(map_err(err))
+        }
+    }
 }
 
 #[tauri::command]
