@@ -136,6 +136,10 @@ async function captureObservation(screenshotPath) {
   let domSnapshot = { elements: [], body_text: "", width: viewportW, height: viewportH };
   try {
     domSnapshot = await page.evaluate(() => {
+      // 清除上一帧残留的 data-aiw-ref，防止已关闭的浮层/弹窗节点仍占着旧 w1/w2 导致 .first() 命中隐藏元素
+      for (const old of document.querySelectorAll("[data-aiw-ref]")) {
+        old.removeAttribute("data-aiw-ref");
+      }
       const vw = window.innerWidth || 1366;
       const vh = window.innerHeight || 840;
       // 优先采集当前处于打开状态的浮层/下拉菜单选项（NaiveUI / ElementPlus / AntD / ARIA），
