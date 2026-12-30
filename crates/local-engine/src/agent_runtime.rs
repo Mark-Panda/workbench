@@ -551,15 +551,25 @@ impl Tool for ListTestCredentialsAdkTool {
             .await
             .map_err(|e| AdkError::tool(format!("读取测试凭据库失败：{e}")))?;
 
-        let items: Vec<Value> = list
-            .into_iter()
+        let filtered: Vec<_> = list
+            .iter()
             .filter(|c| {
                 kw.is_empty()
+                    || c.id.to_ascii_lowercase().contains(&kw)
                     || c.label.to_ascii_lowercase().contains(&kw)
                     || c.target_scope.to_ascii_lowercase().contains(&kw)
                     || c.username.to_ascii_lowercase().contains(&kw)
                     || c.notes.to_ascii_lowercase().contains(&kw)
             })
+            .collect();
+        let fallback_all = filtered.is_empty() && !list.is_empty();
+        let chosen: Vec<_> = if fallback_all {
+            list.iter().take(30).collect()
+        } else {
+            filtered
+        };
+        let items: Vec<Value> = chosen
+            .into_iter()
             .map(|c| {
                 json!({
                     "id": c.id,
@@ -579,7 +589,11 @@ impl Tool for ListTestCredentialsAdkTool {
             server_name: None,
             ok: true,
             duration_ms: t0.elapsed().as_millis() as i64,
-            summary: format!("检索到本地加密测试凭据 {} 条", items.len()),
+            summary: if fallback_all {
+                format!("关键词 `{kw}` 未直接命中，已返回全部 {} 条本地加密测试凭据", items.len())
+            } else {
+                format!("检索到本地加密测试凭据 {} 条", items.len())
+            },
         });
 
         Ok(json!({

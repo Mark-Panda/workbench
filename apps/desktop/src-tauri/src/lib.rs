@@ -1502,6 +1502,56 @@ pub fn run() {
                 "started AI Workbench standalone local desktop runtime"
             );
             app.manage(engine);
+
+            // 可选客户端自测入口：仅当显式设置 WORKBENCH_CLIENT_E2E_SCENARIO=data_prep_item:<seq> 时生效，
+            // 在真实 AI Workbench.app 的 WKWebView 内执行真实 DOM 点击（完整经过 React -> Tauri IPC -> LocalEngine）。
+            if let Ok(scenario) = std::env::var("WORKBENCH_CLIENT_E2E_SCENARIO") {
+                let scenario = scenario.trim().to_string();
+                if let Some(seq_str) = scenario.strip_prefix("data_prep_item:") {
+                    if let Ok(target_seq) = seq_str.trim().parse::<u32>() {
+                        let e2e_handle = app.handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(2800)).await;
+                            if let Some(win) = e2e_handle.get_webview_window("main") {
+                                let js = format!(
+                                    r#"(async () => {{
+                                      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+                                      const clickText = async (txt, selectors, timeoutMs = 10000) => {{
+                                        const end = Date.now() + timeoutMs;
+                                        while (Date.now() < end) {{
+                                          const els = Array.from(document.querySelectorAll(selectors));
+                                          const hit = els.find(el => (el.innerText || '').trim().includes(txt) && el.offsetParent !== null && el.getBoundingClientRect().width > 20 && el.getBoundingClientRect().height < 110);
+                                          if (hit) {{ hit.click(); return true; }}
+                                          await wait(250);
+                                        }}
+                                        return false;
+                                      }};
+                                      await clickText('需求拆分与用例', 'button, a');
+                                      await wait(700);
+                                      await clickText('智课学生端成长页需求文档', 'button, div');
+                                      await wait(700);
+                                      await clickText('造测试数据与飞书账本', 'button, [role="tab"]');
+                                      const tag = '#{target_seq}';
+                                      const endItem = Date.now() + 12000;
+                                      while (Date.now() < endItem) {{
+                                        const badge = Array.from(document.querySelectorAll('span')).find(s => (s.textContent || '').trim() === tag);
+                                        const row = badge && badge.parentElement && badge.parentElement.parentElement;
+                                        if (row) {{
+                                          row.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                                          await wait(400);
+                                          const runBtn = Array.from(row.querySelectorAll('button')).find(b => (b.textContent || '').includes('AI 执行'));
+                                          if (runBtn) {{ runBtn.click(); break; }}
+                                        }}
+                                        await wait(300);
+                                      }}
+                                    }})();"#,
+                                );
+                                let _ = win.eval(&js);
+                            }
+                        });
+                    }
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -1048,14 +1048,16 @@ impl TestDataService {
         let target_items: Vec<TestDataItemDto> = if req.item_ids.is_empty() {
             detail
                 .items
-                .into_iter()
+                .iter()
                 .filter(|it| it.status != "ready" && it.status != "skipped")
+                .cloned()
                 .collect()
         } else {
             detail
                 .items
-                .into_iter()
+                .iter()
                 .filter(|it| req.item_ids.iter().any(|id| id == &it.id))
+                .cloned()
                 .collect()
         };
 
@@ -1073,7 +1075,23 @@ impl TestDataService {
             .await?;
         self.emit_changed();
 
+        // 预加载本计划中所有已就绪（ready）的前序造数成果，确保客户端逐项点击「AI 执行」时，
+        // 后续项（如学生端 #4/#5）也能直接拿到前序备授课已发布的真实课时名、作业名与 ID！
         let mut prior_results_summary = String::new();
+        for existing in &detail.items {
+            if existing.status == "ready"
+                && !target_items.iter().any(|t| t.id == existing.id)
+                && !existing.actual_result_md.trim().is_empty()
+            {
+                prior_results_summary.push_str(&format!(
+                    "- #{} [{}] {}：{}\n",
+                    existing.seq_order,
+                    existing.system_name,
+                    existing.title,
+                    existing.actual_result_md.chars().take(360).collect::<String>()
+                ));
+            }
+        }
         for item in target_items {
             if *cancel_rx.borrow() {
                 break;
@@ -1807,19 +1825,56 @@ impl TestDataService {
 
         let enable_web_ui = item.execution_mode == "web_ui"
             || (item.execution_mode == "hybrid" && effective_web_url.is_some());
-        let mobile_device_ref = device_ref
+        let needs_mobile_check =
+            item.execution_mode == "device_ui" || item.execution_mode == "hybrid";
+        let requested_device_ref = device_ref
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let enable_device_ui =
-            (item.execution_mode == "device_ui" || item.execution_mode == "hybrid")
-                && mobile_device_ref.is_some();
 
-        // 若明确要求走 device_ui 但未绑定真机，立即给出清晰可操作提示而非空耗模型步数
+        // 校验并解析在线移动端真机：
+        // 严禁将 `web:playwright-default` / `desktop_macos` 宿主机误路由给 `device_ui` 移动端 App 造数项；
+        // 若前端尚未刷新或误传了非移动设备，实时扫描本机设备并自动选用首个就绪的 Android / HarmonyOS / iOS 真机；
+        // 若当前确实无在线移动真机，对 `device_ui` 项立即快速失败并给出离线设备诊断，零模型 Token 浪费。
+        let (mobile_device_ref, resolved_mobile_platform, offline_mobile_hints) =
+            if needs_mobile_check {
+                let rt_scan = self.edge.clone();
+                let all_devices = tokio::task::spawn_blocking(move || rt_scan.list_local_devices())
+                    .await
+                    .unwrap_or_default();
+                let (chosen, offline_mobiles) =
+                    select_ready_mobile_device(&all_devices, requested_device_ref.as_deref());
+                match chosen {
+                    Some((eref, plat)) => (Some(eref), Some(plat), offline_mobiles),
+                    None => (None, None, offline_mobiles),
+                }
+            } else {
+                (None, None, Vec::new())
+            };
+
+        let enable_device_ui = needs_mobile_check && mobile_device_ref.is_some();
+
+        // 若明确要求走 device_ui 但当前无在线移动真机，立即快速失败并给出明确修复指引（避免空耗模型步数或误操作宿主机桌面）
         if item.execution_mode == "device_ui" && !enable_device_ui {
+            let offline_note = if offline_mobile_hints.is_empty() {
+                "当前未扫描到任何已连接的 Android / HarmonyOS 真机。".to_string()
+            } else {
+                format!(
+                    "当前仅发现离线/未就绪移动设备：{}。",
+                    offline_mobile_hints.join("；")
+                )
+            };
+            let ignored_note = match requested_device_ref.as_deref() {
+                Some(r) if r.starts_with("web:") || r.starts_with("desktop") => {
+                    format!("（已自动拦截非移动设备 `{r}`，避免误操作宿主机桌面。）")
+                }
+                _ => String::new(),
+            };
             return (
                 "failed".to_string(),
-                "本造数项执行方式为 `device_ui`（真机 UI 自动化造数），但尚未选择在线真机设备。请在页面顶部「UI 自动化造数设备」下拉框中选择已就绪的 Android / HarmonyOS 真机后重试。".to_string(),
+                format!(
+                    "本造数项执行方式为 `device_ui`（真机 App UI 自动化造数），{offline_note}{ignored_note}\n请唤醒手机屏幕、重新连接 USB 或 Wi-Fi ADB/HDC 调试后，在「真机 UI 造数设备」旁点击「刷新」并重试。"
+                ),
                 Vec::new(),
                 Vec::new(),
             );
@@ -1857,28 +1912,10 @@ impl TestDataService {
         // 2. 按需初始化真机前台复用 + Skydive 硬件实时帧流（供 device_ui / hybrid 项走真机 Skydive + Jev 造数）
         let mut mobile_platform: Option<String> = None;
         let mut active_stream_id: Option<String> = None;
-        if let (true, Some(ref dref)) = (enable_device_ui, &mobile_device_ref) {
-            let rt_list = self.edge.clone();
-            let dref_find = dref.clone();
-            let plat = tokio::task::spawn_blocking(move || {
-                rt_list
-                    .list_local_devices()
-                    .into_iter()
-                    .find(|d| d.edge_ref == dref_find)
-                    .map(|d| d.platform)
-            })
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                if dref.starts_with("android:") {
-                    "android".to_string()
-                } else if dref.starts_with("harmony:") {
-                    "harmony".to_string()
-                } else {
-                    "desktop_macos".to_string()
-                }
-            });
+        if let (true, Some(ref dref), Some(ref plat)) =
+            (enable_device_ui, &mobile_device_ref, &resolved_mobile_platform)
+        {
+            let plat = plat.clone();
 
             if let Some(ref bundle) = effective_app_bundle {
                 if plat == "android" || plat == "harmony" {
@@ -2000,10 +2037,24 @@ impl TestDataService {
         }
 
         // 挂载当前 Agent 绑定的非禁用 MCP 工具：
-        // - UI 自动化造数模式（web_ui / device_ui）下过滤掉 codewiki/gitnexus 代码文档类工具，防止模型分心陷入查文档循环；
-        //   保留数据库核验（archery）及未来接入的业务 MCP 工具；
-        // - 工具数 > 14 时走 System 1（Jev）动态路由裁剪，写操作启用安全护栏。
-        let candidate_mcp_tools: Vec<_> = if ui_mode_active {
+        // - 纯 UI 自动化造数模式（web_ui / device_ui）专注走真实 UI，过滤掉 codewiki/gitnexus/archery/logs 等查文档与只读查库工具，
+        //   避免模型在 UI 造数完成后又额外花数分钟穷举库表（数据库核验由专门的 mcp_tool / hybrid 项负责）；
+        // - hybrid / mcp_tool 模式保留完整查库与业务 MCP 工具，超 14 个时走 System 1（Jev）动态路由裁剪。
+        let pure_ui_only = matches!(item.execution_mode.as_str(), "web_ui" | "device_ui");
+        let candidate_mcp_tools: Vec<_> = if pure_ui_only {
+            caps.mcp_tools
+                .iter()
+                .filter(|t| {
+                    let lower = t.exposed_name.to_ascii_lowercase();
+                    !lower.contains("codewiki")
+                        && !lower.contains("gitnexus")
+                        && !lower.contains("archery")
+                        && !lower.contains("logs")
+                        && !lower.contains("gateway_tasks")
+                })
+                .cloned()
+                .collect()
+        } else if ui_mode_active {
             caps.mcp_tools
                 .iter()
                 .filter(|t| {
@@ -4057,9 +4108,112 @@ fn normalize_item_status(raw: &str) -> &'static str {
     }
 }
 
+fn select_ready_mobile_device(
+    devices: &[shared_protocol::LocalDeviceSummary],
+    requested_ref: Option<&str>,
+) -> (Option<(String, String)>, Vec<String>) {
+    let is_mobile = |p: &str| matches!(p, "android" | "harmony" | "ios");
+    let ready_mobiles: Vec<_> = devices
+        .iter()
+        .filter(|d| is_mobile(&d.platform) && d.readiness == shared_protocol::DeviceReadiness::Ready)
+        .collect();
+    let offline_mobiles: Vec<String> = devices
+        .iter()
+        .filter(|d| is_mobile(&d.platform) && d.readiness != shared_protocol::DeviceReadiness::Ready)
+        .map(|d| {
+            let reason = d.readiness_reason.trim();
+            if reason.is_empty() {
+                format!("{} [{}]", d.display_name, d.edge_ref)
+            } else {
+                format!("{} [{}：{}]", d.display_name, d.edge_ref, reason)
+            }
+        })
+        .collect();
+    let chosen = requested_ref
+        .and_then(|req_ref| ready_mobiles.iter().find(|d| d.edge_ref == req_ref))
+        .copied()
+        .or_else(|| ready_mobiles.first().copied())
+        .map(|d| (d.edge_ref.clone(), d.platform.clone()));
+    (chosen, offline_mobiles)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_device(
+        edge_ref: &str,
+        platform: &str,
+        display_name: &str,
+        readiness: shared_protocol::DeviceReadiness,
+        reason: &str,
+    ) -> shared_protocol::LocalDeviceSummary {
+        shared_protocol::LocalDeviceSummary {
+            edge_ref: edge_ref.to_string(),
+            attach_session_id: "att_test".to_string(),
+            platform: platform.to_string(),
+            display_name: display_name.to_string(),
+            masked_identity: edge_ref.to_string(),
+            readiness,
+            readiness_reason: reason.to_string(),
+            capabilities: Vec::new(),
+            allow_schedule: true,
+            visibility_scope: "private".to_string(),
+            privacy_policy: shared_protocol::DevicePrivacyHygienePolicy::default(),
+            transport_mode: "local".to_string(),
+            active_run_id: None,
+        }
+    }
+
+    #[test]
+    fn mobile_device_selection_blocks_desktop_fallback_and_reports_offline_phones() {
+        let devices = vec![
+            mock_device(
+                "web:playwright-default",
+                "web",
+                "Playwright Browser",
+                shared_protocol::DeviceReadiness::Ready,
+                "",
+            ),
+            mock_device(
+                "desktop:macos-local",
+                "desktop_macos",
+                "macOS Host",
+                shared_protocol::DeviceReadiness::Ready,
+                "",
+            ),
+            mock_device(
+                "android:10.8.207.173:5555",
+                "android",
+                "PBEM00",
+                shared_protocol::DeviceReadiness::Unavailable,
+                "设备当前状态为 offline，暂不可用",
+            ),
+        ];
+
+        let (chosen, offline) =
+            select_ready_mobile_device(&devices, Some("web:playwright-default"));
+        assert!(chosen.is_none(), "must never route device_ui to web/desktop host");
+        assert_eq!(offline.len(), 1);
+        assert!(offline[0].contains("PBEM00"));
+        assert!(offline[0].contains("offline"));
+
+        // 当有就绪真机上线时，即使前端传了 web:playwright-default 或 None，也能自动选中真机
+        let mut with_online = devices;
+        with_online.push(mock_device(
+            "android:2c34fa2",
+            "android",
+            "OPPO PBEM00",
+            shared_protocol::DeviceReadiness::Ready,
+            "",
+        ));
+        let (chosen2, _) =
+            select_ready_mobile_device(&with_online, Some("web:playwright-default"));
+        assert_eq!(
+            chosen2,
+            Some(("android:2c34fa2".to_string(), "android".to_string()))
+        );
+    }
 
     #[test]
     fn parses_feishu_account_doc_strictly_by_environment_section() {

@@ -117,6 +117,8 @@ export function TestDataPrepTab({
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TestDataPlanDetail | null>(null);
   const [devices, setDevices] = useState<LocalDeviceSummary[]>([]);
+  const [offlineMobileDevices, setOfflineMobileDevices] = useState<LocalDeviceSummary[]>([]);
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -197,24 +199,35 @@ export function TestDataPrepTab({
     [adapter, requirement.id, selectedPlanId],
   );
 
+  const refreshMobileDevices = useCallback(async () => {
+    setRefreshingDevices(true);
+    try {
+      const list = await adapter.devices.listLocalDevices();
+      const isMobile = (p: string) => p === "android" || p === "harmony" || p === "ios";
+      const readyMobile = list.filter((d) => isMobile(d.platform) && d.readiness === "ready");
+      const notReadyMobile = list.filter((d) => isMobile(d.platform) && d.readiness !== "ready");
+      setDevices(readyMobile);
+      setOfflineMobileDevices(notReadyMobile);
+      setExecDeviceRef((prev) => {
+        if (prev && readyMobile.some((d) => d.edge_ref === prev)) {
+          return prev;
+        }
+        return readyMobile[0]?.edge_ref ?? "";
+      });
+    } catch {
+      // 忽略扫描异常，保持现有状态
+    } finally {
+      setRefreshingDevices(false);
+    }
+  }, [adapter]);
+
   useEffect(() => {
     setLoading(true);
     setSelectedPlanId(null);
     setDetail(null);
     setLastPublishResult(null);
     void loadPlansAndDetail(null);
-    void adapter.devices
-      .listLocalDevices()
-      .then((list) => {
-        const ready = list.filter((d) => d.readiness === "ready");
-        setDevices(ready);
-        const preferredMobile =
-          ready.find((d) => d.platform === "android" || d.platform === "harmony") ?? ready[0];
-        if (preferredMobile) {
-          setExecDeviceRef((prev) => (prev ? prev : preferredMobile.edge_ref));
-        }
-      })
-      .catch(() => {});
+    void refreshMobileDevices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requirement.id]);
 
@@ -1009,19 +1022,44 @@ export function TestDataPrepTab({
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-[11px] font-medium text-slate-600 flex items-center gap-1">
-                  <Smartphone className="w-3 h-3 text-emerald-600" />
-                  真机 UI 造数设备（学生端 App）
+                <span className="text-[11px] font-medium text-slate-600 flex items-center justify-between gap-1">
+                  <span className="inline-flex items-center gap-1">
+                    <Smartphone className="w-3 h-3 text-emerald-600" />
+                    真机 UI 造数设备（学生端 App）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMobileDevices()}
+                    disabled={refreshingDevices}
+                    title="重新扫描在线 Android / HarmonyOS 真机"
+                    className="inline-flex items-center gap-0.5 text-[10px] font-normal text-cyan-700 hover:text-cyan-900 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-2.5 h-2.5 ${refreshingDevices ? "animate-spin" : ""}`}
+                    />
+                    刷新
+                  </button>
                 </span>
                 <select
                   value={execDeviceRef}
                   onChange={(e) => setExecDeviceRef(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                 >
-                  <option value="">不绑定真机（仅跑 Web/MCP 项）</option>
+                  <option value="">
+                    {devices.length > 0
+                      ? "不绑定真机（仅跑 Web/MCP 项）"
+                      : offlineMobileDevices.length > 0
+                        ? `暂无在线真机（检测到 ${offlineMobileDevices.length} 台离线）`
+                        : "暂无在线 Android/Harmony 真机"}
+                  </option>
                   {devices.map((d) => (
                     <option key={d.edge_ref} value={d.edge_ref}>
                       {d.display_name} ({platformLabels[d.platform] ?? d.platform})
+                    </option>
+                  ))}
+                  {offlineMobileDevices.map((d) => (
+                    <option key={`offline-${d.edge_ref}`} value="" disabled>
+                      [离线/待授权] {d.display_name} ({d.readiness_reason || d.edge_ref})
                     </option>
                   ))}
                 </select>
