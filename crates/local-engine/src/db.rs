@@ -339,7 +339,9 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             seq_order INTEGER NOT NULL DEFAULT 1,
             title TEXT NOT NULL,
             system_name TEXT NOT NULL DEFAULT '业务系统',
-            execution_mode TEXT NOT NULL DEFAULT 'mcp_tool',
+            execution_mode TEXT NOT NULL DEFAULT 'web_ui',
+            target_url TEXT NOT NULL DEFAULT '',
+            target_app_bundle TEXT NOT NULL DEFAULT '',
             required_account_role TEXT NOT NULL DEFAULT '',
             credential_id TEXT,
             linked_case_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -714,6 +716,39 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             .execute(pool)
             .await?;
     }
+
+    // 兼容存量本地数据库：补齐 test_data_items 的跨系统 UI 入口列（target_url / target_app_bundle）
+    let tdi_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(test_data_items)")
+            .fetch_all(pool)
+            .await?;
+    if !tdi_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "target_url")
+    {
+        sqlx::query("ALTER TABLE test_data_items ADD COLUMN target_url TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+    if !tdi_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "target_app_bundle")
+    {
+        sqlx::query(
+            "ALTER TABLE test_data_items ADD COLUMN target_app_bundle TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(pool)
+        .await?;
+    }
+    // 同步恢复上次退出时停留在 running 状态的造数计划与造数项
+    sqlx::query("UPDATE test_data_items SET status = 'failed', updated_at = ? WHERE status = 'running'")
+        .bind(&now_reconcile)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE test_data_plans SET status = 'failed', updated_at = ? WHERE status = 'running'")
+        .bind(&now_reconcile)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

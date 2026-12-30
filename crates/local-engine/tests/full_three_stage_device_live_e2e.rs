@@ -174,6 +174,8 @@ async fn live_full_continuous_three_stage_e2e_on_real_oppo_device() {
         .execute_plan(ExecuteTestDataPlanRequest {
             plan_id: plan_detail.plan.id.clone(),
             item_ids: vec![first_item_id.clone()],
+            web_target_url: None,
+            web_headless: Some(true),
             device_ref: None,
             target_app_bundle: None,
             agent_id: Some("agt_builtin_data_prep".to_string()),

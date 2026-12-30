@@ -1409,6 +1409,11 @@ impl AgentChatService {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    web_target_url: args
+                        .get("web_target_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    web_headless: args.get("web_headless").and_then(Value::as_bool),
                     device_ref: args
                         .get("device_ref")
                         .and_then(Value::as_str)

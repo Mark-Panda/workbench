@@ -827,7 +827,9 @@ export interface TestDataItem {
   seq_order: number;
   title: string;
   system_name: string;
-  execution_mode: "mcp_tool" | "device_ui" | "hybrid" | "manual_confirm" | string;
+  execution_mode: "web_ui" | "device_ui" | "hybrid" | "mcp_tool" | "manual_confirm" | string;
+  target_url: string;
+  target_app_bundle: string;
   required_account_role: string;
   credential_id: string | null;
   linked_case_ids: string[];
@@ -914,6 +916,8 @@ export interface UpsertTestDataItemPayload {
   title: string;
   system_name?: string;
   execution_mode?: string;
+  target_url?: string;
+  target_app_bundle?: string;
   required_account_role?: string;
   credential_id?: string | null;
   linked_case_ids?: string[];
@@ -926,6 +930,8 @@ export interface UpsertTestDataItemPayload {
 export interface ExecuteTestDataPlanPayload {
   plan_id: string;
   item_ids?: string[];
+  web_target_url?: string | null;
+  web_headless?: boolean;
   device_ref?: string | null;
   target_app_bundle?: string | null;
   agent_id?: string | null;

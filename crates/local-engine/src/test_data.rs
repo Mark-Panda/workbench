@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,16 +29,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shared_protocol::{PrunedUiNode, ViewportControlAction, WorkbenchStoragePaths};
 use sqlx::SqlitePool;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{broadcast, Mutex};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::adk_runtime::{
-    build_intra_compaction_config, InstrumentedLlmEventSummarizer,
+    build_intra_compaction_config, prune_old_inline_images, InstrumentedLlmEventSummarizer,
 };
 use crate::agent_runtime::{
     resolve_agent_capabilities, AgentToolCallAudit, ListTestCredentialsAdkTool, McpProxyAdkTool,
     ReadSkillReferenceAdkTool,
 };
+use crate::decision::DecisionService;
 use crate::error::{EngineError, EngineResult};
 use crate::feishu_bots::FeishuBotService;
 use crate::mcp::McpService;
@@ -47,6 +52,8 @@ use crate::test_credentials::{CreateTestCredentialRequest, TestCredentialService
 use crate::EngineEvent;
 
 const DATA_PREP_ADK_APP_NAME: &str = "ai-workbench-data-prep";
+const EMBEDDED_INTERACTIVE_WEB_DRIVER_JS: &str =
+    include_str!("../../../mcp-servers/playwright-web-mcp/interactive-session.mjs");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestAccountBindingDto {
@@ -83,8 +90,12 @@ pub struct TestDataItemDto {
     pub seq_order: i32,
     pub title: String,
     pub system_name: String,
-    /// `mcp_tool` | `device_ui` | `hybrid` | `manual_confirm`
+    /// `web_ui` | `device_ui` | `hybrid` | `mcp_tool` | `manual_confirm`
     pub execution_mode: String,
+    #[serde(default)]
+    pub target_url: String,
+    #[serde(default)]
+    pub target_app_bundle: String,
     pub required_account_role: String,
     pub credential_id: Option<String>,
     pub linked_case_ids: Vec<String>,
@@ -194,6 +205,10 @@ pub struct UpsertTestDataItemRequest {
     #[serde(default = "default_exec_mode")]
     pub execution_mode: String,
     #[serde(default)]
+    pub target_url: String,
+    #[serde(default)]
+    pub target_app_bundle: String,
+    #[serde(default)]
     pub required_account_role: String,
     #[serde(default)]
     pub credential_id: Option<String>,
@@ -214,7 +229,7 @@ fn default_system_name() -> String {
 }
 
 fn default_exec_mode() -> String {
-    "mcp_tool".to_string()
+    "web_ui".to_string()
 }
 
 fn default_item_status() -> String {
@@ -227,7 +242,13 @@ pub struct ExecuteTestDataPlanRequest {
     /// 可选：仅执行指定的造数项 ID；为空时按顺序执行全部 `pending` / `failed` 项
     #[serde(default)]
     pub item_ids: Vec<String>,
-    /// 可选：若包含 `device_ui` / `hybrid` 造数项，指定要操控的本地设备 `edge_ref`
+    /// 可选：若包含 `web_ui` / `hybrid` 造数项（如备授课 Web 端），指定默认 Web 入口地址（单项 target_url 优先）
+    #[serde(default)]
+    pub web_target_url: Option<String>,
+    /// 可选：Playwright 浏览器是否无头运行（默认 true；设为 false 可在本机实时观察浏览器造数过程）
+    #[serde(default)]
+    pub web_headless: Option<bool>,
+    /// 可选：若包含 `device_ui` / `hybrid` 造数项，指定要操控的本地真机 `edge_ref`
     #[serde(default)]
     pub device_ref: Option<String>,
     #[serde(default)]
@@ -287,6 +308,8 @@ struct ItemRow {
     title: String,
     system_name: String,
     execution_mode: String,
+    target_url: String,
+    target_app_bundle: String,
     required_account_role: String,
     credential_id: Option<String>,
     linked_case_ids_json: String,
@@ -308,6 +331,8 @@ impl From<ItemRow> for TestDataItemDto {
             title: r.title,
             system_name: r.system_name,
             execution_mode: r.execution_mode,
+            target_url: r.target_url,
+            target_app_bundle: r.target_app_bundle,
             required_account_role: r.required_account_role,
             credential_id: r.credential_id,
             linked_case_ids: serde_json::from_str(&r.linked_case_ids_json).unwrap_or_default(),
@@ -692,10 +717,11 @@ impl TestDataService {
             let mode = normalize_execution_mode(&item.execution_mode);
             sqlx::query(
                 "INSERT INTO test_data_items
-                 (id, plan_id, seq_order, title, system_name, execution_mode, required_account_role,
-                  credential_id, linked_case_ids_json, spec_md, expected_artifact, status,
-                  actual_result_md, tool_calls_json, evidence_json, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '[]', '[]', ?)",
+                 (id, plan_id, seq_order, title, system_name, execution_mode, target_url,
+                  target_app_bundle, required_account_role, credential_id, linked_case_ids_json,
+                  spec_md, expected_artifact, status, actual_result_md, tool_calls_json,
+                  evidence_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '[]', '[]', ?)",
             )
             .bind(&item_id)
             .bind(&plan_id)
@@ -703,6 +729,8 @@ impl TestDataService {
             .bind(item.title.trim())
             .bind(item.system_name.trim())
             .bind(mode)
+            .bind(item.target_url.trim())
+            .bind(item.target_app_bundle.trim())
             .bind(item.required_account_role.trim())
             .bind(item.credential_id.as_deref().filter(|s| !s.trim().is_empty()))
             .bind(&linked_json)
@@ -739,6 +767,7 @@ impl TestDataService {
             sqlx::query(
                 "UPDATE test_data_items
                  SET seq_order = ?, title = ?, system_name = ?, execution_mode = ?,
+                     target_url = ?, target_app_bundle = ?,
                      required_account_role = ?, credential_id = ?, linked_case_ids_json = ?,
                      spec_md = ?, expected_artifact = ?, status = ?, actual_result_md = ?,
                      updated_at = ?
@@ -748,6 +777,8 @@ impl TestDataService {
             .bind(req.title.trim())
             .bind(req.system_name.trim())
             .bind(mode)
+            .bind(req.target_url.trim())
+            .bind(req.target_app_bundle.trim())
             .bind(req.required_account_role.trim())
             .bind(req.credential_id.as_deref().filter(|s| !s.trim().is_empty()))
             .bind(&linked_json)
@@ -765,10 +796,11 @@ impl TestDataService {
             let id = format!("tdi_{}", ulid::Ulid::generate());
             sqlx::query(
                 "INSERT INTO test_data_items
-                 (id, plan_id, seq_order, title, system_name, execution_mode, required_account_role,
-                  credential_id, linked_case_ids_json, spec_md, expected_artifact, status,
-                  actual_result_md, tool_calls_json, evidence_json, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?)",
+                 (id, plan_id, seq_order, title, system_name, execution_mode, target_url,
+                  target_app_bundle, required_account_role, credential_id, linked_case_ids_json,
+                  spec_md, expected_artifact, status, actual_result_md, tool_calls_json,
+                  evidence_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?)",
             )
             .bind(&id)
             .bind(plan_id)
@@ -776,6 +808,8 @@ impl TestDataService {
             .bind(req.title.trim())
             .bind(req.system_name.trim())
             .bind(mode)
+            .bind(req.target_url.trim())
+            .bind(req.target_app_bundle.trim())
             .bind(req.required_account_role.trim())
             .bind(req.credential_id.as_deref().filter(|s| !s.trim().is_empty()))
             .bind(&linked_json)
@@ -792,9 +826,10 @@ impl TestDataService {
         self.recompute_plan_status(plan_id).await?;
         self.emit_changed();
         let row: ItemRow = sqlx::query_as(
-            "SELECT id, plan_id, seq_order, title, system_name, execution_mode, required_account_role,
-                    credential_id, linked_case_ids_json, spec_md, expected_artifact, status,
-                    actual_result_md, tool_calls_json, evidence_json, updated_at
+            "SELECT id, plan_id, seq_order, title, system_name, execution_mode, target_url,
+                    target_app_bundle, required_account_role, credential_id, linked_case_ids_json,
+                    spec_md, expected_artifact, status, actual_result_md, tool_calls_json,
+                    evidence_json, updated_at
              FROM test_data_items WHERE id = ?",
         )
         .bind(&item_id)
@@ -904,6 +939,8 @@ impl TestDataService {
                     &detail.plan,
                     &item,
                     &prior_results_summary,
+                    req.web_target_url.as_deref(),
+                    req.web_headless.unwrap_or(true),
                     req.device_ref.as_deref(),
                     req.target_app_bundle.as_deref(),
                     &caps,
@@ -1222,9 +1259,10 @@ impl TestDataService {
 
     async fn list_items(&self, plan_id: &str) -> EngineResult<Vec<TestDataItemDto>> {
         let rows: Vec<ItemRow> = sqlx::query_as(
-            "SELECT id, plan_id, seq_order, title, system_name, execution_mode, required_account_role,
-                    credential_id, linked_case_ids_json, spec_md, expected_artifact, status,
-                    actual_result_md, tool_calls_json, evidence_json, updated_at
+            "SELECT id, plan_id, seq_order, title, system_name, execution_mode, target_url,
+                    target_app_bundle, required_account_role, credential_id, linked_case_ids_json,
+                    spec_md, expected_artifact, status, actual_result_md, tool_calls_json,
+                    evidence_json, updated_at
              FROM test_data_items
              WHERE plan_id = ?
              ORDER BY seq_order ASC, id ASC",
@@ -1290,10 +1328,14 @@ impl TestDataService {
 
         let system_prompt = format!(
             "{base_persona}\n\n{cap_block}\n\n\
-             规划要求：\n\
-             1. 针对复杂多系统需求（如备授课创建课时/练习 → 布置任务 → 多梯度学生学习/练习/错题/自学 → 统计批次核验），按真实业务依赖顺序拆出清晰、可落地的造数步骤；\n\
-             2. 明确每个步骤涉及的目标系统（system_name）、执行方式（优先 mcp_tool，若当前挂载的 MCP 尚无对应写接口可标注 device_ui / hybrid / manual_confirm 并说明需要补充的 MCP 能力）、所需测试账号角色、关联的测试用例 ID；\n\
-             3. 将已有本地加密凭据尽可能自动匹配到角色槽位（填 credential_id，注意涵盖老师、主测班级多名不同梯度学生、切班对比学生），缺失的角色标 status=\"missing\" 并给出获取方式；\n\
+             规划要求（UI 自动化造数优先）：\n\
+             1. 针对复杂多系统需求（如备授课 Web 端创建课时/练习并布置 → 多梯度学生在真机 App 完成学习/练习/错题/自学 → 数据库只读核验），按真实业务依赖顺序拆出清晰、可落地的造数步骤；\n\
+             2. **明确采用 UI 自动化造数而非直接写接口**：\n\
+                - Web 教师端/后台管理系统（如备授课系统）统一设 `execution_mode=\"web_ui\"` 并尽量填入已知测试环境入口 `target_url`（如 `https://xy-test.yangcong345.com`）；\n\
+                - 移动端学生 App（如智课学生端）统一设 `execution_mode=\"device_ui\"` 并填入 `target_app_bundle`（如 `com.yangcong345.zhike`）；\n\
+                - 仅账号入班/落库状态只读核验项设 `execution_mode=\"mcp_tool\"`（调用 Archery / CodeWiki 等只读 MCP）；跨端核验设 `execution_mode=\"hybrid\"`；\n\
+                - 飞书账本同步由系统自动完成，无需单独设置阻塞型 `manual_confirm` 项；\n\
+             3. 将已有本地加密凭据尽可能自动匹配到角色槽位（填 credential_id，涵盖老师、主测班级多名不同梯度学生、切班对比学生），缺失的角色标 status=\"missing\" 并给出获取方式；\n\
              4. 【严格步数预算】规划阶段最多只调用 2 次只读 MCP 工具补充最关键的业务/库表信息（切忌反复列库探表！），第 3 轮前必须调用 `commit_test_data_plan` 工具提交结构化计划，严禁仅输出纯文本。"
         );
 
@@ -1566,8 +1608,10 @@ impl TestDataService {
         plan: &TestDataPlanDto,
         item: &TestDataItemDto,
         prior_results_summary: &str,
+        plan_web_target_url: Option<&str>,
+        web_headless: bool,
         device_ref: Option<&str>,
-        target_app_bundle: Option<&str>,
+        plan_target_app_bundle: Option<&str>,
         caps: &crate::agent_runtime::AgentCapabilityBundle,
         provider: &str,
         model_name: &str,
@@ -1577,9 +1621,160 @@ impl TestDataService {
         let audits: Arc<Mutex<Vec<AgentToolCallAudit>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded: Arc<Mutex<Option<(String, String, Vec<String>)>>> =
             Arc::new(Mutex::new(None));
+        let last_screenshot: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
 
+        let effective_web_url = (!item.target_url.trim().is_empty())
+            .then(|| item.target_url.trim().to_string())
+            .or_else(|| {
+                plan_web_target_url
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| extract_first_http_url(&item.spec_md));
+        let effective_app_bundle = (!item.target_app_bundle.trim().is_empty())
+            .then(|| item.target_app_bundle.trim().to_string())
+            .or_else(|| {
+                plan_target_app_bundle
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+
+        let enable_web_ui = item.execution_mode == "web_ui"
+            || (item.execution_mode == "hybrid" && effective_web_url.is_some());
+        let mobile_device_ref = device_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let enable_device_ui =
+            (item.execution_mode == "device_ui" || item.execution_mode == "hybrid")
+                && mobile_device_ref.is_some();
+
+        // 若明确要求走 device_ui 但未绑定真机，立即给出清晰可操作提示而非空耗模型步数
+        if item.execution_mode == "device_ui" && !enable_device_ui {
+            return (
+                "failed".to_string(),
+                "本造数项执行方式为 `device_ui`（真机 UI 自动化造数），但尚未选择在线真机设备。请在页面顶部「UI 自动化造数设备」下拉框中选择已就绪的 Android / HarmonyOS 真机后重试。".to_string(),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+
+        let dec_svc = DecisionService::new(self.models.clone());
+        let goal_brief: String = format!(
+            "[{}] {}：{}",
+            item.system_name,
+            item.title,
+            item.spec_md.chars().take(360).collect::<String>()
+        );
+
+        // 1. 按需初始化持久化 Playwright Web 会话（供 web_ui / hybrid 项走真实浏览器 DOM + 视觉 UI 造数）
+        let web_session: Option<Arc<PlaywrightWebSession>> = if enable_web_ui {
+            match PlaywrightWebSession::spawn(&self.storage, web_headless).await {
+                Ok(sess) => Some(Arc::new(sess)),
+                Err(err) => {
+                    if !enable_device_ui {
+                        return (
+                            "failed".to_string(),
+                            format!("启动 Playwright 交互式浏览器造数引擎失败：{err}"),
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
+                    warn!(error = %err, "Playwright Web session spawn failed for hybrid item; continuing with mobile UI only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // 2. 按需初始化真机前台复用 + Skydive 硬件实时帧流（供 device_ui / hybrid 项走真机 Skydive + Jev 造数）
+        let mut mobile_platform: Option<String> = None;
+        let mut active_stream_id: Option<String> = None;
+        if let (true, Some(ref dref)) = (enable_device_ui, &mobile_device_ref) {
+            let rt_list = self.edge.clone();
+            let dref_find = dref.clone();
+            let plat = tokio::task::spawn_blocking(move || {
+                rt_list
+                    .list_local_devices()
+                    .into_iter()
+                    .find(|d| d.edge_ref == dref_find)
+                    .map(|d| d.platform)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                if dref.starts_with("android:") {
+                    "android".to_string()
+                } else if dref.starts_with("harmony:") {
+                    "harmony".to_string()
+                } else {
+                    "desktop_macos".to_string()
+                }
+            });
+
+            if let Some(ref bundle) = effective_app_bundle {
+                if plat == "android" || plat == "harmony" {
+                    let rt_fg = self.edge.clone();
+                    let dref_fg = dref.clone();
+                    let plat_fg = plat.clone();
+                    let b_fg = bundle.clone();
+                    let already_fg = tokio::task::spawn_blocking(move || {
+                        rt_fg.prepare_mobile_foreground(&dref_fg, Some(&plat_fg), &b_fg)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if already_fg {
+                        audits.lock().await.push(AgentToolCallAudit {
+                            tool_name: "prepare_mobile_foreground".to_string(),
+                            server_name: None,
+                            ok: true,
+                            duration_ms: 0,
+                            summary: format!("目标应用 {bundle} 已在前台且屏幕已唤醒，复用当前会话"),
+                        });
+                    } else {
+                        let rt_la = self.edge.clone();
+                        let dref_la = dref.clone();
+                        let plat_la = plat.clone();
+                        let b_la = bundle.clone();
+                        let launch_res = tokio::task::spawn_blocking(move || {
+                            rt_la.execute_device_action(
+                                &dref_la,
+                                Some(&plat_la),
+                                &ViewportControlAction::LaunchApp {
+                                    bundle_name: b_la,
+                                    ability_name: None,
+                                },
+                            )
+                        })
+                        .await;
+                        if let Ok(r) = launch_res {
+                            audits.lock().await.push(AgentToolCallAudit {
+                                tool_name: format!("launch_app({bundle})"),
+                                server_name: None,
+                                ok: r.ok,
+                                duration_ms: 0,
+                                summary: r.summary,
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(1600)).await;
+                    }
+                }
+            }
+            let sid = self
+                .edge
+                .start_skydive_stream(dref, Some(&plat), 3, 4, 960)
+                .await;
+            active_stream_id = Some(sid);
+            mobile_platform = Some(plat);
+        }
+
+        let ui_mode_active = web_session.is_some() || active_stream_id.is_some();
         let cap_block = caps.build_instruction_block(
-            "当前处于【测试数据真实构造与核验阶段】：请优先调用已挂载的 MCP 工具完成查账号、创建任务、布置/作答造数或数据库核验；若缺少写 MCP 且挂载了 `seed_device_action`（支持 Web 浏览器 `navigate_url` 打开备授课系统、真机 `launch_app`、视觉截图 + `ref_id` 点击与安全凭据输入），可直接走真实 UI 完成造数；完成或确认受阻后必须调用 record_seeded_data_result 提交真实结果！",
+            "当前处于【UI 自动化测试数据构造阶段】：请通过真实 UI 交互工具（Web 端使用 `seed_web_action`，移动端真机使用 `seed_device_action`）完整模拟真实老师/学生操作完成造数，并结合已挂载的只读数据库/知识库 MCP 核验数据落库；完成或确认受阻后必须调用 `record_seeded_data_result` 提交真实结果！",
         );
         let base_persona = caps
             .agent
@@ -1589,12 +1784,13 @@ impl TestDataService {
 
         let system_prompt = format!(
             "{base_persona}\n\n{cap_block}\n\n\
-             执行纪律：\n\
-             1. 必须基于已挂载的真实 MCP 工具、SKILL 参考文档或真实 Web/真机 UI 操作执行本造数项，绝不编造不存在的实体 ID 或假称已造数成功；\n\
-             2. 若挂载了 `seed_device_action` 工具：对备授课等 Web 教师端可先调用 `action=\"navigate_url\"` 打开对应网址，对学生端 App 可调用 `action=\"launch_app\"`，结合每次动作回传的高清视觉截图与控件树 `ref_id` 完成操作；填写账号密码时传入 `ref_id`（或 `x,y`）及 `{{{{CRED:<id>:username}}}}` / `{{{{CRED:<id>:password}}}}` 占位符，引擎会在内存安全替换为真实明文；\n\
-             3. 若当前挂载的 MCP 工具不包含本步骤所需的写接口，且未提供可执行 UI 造数的设备/浏览器，请如实调用 `record_seeded_data_result(status=\"failed\", ...)` 说明已通过哪些只读 MCP 查到的现状、缺少哪类造数 MCP/步骤；\n\
-             4. 严禁在任何输出或工具记录中泄露明文密码；\n\
-             5. 【严格步数预算】优先直达核心接口/页面（切忌盲目穷举无关表），最晚在倒数第 2 轮调用 `record_seeded_data_result` 提交最终状态（ready / failed / skipped）、实造数据记录与证据列表。"
+             UI 自动化造数执行纪律：\n\
+             1. **坚持真实 UI 操作造数，严禁伪造实体 ID 或虚报完成**：\n\
+                - 若挂载了 `seed_web_action`（Playwright 持久化浏览器，支持 `navigate`/`observe`/`click`/`fill`/`select_option`/`press`/`scroll`/`wait`）：先 `navigate` 打开目标 Web 系统（如备授课测试环境），优先用返回 DOM 清单里的 `ref_id`（`w1..w120`）或 `match_text` 精准点击和填写；每次操作后会自动返回最新页面截图、可交互元素列表与 Jev 画面信号；\n\
+                - 若挂载了 `seed_device_action`（Skydive 实时流 + Jev System 1 真机操控，支持 `observe`/`launch_app`/`tap`/`swipe`/`input_text`/`key`/`wait`）：先 `observe` 查看当前画面，若当前已登录错误账号请先退出再切换目标账号登录；看教学视频需要等待播放进度时可调用 `action=\"wait\"`；\n\
+             2. **加密测试账号安全填写规范**：本地加密凭据库中每条账号均已安全保存真实用户名与密码，填写登录表单时务必在 `text` 中原样传入 `{{{{CRED:<id>:username}}}}` 与 `{{{{CRED:<id>:password}}}}`，引擎会在发送给浏览器/真机前于内存中自动替换为真实明文，严禁猜测密码，严禁在任何总结里输出明文密码；\n\
+             3. **只读核验**：已挂载的 Archery / CodeWiki 等只读 MCP 可用于核对班级/账号/任务落库状态；\n\
+             4. **步数与收敛纪律**：每轮专注推进一个真实界面动作；完成全部造数动作或确认遇到无法绕过的环境阻断（如图形验证码、账号未开通权限、页面报错）后，立即调用 `record_seeded_data_result` 提交最终状态（`ready` / `failed` / `skipped`）、真实构造出的实体名称/ID/数据表现与截图/查库证据。"
         );
 
         let mut gen_cfg = GenerateContentConfig {
@@ -1610,15 +1806,19 @@ impl TestDataService {
                 .apply(&mut gen_cfg);
         }
 
-        // 若指定了在线设备/本机浏览器，挂载受控 Web/真机视觉 UI 造数工具（支持 navigate_url / ref_id / 多模态截图回传）
-        let has_ui_device = device_ref.map(str::trim).is_some_and(|s| !s.is_empty());
         let mut builder = LlmAgentBuilder::new("data_prep_executor")
-            .description("Cross-system Test Data Seeding Executor")
+            .description("Cross-system UI Automated Test Data Seeding Executor")
             .static_instruction(system_prompt)
             .model(Arc::clone(&adk_llm))
             .generate_content_config(gen_cfg.clone())
-            .max_iterations(if has_ui_device { 12 } else { 8 })
-            .tool_execution_strategy(ToolExecutionStrategy::Sequential);
+            .max_iterations(if ui_mode_active { 28 } else { 14 })
+            .tool_execution_strategy(ToolExecutionStrategy::Sequential)
+            .history_processor(Box::new(|_cb_ctx, mut contents| {
+                Box::pin(async move {
+                    let _ = prune_old_inline_images(&mut contents, 2);
+                    Ok(contents)
+                })
+            }));
 
         builder = builder.tool(Arc::new(RecordSeededResultAdkTool {
             recorded: Arc::clone(&recorded),
@@ -1634,12 +1834,27 @@ impl TestDataService {
                 audits: Arc::clone(&audits),
             }));
         }
-        // 挂载当前 Agent 绑定的非禁用 MCP 工具（工具数 > 14 时走 System 1 路由裁剪，写操作启用安全护栏）
-        let dec_svc = crate::decision::DecisionService::new(self.models.clone());
-        let exec_mcp_tools = if caps.mcp_tools.len() > 14 {
+
+        // 挂载当前 Agent 绑定的非禁用 MCP 工具：
+        // - UI 自动化造数模式（web_ui / device_ui）下过滤掉 codewiki/gitnexus 代码文档类工具，防止模型分心陷入查文档循环；
+        //   保留数据库核验（archery）及未来接入的业务 MCP 工具；
+        // - 工具数 > 14 时走 System 1（Jev）动态路由裁剪，写操作启用安全护栏。
+        let candidate_mcp_tools: Vec<_> = if ui_mode_active {
+            caps.mcp_tools
+                .iter()
+                .filter(|t| {
+                    let lower = t.exposed_name.to_ascii_lowercase();
+                    !lower.contains("codewiki") && !lower.contains("gitnexus")
+                })
+                .cloned()
+                .collect()
+        } else {
+            caps.mcp_tools.clone()
+        };
+        let exec_mcp_tools = if candidate_mcp_tools.len() > 14 {
             let route_ctx = format!("执行造数项：{} ({})\n{}", item.title, item.system_name, item.spec_md);
             if let Some(routing) = dec_svc
-                .select_relevant_mcp_tools(&route_ctx, &caps.mcp_tools, 14)
+                .select_relevant_mcp_tools(&route_ctx, &candidate_mcp_tools, 14)
                 .await
             {
                 audits.lock().await.push(AgentToolCallAudit {
@@ -1656,13 +1871,13 @@ impl TestDataService {
                 routing
                     .kept_indices
                     .into_iter()
-                    .filter_map(|i| caps.mcp_tools.get(i).cloned())
+                    .filter_map(|i| candidate_mcp_tools.get(i).cloned())
                     .collect()
             } else {
-                caps.mcp_tools.clone()
+                candidate_mcp_tools
             }
         } else {
-            caps.mcp_tools.clone()
+            candidate_mcp_tools
         };
         for desc in &exec_mcp_tools {
             builder = builder.tool(Arc::new(McpProxyAdkTool {
@@ -1675,20 +1890,56 @@ impl TestDataService {
             }));
         }
 
-        if let Some(dref) = device_ref.map(str::trim).filter(|s| !s.is_empty()) {
-            builder = builder.tool(Arc::new(SeedDeviceActionAdkTool {
-                edge: self.edge.clone(),
+        if let Some(ref sess) = web_session {
+            builder = builder.tool(Arc::new(SeedWebActionAdkTool {
+                session: Arc::clone(sess),
+                storage: self.storage.clone(),
                 credentials: self.credentials.clone(),
-                device_ref: dref.to_string(),
+                decision: dec_svc.clone(),
+                item_id: item.id.clone(),
+                goal_brief: goal_brief.clone(),
                 supports_vision,
-                last_ui_tree: Arc::new(Mutex::new(Vec::new())),
+                step_counter: Arc::new(Mutex::new(0)),
+                last_screenshot: Arc::clone(&last_screenshot),
                 audits: Arc::clone(&audits),
             }));
+        }
+
+        if let (Some(ref dref), Some(ref plat)) = (&mobile_device_ref, &mobile_platform) {
+            if enable_device_ui {
+                builder = builder.tool(Arc::new(SeedDeviceActionAdkTool {
+                    edge: self.edge.clone(),
+                    storage: self.storage.clone(),
+                    credentials: self.credentials.clone(),
+                    decision: dec_svc.clone(),
+                    device_ref: dref.clone(),
+                    platform: plat.clone(),
+                    target_app_bundle: effective_app_bundle.clone(),
+                    item_id: item.id.clone(),
+                    goal_brief: goal_brief.clone(),
+                    active_stream_id: active_stream_id.clone(),
+                    supports_vision,
+                    state: Arc::new(Mutex::new(SeedDeviceUiState::default())),
+                    last_screenshot: Arc::clone(&last_screenshot),
+                    audits: Arc::clone(&audits),
+                }));
+            }
         }
 
         let adk_agent = match builder.build() {
             Ok(a) => a,
             Err(e) => {
+                if let Some(ref sess) = web_session {
+                    sess.close().await;
+                }
+                if let Some(ref sid) = active_stream_id {
+                    self.edge.stop_skydive_stream(sid).await;
+                }
+                if let Some(ref dref) = mobile_device_ref {
+                    if enable_device_ui {
+                        self.edge.release_device_control_session(dref);
+                    }
+                }
                 return (
                     "failed".to_string(),
                     format!("构建造数执行 ADK Agent 失败：{e}"),
@@ -1709,6 +1960,12 @@ impl TestDataService {
             })
             .await
         {
+            if let Some(ref sess) = web_session {
+                sess.close().await;
+            }
+            if let Some(ref sid) = active_stream_id {
+                self.edge.stop_skydive_stream(sid).await;
+            }
             return (
                 "failed".to_string(),
                 format!("创建造数执行会话失败：{e}"),
@@ -1721,7 +1978,7 @@ impl TestDataService {
             .app_name(DATA_PREP_ADK_APP_NAME)
             .agent(Arc::new(adk_agent))
             .session_service(session_service)
-            .intra_compaction_config(build_intra_compaction_config(10_000, 3))
+            .intra_compaction_config(build_intra_compaction_config(12_000, 3))
             .intra_compaction_summarizer(Arc::new(InstrumentedLlmEventSummarizer::new(
                 Arc::clone(&adk_llm),
                 None,
@@ -1730,6 +1987,12 @@ impl TestDataService {
         {
             Ok(r) => r,
             Err(e) => {
+                if let Some(ref sess) = web_session {
+                    sess.close().await;
+                }
+                if let Some(ref sid) = active_stream_id {
+                    self.edge.stop_skydive_stream(sid).await;
+                }
                 return (
                     "failed".to_string(),
                     format!("构建造数执行 Runner 失败：{e}"),
@@ -1744,7 +2007,23 @@ impl TestDataService {
                 "已绑定加密凭据：`{cid}`（用户名占位符 `{{{{CRED:{cid}:username}}}}`，密码占位符 `{{{{CRED:{cid}:password}}}}`）"
             )
         } else {
-            "未预绑定凭据（可先调用 `list_test_credentials` 或已挂载的数据库/账号 MCP 查找）".to_string()
+            "未预绑定凭据（可先调用 `list_test_credentials` 或已挂载的只读数据库 MCP 查找）".to_string()
+        };
+
+        let channel_hint = match (web_session.is_some(), enable_device_ui) {
+            (true, true) => format!(
+                "已同时挂载 Web Playwright（`seed_web_action`，入口 URL={:?}）与真机 Skydive+Jev（`seed_device_action`，device={:?}, bundle={:?}）双通道",
+                effective_web_url, mobile_device_ref, effective_app_bundle
+            ),
+            (true, false) => format!(
+                "已挂载 Web Playwright 持久化浏览器通道（`seed_web_action`，建议先调用 navigate 打开 {:?}）",
+                effective_web_url
+            ),
+            (false, true) => format!(
+                "已挂载真机 Skydive+Jev UI 通道（`seed_device_action`，device={:?}, bundle={:?}，请先 observe 核对当前界面与登录账号）",
+                mobile_device_ref, effective_app_bundle
+            ),
+            (false, false) => "纯 MCP 只读查验模式（无 UI 通道）".to_string(),
         };
 
         let user_prompt = format!(
@@ -1753,24 +2032,23 @@ impl TestDataService {
              - 标题：{}\n\
              - 目标系统：{}\n\
              - 执行方式：{}\n\
+             - 可用执行通道：{}\n\
              - 所需账号角色：{}（{}）\n\
              - 造数规格与参数：\n{}\n\
              - 预期产出：{}\n\
-             - 可选设备/包名：device={:?}, bundle={:?}\n\
              {}\n\
-             请优先调用当前挂载的 MCP 工具完成查询/构造/核验，完成后调用 `record_seeded_data_result` 提交真实结果。",
+             请按真实 UI 操作或只读核验流程稳步推进，完成后务必调用 `record_seeded_data_result` 提交真实结果与证据。",
             plan.name,
             plan.environment,
             item.seq_order,
             item.title,
             item.system_name,
             item.execution_mode,
+            channel_hint,
             item.required_account_role,
             cred_hint,
             item.spec_md,
             item.expected_artifact,
-            device_ref,
-            target_app_bundle,
             if prior_results_summary.trim().is_empty() {
                 String::new()
             } else {
@@ -1780,11 +2058,27 @@ impl TestDataService {
 
         let user_id = match UserId::try_from("local_user") {
             Ok(u) => u,
-            Err(e) => return ("failed".to_string(), e.to_string(), Vec::new(), Vec::new()),
+            Err(e) => {
+                if let Some(ref sess) = web_session {
+                    sess.close().await;
+                }
+                if let Some(ref sid) = active_stream_id {
+                    self.edge.stop_skydive_stream(sid).await;
+                }
+                return ("failed".to_string(), e.to_string(), Vec::new(), Vec::new());
+            }
         };
         let session_id = match SessionId::try_from(sid_str.as_str()) {
             Ok(s) => s,
-            Err(e) => return ("failed".to_string(), e.to_string(), Vec::new(), Vec::new()),
+            Err(e) => {
+                if let Some(ref sess) = web_session {
+                    sess.close().await;
+                }
+                if let Some(ref sid) = active_stream_id {
+                    self.edge.stop_skydive_stream(sid).await;
+                }
+                return ("failed".to_string(), e.to_string(), Vec::new(), Vec::new());
+            }
         };
 
         let invocation = match runner
@@ -1798,6 +2092,12 @@ impl TestDataService {
         {
             Ok(inv) => inv,
             Err(e) => {
+                if let Some(ref sess) = web_session {
+                    sess.close().await;
+                }
+                if let Some(ref sid) = active_stream_id {
+                    self.edge.stop_skydive_stream(sid).await;
+                }
                 return (
                     "failed".to_string(),
                     format!("启动造数 Runner 失败：{e}"),
@@ -1809,7 +2109,8 @@ impl TestDataService {
 
         let mut stream = invocation.into_events();
         let mut last_text = String::new();
-        let _ = tokio::time::timeout(Duration::from_secs(150), async {
+        let run_timeout = Duration::from_secs(if ui_mode_active { 300 } else { 150 });
+        let _ = tokio::time::timeout(run_timeout, async {
             while let Some(ev) = stream.next().await {
                 if let Ok(ev) = ev {
                     if let Some(ref emsg) = ev.llm_response.error_message {
@@ -1839,19 +2140,37 @@ impl TestDataService {
         })
         .await;
 
+        drop(stream);
+        // 清理 Playwright 浏览器会话与真机 Skydive 流，严防僵尸进程与端口占用
+        if let Some(ref sess) = web_session {
+            sess.close().await;
+        }
+        if let Some(ref sid) = active_stream_id {
+            self.edge.stop_skydive_stream(sid).await;
+        }
+        if let Some(ref dref) = mobile_device_ref {
+            if enable_device_ui {
+                self.edge.release_device_control_session(dref);
+            }
+        }
+
         let final_audits = audits.lock().await.clone();
         if let Some((st, md, ev)) = recorded.lock().await.clone() {
             return (normalize_item_status(&st).to_string(), md, final_audits, ev);
         }
 
-        // 收敛兜底二阶段：若已执行真实 MCP/工具调用但达到轮次上限尚未提交结构化结论，做一次纯收敛总结调用，绝不丢弃已查获的真实证据
+        // 收敛兜底二阶段：若已执行真实 UI/MCP 操作但达到轮次上限尚未提交结构化结论，
+        // 保留尾部最新 40 条步骤记录并附带最终真实截屏做视觉收敛，绝不因截断前 18 条而漏看收尾成果！
         if !final_audits.is_empty() {
+            let skip_n = final_audits.len().saturating_sub(40);
             let audit_lines: Vec<String> = final_audits
                 .iter()
-                .take(18)
-                .map(|a| {
+                .enumerate()
+                .skip(skip_n)
+                .map(|(i, a)| {
                     format!(
-                        "- `{}` (server={}, ok={}, {}ms): {}",
+                        "- #{}: `{}` (server={}, ok={}, {}ms): {}",
+                        i + 1,
                         a.tool_name,
                         a.server_name.as_deref().unwrap_or("local"),
                         a.ok,
@@ -1861,9 +2180,9 @@ impl TestDataService {
                 })
                 .collect();
             if let Ok(wrap_agent) = LlmAgentBuilder::new("data_prep_executor_commit")
-                .description("Finalize seeded data result from collected MCP audits")
+                .description("Finalize seeded data result from collected UI & MCP audits")
                 .static_instruction(
-                    "你是测试数据造数结果收敛器。请严格依据已执行工具的真实返回摘要，立即调用 `record_seeded_data_result` 提交客观结果（若目标数据已核验/造数完成填 status=\"ready\"，若受限于缺少写 MCP 或数据未造齐填 status=\"failed\" 并写明已查实的信息与具体缺口），严禁编造或泄露明文密码。",
+                    "你是测试数据造数结果收敛器。请结合附带的最新真实界面截屏与完整操作记录，立即调用 `record_seeded_data_result` 提交客观结果（若画面与轨迹证明目标造数已完成填 status=\"ready\"，若仅完成部分或受阻填 status=\"failed\" 并清晰列出已完成部分与剩余缺口），严禁编造或泄露明文密码。",
                 )
                 .model(Arc::clone(&adk_llm))
                 .generate_content_config(gen_cfg)
@@ -1894,16 +2213,30 @@ impl TestDataService {
                         SessionId::try_from(sid2.as_str()),
                     ) {
                         let wrap_prompt = format!(
-                            "以下造数项已完成 {} 次真实工具调用，请汇总实证结果并立即调用 `record_seeded_data_result`：\n\n{}\n\n## 已执行的工具调用真实记录：\n{}",
+                            "以下造数项已完成 {} 次真实工具调用（展示最近 {} 条，并附最终画面截屏），请汇总实证结果并立即调用 `record_seeded_data_result`：\n\n{}\n\n## 已执行的工具调用真实记录：\n{}{}",
                             final_audits.len(),
+                            audit_lines.len(),
                             user_prompt,
-                            audit_lines.join("\n")
+                            audit_lines.join("\n"),
+                            if last_text.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n\n## 执行 Agent 末轮说明：\n{}", last_text.trim())
+                            }
                         );
+                        let mut wrap_content = Content::new("user").with_text(wrap_prompt);
+                        if supports_vision {
+                            if let Some((mime, bytes)) = last_screenshot.lock().await.clone() {
+                                if !bytes.is_empty() {
+                                    wrap_content = wrap_content.with_inline_data(mime, bytes);
+                                }
+                            }
+                        }
                         if let Ok(inv2) = runner2
                             .start_with_config(
                                 u2,
                                 s2,
-                                Content::new("user").with_text(wrap_prompt),
+                                wrap_content,
                                 Some(
                                     RunConfig::builder()
                                         .streaming_mode(StreamingMode::None)
@@ -1956,6 +2289,10 @@ struct GeneratedItemDraft {
     system_name: String,
     #[serde(default = "default_exec_mode")]
     execution_mode: String,
+    #[serde(default)]
+    target_url: String,
+    #[serde(default)]
+    target_app_bundle: String,
     #[serde(default)]
     required_account_role: String,
     #[serde(default)]
@@ -2012,7 +2349,9 @@ impl Tool for CommitPlanAdkTool {
                         "properties": {
                             "title": { "type": "string" },
                             "system_name": { "type": "string", "description": "目标系统名，如 备授课系统 / 智课学生端 / 数据库核验" },
-                            "execution_mode": { "type": "string", "enum": ["mcp_tool", "device_ui", "hybrid", "manual_confirm"] },
+                            "execution_mode": { "type": "string", "enum": ["web_ui", "device_ui", "hybrid", "mcp_tool", "manual_confirm"] },
+                            "target_url": { "type": "string", "description": "web_ui / hybrid 项的 Web 入口 URL（如 https://xy-test.yangcong345.com）" },
+                            "target_app_bundle": { "type": "string", "description": "device_ui / hybrid 项的移动端 App 包名（如 com.yangcong345.zhike）" },
                             "required_account_role": { "type": "string" },
                             "credential_id": { "type": "string" },
                             "linked_case_ids": { "type": "array", "items": { "type": "string" } },
@@ -2098,78 +2437,751 @@ impl Tool for RecordSeededResultAdkTool {
     }
 }
 
-/// 供 `device_ui` / `hybrid` 造数项按需操控本机浏览器（备授课 Web 端）或真机（学生端 App）的视觉封装工具：
-/// 支持 `navigate_url`、`launch_app`、`ref_id` 自动定位聚焦、安全凭据占位符内存解密，以及动作后自动回传视觉截图与控件树。
-struct SeedDeviceActionAdkTool {
-    edge: EdgeRuntime,
+// ============================================================================
+// 持久化交互式 Playwright Web UI 造数引擎（专供 web_ui / hybrid 项如备授课教师端）
+// ============================================================================
+
+struct PlaywrightWebIo {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+struct PlaywrightWebSession {
+    io: Mutex<Option<PlaywrightWebIo>>,
+}
+
+impl PlaywrightWebSession {
+    async fn spawn(storage: &WorkbenchStoragePaths, headless: bool) -> Result<Self, String> {
+        let script_path = sync_builtin_web_driver_script(storage)?;
+        let node_bin = edge_runtime::discovery::resolve_tool_binary("node", None, &[])
+            .unwrap_or_else(|| PathBuf::from("node"));
+
+        let mut cmd = Command::new(&node_bin);
+        cmd.arg(&script_path)
+            .current_dir(storage.scripts_builtin_dir())
+            .env("WORKBENCH_ALLOWED_OUTPUT_DIR", storage.artifacts_dir())
+            .env("WORKBENCH_WEB_HEADLESS", if headless { "true" } else { "false" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(pw_core) = find_playwright_core_module(storage) {
+            cmd.env("WORKBENCH_PLAYWRIGHT_CORE_PATH", pw_core);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 Node/Playwright 交互会话失败：{e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法接管 Playwright 进程 stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法接管 Playwright 进程 stdout".to_string())?;
+
+        Ok(Self {
+            io: Mutex::new(Some(PlaywrightWebIo {
+                child,
+                stdin,
+                stdout: BufReader::new(stdout),
+            })),
+        })
+    }
+
+    async fn send_command(&self, cmd: &Value) -> Result<Value, String> {
+        let mut guard = self.io.lock().await;
+        let io = guard
+            .as_mut()
+            .ok_or_else(|| "Playwright 浏览器会话已关闭".to_string())?;
+        let mut line = serde_json::to_string(cmd)
+            .map_err(|e| format!("序列化 Playwright 指令失败：{e}"))?;
+        line.push('\n');
+        io.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("发送 Playwright 指令失败：{e}"))?;
+        io.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("刷新 Playwright 管道失败：{e}"))?;
+
+        let mut resp_line = String::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(35), io.stdout.read_line(&mut resp_line))
+                .await
+                .map_err(|_| "等待 Playwright 页面响应超时（35s）".to_string())?
+                .map_err(|e| format!("读取 Playwright 响应失败：{e}"))?;
+        if read_res == 0 {
+            return Err("Playwright 交互会话意外退出".to_string());
+        }
+        serde_json::from_str::<Value>(resp_line.trim())
+            .map_err(|e| format!("解析 Playwright 响应 JSON 失败：{e}"))
+    }
+
+    async fn close(&self) {
+        let mut guard = self.io.lock().await;
+        if let Some(mut io) = guard.take() {
+            let _ = io.stdin.write_all(b"{\"action\":\"close\"}\n").await;
+            let _ = io.stdin.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), io.child.wait()).await;
+            let _ = io.child.kill().await;
+        }
+    }
+}
+
+fn sync_builtin_web_driver_script(storage: &WorkbenchStoragePaths) -> Result<PathBuf, String> {
+    let path = storage.resolve_write_path(&storage.scripts_builtin_dir(), "interactive-session.mjs")?;
+    let needs_write = fs::read_to_string(&path)
+        .map(|existing| existing != EMBEDDED_INTERACTIVE_WEB_DRIVER_JS)
+        .unwrap_or(true);
+    if needs_write {
+        fs::write(&path, EMBEDDED_INTERACTIVE_WEB_DRIVER_JS)
+            .map_err(|e| format!("写入 Playwright 交互式驱动失败：{e}"))?;
+    }
+    Ok(path)
+}
+
+fn find_playwright_core_module(storage: &WorkbenchStoragePaths) -> Option<PathBuf> {
+    let mut candidates = vec![
+        storage
+            .scripts_builtin_dir()
+            .join("node_modules")
+            .join("playwright-core"),
+        PathBuf::from("mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+        PathBuf::from("../mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+        PathBuf::from("../../mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+        PathBuf::from("../../../mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            candidates.push(
+                ancestor.join("mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+            );
+            candidates.push(
+                ancestor
+                    .join("Resources/mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+            );
+        }
+    }
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        candidates.push(
+            PathBuf::from(manifest_dir)
+                .join("../../mcp-servers/playwright-web-mcp/node_modules/playwright-core"),
+        );
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn extract_first_http_url(text: &str) -> Option<String> {
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '"' | '\'' | '`' | ',' | '，' | '；' | ';')) {
+        if tok.starts_with("https://") || tok.starts_with("http://") {
+            let cleaned = tok.trim_end_matches(['.', '。', '!', '！']);
+            if cleaned.len() > 10 {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+struct SeedWebActionAdkTool {
+    session: Arc<PlaywrightWebSession>,
+    storage: WorkbenchStoragePaths,
     credentials: TestCredentialService,
-    device_ref: String,
+    decision: DecisionService,
+    item_id: String,
+    goal_brief: String,
     supports_vision: bool,
-    last_ui_tree: Arc<Mutex<Vec<PrunedUiNode>>>,
+    step_counter: Arc<Mutex<u32>>,
+    last_screenshot: Arc<Mutex<Option<(String, Vec<u8>)>>>,
     audits: Arc<Mutex<Vec<AgentToolCallAudit>>>,
 }
 
-impl SeedDeviceActionAdkTool {
-    async fn capture_screen_payload(
-        &self,
-        extra: Value,
-    ) -> adk_rust::Result<Value> {
-        let rt = self.edge.clone();
-        let dref = self.device_ref.clone();
-        let obs = tokio::task::spawn_blocking(move || {
-            rt.capture_device_observation(&dref, None, true, 800)
-        })
-        .await
-        .map_err(|_| AdkError::tool("设备采集线程异常"))?;
+#[async_trait]
+impl Tool for SeedWebActionAdkTool {
+    fn name(&self) -> &str {
+        "seed_web_action"
+    }
 
-        let ui_preview: Vec<String> = obs
-            .ui_tree
-            .iter()
-            .take(40)
-            .map(|n| {
-                format!(
-                    "[{}] {} id={} text='{}' ({:.3},{:.3})",
-                    n.ref_id, n.role, n.resource_id, n.text, n.center_x, n.center_y
-                )
-            })
-            .collect();
-        *self.last_ui_tree.lock().await = obs.ui_tree.clone();
+    fn description(&self) -> &str {
+        "使用本地持久化 Playwright Chromium 浏览器执行 Web 端 UI 自动化造数（如备授课教师端建课时、建练习、布置任务，完整保持登录 Cookie/会话）。支持动作：navigate / observe / click / fill / select_option / press / scroll / wait。优先传页面元素 ref_id（w1..w120）或 match_text 精准定位；fill 支持 {{CRED:<id>:username}} / {{CRED:<id>:password}} 内存安全替换。"
+    }
 
-        let mut payload = json!({
-            "response": {
-                "action_result": extra,
-                "screen": {
-                    "ok": obs.ok,
-                    "width": obs.width,
-                    "height": obs.height,
-                    "ui_nodes_count": obs.ui_tree.len(),
-                    "error": obs.error,
+    fn parameters_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["navigate", "observe", "click", "fill", "select_option", "press", "scroll", "wait"]
                 },
-                "untrusted_ui_tree": ui_preview,
+                "url": { "type": "string", "description": "action=navigate 时的 http(s) 地址" },
+                "ref_id": { "type": "string", "description": "优先使用上一步返回的 DOM 元素 ref_id（如 w1, w12）" },
+                "selector": { "type": "string", "description": "可选 CSS 选择器" },
+                "match_text": { "type": "string", "description": "可选可见文本匹配定位（如 登录 / 新建课时 / 发布）" },
+                "x": { "type": "number", "description": "归一化横坐标 0.0~1.0（仅无 ref_id 时兜底）" },
+                "y": { "type": "number", "description": "归一化纵坐标 0.0~1.0（仅无 ref_id 时兜底）" },
+                "text": { "type": "string", "description": "action=fill 时填写的文本，支持 {{CRED:<id>:username|password}}" },
+                "clear_first": { "type": "boolean" },
+                "submit": { "type": "boolean" },
+                "value": { "type": "string", "description": "action=select_option 时的选项值" },
+                "label": { "type": "string", "description": "action=select_option 时的选项显示文案" },
+                "key": { "type": "string", "description": "action=press 时的按键名，如 Enter / Escape / Tab" },
+                "dx": { "type": "number" },
+                "dy": { "type": "number", "description": "action=scroll 时的垂直滚动像素，正数向下滚" },
+                "wait_ms": { "type": "integer", "description": "action=wait 时的等待毫秒数（100~10000）" }
+            },
+            "required": ["action"]
+        }))
+    }
+
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_rust::Result<Value> {
+        let t0 = Instant::now();
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("observe")
+            .to_string();
+        let step_no = {
+            let mut c = self.step_counter.lock().await;
+            *c += 1;
+            *c
+        };
+        let safe_item: String = self
+            .item_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .take(24)
+            .collect();
+        let shot_path = self
+            .storage
+            .resolve_write_path(
+                &self.storage.artifacts_dir(),
+                &format!("seed_web_{safe_item}_step_{step_no}.jpg"),
+            )
+            .ok();
+
+        let mut cmd = args.clone();
+        if let Some(obj) = cmd.as_object_mut() {
+            if let Some(ref sp) = shot_path {
+                obj.insert(
+                    "screenshot_path".to_string(),
+                    Value::String(sp.to_string_lossy().to_string()),
+                );
             }
-        });
-        if self.supports_vision && obs.ok && !obs.image_b64.is_empty() {
-            if let Ok(img_bytes) = STANDARD.decode(&obs.image_b64) {
-                if !img_bytes.is_empty() {
-                    let part = InlineDataPart {
-                        mime_type: obs.mime_type,
-                        data: img_bytes,
-                        uri: None,
-                        annotations: None,
-                    };
-                    if let Ok(arr) = serde_json::to_value(vec![part]) {
-                        payload["inline_data"] = arr;
+            if action == "fill" {
+                if let Some(raw_text) = obj.get("text").and_then(Value::as_str).map(str::to_string) {
+                    if raw_text.contains("{{CRED:") {
+                        let resolved = self
+                            .credentials
+                            .resolve_placeholders_in_memory(&raw_text)
+                            .await;
+                        obj.insert("text".to_string(), Value::String(resolved));
                     }
                 }
             }
         }
+
+        let mut resp = self
+            .session
+            .send_command(&cmd)
+            .await
+            .map_err(AdkError::tool)?;
+
+        let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let summary = resp
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("已执行 Web UI 操作")
+            .to_string();
+
+        // 若配置了 Jev System 1 决策模型，对 Web 截图做快判；若仍处于加载态（>= 0.70）自动再稳帧 900ms 重采一次
+        let mut jev_summary: Option<String> = None;
+        let mut img_bytes = resp
+            .pointer("/screen/image_b64")
+            .and_then(Value::as_str)
+            .and_then(|b64| STANDARD.decode(b64).ok())
+            .unwrap_or_default();
+        if !img_bytes.is_empty() {
+            let web_ui_nodes = web_elements_to_pruned_nodes(resp.pointer("/screen/elements"));
+            if let Some(mut dec) = self
+                .decision
+                .assess_device_screen(
+                    &img_bytes,
+                    "image/jpeg",
+                    &self.goal_brief,
+                    &web_ui_nodes,
+                    step_no.min(255) as u8,
+                )
+                .await
+            {
+                if dec.is_loading_prob >= 0.70 && action != "wait" {
+                    let wait_cmd = json!({
+                        "action": "wait",
+                        "wait_ms": 900,
+                        "screenshot_path": shot_path.as_ref().map(|p| p.to_string_lossy().to_string())
+                    });
+                    if let Ok(refreshed) = self.session.send_command(&wait_cmd).await {
+                        resp = refreshed;
+                        img_bytes = resp
+                            .pointer("/screen/image_b64")
+                            .and_then(Value::as_str)
+                            .and_then(|b64| STANDARD.decode(b64).ok())
+                            .unwrap_or_default();
+                        let refreshed_nodes =
+                            web_elements_to_pruned_nodes(resp.pointer("/screen/elements"));
+                        if let Some(dec2) = self
+                            .decision
+                            .assess_device_screen(
+                                &img_bytes,
+                                "image/jpeg",
+                                &self.goal_brief,
+                                &refreshed_nodes,
+                                step_no.min(255) as u8,
+                            )
+                            .await
+                        {
+                            dec = dec2;
+                        }
+                    }
+                }
+                jev_summary = Some(dec.compact_summary());
+            }
+        }
+
+        let url = resp
+            .pointer("/screen/url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let title = resp
+            .pointer("/screen/title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let body_text = resp
+            .pointer("/screen/body_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let saved_shot = resp
+            .pointer("/screen/screenshot_path")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let elements_preview: Vec<String> = resp
+            .pointer("/screen/elements")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(80)
+                    .map(|el| {
+                        let rid = el.get("ref_id").and_then(Value::as_str).unwrap_or("");
+                        let role = el.get("role").and_then(Value::as_str).unwrap_or("");
+                        let txt = el.get("text").and_then(Value::as_str).unwrap_or("");
+                        let ph = el.get("placeholder").and_then(Value::as_str).unwrap_or("");
+                        let val = el.get("value").and_then(Value::as_str).unwrap_or("");
+                        let cx = el.get("center_x").and_then(Value::as_f64).unwrap_or(0.0);
+                        let cy = el.get("center_y").and_then(Value::as_f64).unwrap_or(0.0);
+                        format!("[{rid}] {role} text='{txt}' ph='{ph}' val='{val}' ({cx:.3},{cy:.3})")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let audit_summary = match jev_summary.as_deref() {
+            Some(js) => format!("{summary} | url={url} | {js}"),
+            None => format!("{summary} | url={url}"),
+        };
+        info!(item_id = %self.item_id, step = step_no, action = %action, ok, url = %url, "seed_web_action step");
+        self.audits.lock().await.push(AgentToolCallAudit {
+            tool_name: format!("seed_web_action({action})"),
+            server_name: None,
+            ok,
+            duration_ms: t0.elapsed().as_millis() as i64,
+            summary: audit_summary,
+        });
+
+        let mut payload = json!({
+            "response": {
+                "ok": ok,
+                "summary": summary,
+                "page": {
+                    "url": url,
+                    "title": title,
+                    "screenshot_path": saved_shot,
+                    "interactive_elements_count": elements_preview.len(),
+                },
+                "jev_system1_summary": jev_summary,
+                "untrusted_dom_elements": elements_preview,
+                "untrusted_page_text_excerpt": body_text,
+            }
+        });
+        if !img_bytes.is_empty() {
+            *self.last_screenshot.lock().await = Some(("image/jpeg".to_string(), img_bytes.clone()));
+        }
+        if self.supports_vision && !img_bytes.is_empty() {
+            let part = InlineDataPart {
+                mime_type: "image/jpeg".to_string(),
+                data: img_bytes,
+                uri: None,
+                annotations: None,
+            };
+            if let Ok(arr) = serde_json::to_value(vec![part]) {
+                payload["inline_data"] = arr;
+            }
+        }
         Ok(payload)
+    }
+}
+
+fn web_elements_to_pruned_nodes(elements_val: Option<&Value>) -> Vec<PrunedUiNode> {
+    let Some(arr) = elements_val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(40)
+        .map(|el| {
+            let bounds_arr = el.get("bounds").and_then(Value::as_array);
+            let b = |i: usize| -> u32 {
+                bounds_arr
+                    .and_then(|a| a.get(i))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0) as u32
+            };
+            PrunedUiNode {
+                ref_id: el.get("ref_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                role: el.get("role").and_then(Value::as_str).unwrap_or("").to_string(),
+                text: el.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+                content_desc: el.get("placeholder").and_then(Value::as_str).unwrap_or("").to_string(),
+                resource_id: el.get("aria_label").and_then(Value::as_str).unwrap_or("").to_string(),
+                clickable: true,
+                bounds: [b(0), b(1), b(2), b(3)],
+                center_x: el.get("center_x").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+                center_y: el.get("center_y").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+            }
+        })
+        .collect()
+}
+
+// ============================================================================
+// 真机 Skydive + Jev System 1 视觉 UI 造数工具（专供 device_ui / hybrid 项）
+// ============================================================================
+
+#[derive(Default)]
+struct SeedDeviceUiState {
+    step_num: u8,
+    last_ui_tree: Vec<PrunedUiNode>,
+    last_dhash: String,
+    last_seq: u64,
+    consecutive_minimal_ui_steps: u8,
+    last_jev_stage: String,
+}
+
+/// 供 `device_ui` / `hybrid` 造数项操控物理真机（学生端 App）的 Skydive + Jev System 1 视觉工具：
+/// 支持 `observe` / `launch_app` / `tap` / `swipe` / `input_text` / `key` / `wait`，
+/// 自动复用 Skydive 硬件实时帧流、Jev 加载稳帧/防退桌面拉回与自适应 WebView 控件树节流。
+struct SeedDeviceActionAdkTool {
+    edge: EdgeRuntime,
+    storage: WorkbenchStoragePaths,
+    credentials: TestCredentialService,
+    decision: DecisionService,
+    device_ref: String,
+    platform: String,
+    target_app_bundle: Option<String>,
+    item_id: String,
+    goal_brief: String,
+    active_stream_id: Option<String>,
+    supports_vision: bool,
+    state: Arc<Mutex<SeedDeviceUiState>>,
+    last_screenshot: Arc<Mutex<Option<(String, Vec<u8>)>>>,
+    audits: Arc<Mutex<Vec<AgentToolCallAudit>>>,
+}
+
+impl SeedDeviceActionAdkTool {
+    async fn capture_after_action(
+        &self,
+        action_name: &str,
+        after_seq: u64,
+        min_captured_at_ms: i64,
+        prefer_diff_dhash: Option<&str>,
+    ) -> adk_rust::Result<(Option<Vec<u8>>, String, u32, u32, Vec<PrunedUiNode>, Option<u64>, String, Option<String>, Option<String>)> {
+        let (step_num, fetch_ui_tree) = {
+            let mut st = self.state.lock().await;
+            st.step_num = st.step_num.saturating_add(1);
+            let skip_webview = self.platform == "android"
+                && !matches!(action_name, "observe" | "launch_app" | "input_text")
+                && st.consecutive_minimal_ui_steps >= 2
+                && !matches!(
+                    st.last_jev_stage.as_str(),
+                    "login_page" | "dialog_or_permission" | "launcher_or_other_app"
+                );
+            (st.step_num, !skip_webview)
+        };
+
+        let is_wait = action_name == "wait";
+        let mut img_bytes_opt: Option<Vec<u8>> = None;
+        let mut mime_type = "image/jpeg".to_string();
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut ui_tree = Vec::new();
+        let mut new_seq: Option<u64> = None;
+        let mut dhash_hex = String::new();
+        let mut cap_err: Option<String> = None;
+
+        if let Some(ref sid) = self.active_stream_id {
+            let wait_dur = if after_seq == 0 {
+                Duration::from_secs(6)
+            } else if is_wait {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_millis(2500)
+            };
+            if let Some(frame) = self
+                .edge
+                .wait_skydive_frame_since(sid, after_seq, min_captured_at_ms, prefer_diff_dhash, wait_dur)
+                .await
+            {
+                img_bytes_opt = STANDARD.decode(&frame.image_b64).ok().filter(|b| !b.is_empty());
+                mime_type = frame.mime_type;
+                width = frame.width;
+                height = frame.height;
+                dhash_hex = frame.dhash_hex;
+                new_seq = Some(frame.frame_seq);
+                if fetch_ui_tree {
+                    let rt = self.edge.clone();
+                    let dref = self.device_ref.clone();
+                    let plat = self.platform.clone();
+                    ui_tree = tokio::task::spawn_blocking(move || {
+                        rt.capture_ui_tree_only(&dref, Some(&plat))
+                    })
+                    .await
+                    .unwrap_or_default();
+                }
+            }
+        }
+
+        if img_bytes_opt.is_none() {
+            let rt = self.edge.clone();
+            let dref = self.device_ref.clone();
+            let plat = self.platform.clone();
+            let obs = tokio::task::spawn_blocking(move || {
+                rt.capture_device_observation(&dref, Some(&plat), fetch_ui_tree, 960)
+            })
+            .await
+            .map_err(|_| AdkError::tool("设备采集线程异常"))?;
+            if obs.ok {
+                img_bytes_opt = STANDARD.decode(&obs.image_b64).ok().filter(|b| !b.is_empty());
+                mime_type = obs.mime_type;
+                width = obs.width;
+                height = obs.height;
+                dhash_hex = obs.dhash_hex;
+                ui_tree = obs.ui_tree;
+            } else {
+                cap_err = obs.error;
+            }
+        }
+
+        let mut fetched_ui_now = fetch_ui_tree;
+        let mut jev_note: Option<String> = None;
+
+        if let Some(ref bytes) = img_bytes_opt {
+            if let Some(mut dec) = self
+                .decision
+                .assess_device_screen(bytes, &mime_type, &self.goal_brief, &ui_tree, step_num)
+                .await
+            {
+                // 若刚才跳过了 WebView 控件树但 Jev 识别出已切回原生登录页/弹窗/桌面，立即按需补采控件树
+                if !fetched_ui_now
+                    && (matches!(
+                        dec.screen_stage.as_str(),
+                        "login_page" | "dialog_or_permission" | "launcher_or_other_app"
+                    ) || dec.has_blocking_popup_prob >= 0.70)
+                {
+                    let rt = self.edge.clone();
+                    let dref = self.device_ref.clone();
+                    let plat = self.platform.clone();
+                    let on_demand = tokio::task::spawn_blocking(move || {
+                        rt.capture_ui_tree_only(&dref, Some(&plat))
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !on_demand.is_empty() {
+                        ui_tree = on_demand;
+                    }
+                    fetched_ui_now = true;
+                }
+
+                // 若误退桌面/其他无关应用且锁定了目标包名，自动拉回并重采
+                if dec.screen_stage == "launcher_or_other_app"
+                    && dec.screen_stage_conf >= 0.90
+                    && action_name != "launch_app"
+                {
+                    if let Some(ref pkg) = self.target_app_bundle {
+                        let rt = self.edge.clone();
+                        let dref = self.device_ref.clone();
+                        let plat = self.platform.clone();
+                        let b = pkg.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            rt.execute_device_action(
+                                &dref,
+                                Some(&plat),
+                                &ViewportControlAction::LaunchApp {
+                                    bundle_name: b,
+                                    ability_name: None,
+                                },
+                            )
+                        })
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        if let Some(ref sid) = self.active_stream_id {
+                            if let Some(f2) = self
+                                .edge
+                                .wait_skydive_frame_since(
+                                    sid,
+                                    new_seq.unwrap_or(after_seq),
+                                    Utc::now().timestamp_millis() - 500,
+                                    None,
+                                    Duration::from_millis(2000),
+                                )
+                                .await
+                            {
+                                if let Ok(b2) = STANDARD.decode(&f2.image_b64) {
+                                    if !b2.is_empty() {
+                                        if let Some(d2) = self
+                                            .decision
+                                            .assess_device_screen(
+                                                &b2,
+                                                &f2.mime_type,
+                                                &self.goal_brief,
+                                                &ui_tree,
+                                                step_num,
+                                            )
+                                            .await
+                                        {
+                                            dec = d2;
+                                        }
+                                        img_bytes_opt = Some(b2);
+                                        dhash_hex = f2.dhash_hex;
+                                        new_seq = Some(f2.frame_seq);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if dec.is_loading_prob >= 0.70 && !is_wait {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    if let Some(ref sid) = self.active_stream_id {
+                        if let Some(f2) = self
+                            .edge
+                            .wait_skydive_frame_since(
+                                sid,
+                                new_seq.unwrap_or(after_seq),
+                                Utc::now().timestamp_millis() - 400,
+                                None,
+                                Duration::from_millis(1500),
+                            )
+                            .await
+                        {
+                            if let Ok(b2) = STANDARD.decode(&f2.image_b64) {
+                                if !b2.is_empty() {
+                                    if let Some(d2) = self
+                                        .decision
+                                        .assess_device_screen(
+                                            &b2,
+                                            &f2.mime_type,
+                                            &self.goal_brief,
+                                            &ui_tree,
+                                            step_num,
+                                        )
+                                        .await
+                                    {
+                                        dec = d2;
+                                    }
+                                    img_bytes_opt = Some(b2);
+                                    dhash_hex = f2.dhash_hex;
+                                    new_seq = Some(f2.frame_seq);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut st = self.state.lock().await;
+                st.last_jev_stage = dec.screen_stage.clone();
+                jev_note = Some(dec.compact_summary());
+            }
+        }
+
+        // 保存受控截图证据
+        let mut saved_shot: Option<String> = None;
+        if let Some(ref bytes) = img_bytes_opt {
+            let safe_item: String = self
+                .item_id
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .take(24)
+                .collect();
+            if let Ok(path) = self.storage.resolve_write_path(
+                &self.storage.artifacts_dir(),
+                &format!("seed_dev_{safe_item}_step_{step_num}.jpg"),
+            ) {
+                if fs::write(&path, bytes).is_ok() {
+                    saved_shot = Some(path.to_string_lossy().to_string());
+                }
+            }
+        }
+
+        {
+            let mut st = self.state.lock().await;
+            if fetched_ui_now {
+                if ui_tree.len() <= 2 {
+                    st.consecutive_minimal_ui_steps =
+                        st.consecutive_minimal_ui_steps.saturating_add(1);
+                } else {
+                    st.consecutive_minimal_ui_steps = 0;
+                }
+            }
+            if !ui_tree.is_empty() {
+                st.last_ui_tree = ui_tree.clone();
+            }
+            if !dhash_hex.is_empty() {
+                st.last_dhash = dhash_hex.clone();
+            }
+            if let Some(s) = new_seq {
+                st.last_seq = s;
+            }
+        }
+
+        Ok((
+            img_bytes_opt,
+            mime_type,
+            width,
+            height,
+            ui_tree,
+            new_seq,
+            dhash_hex,
+            saved_shot.or(cap_err),
+            jev_note,
+        ))
     }
 
     async fn resolve_target_xy(&self, args: &Value) -> Option<(f32, f32)> {
-        if let Some(ref_id) = args.get("ref_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            let tree = self.last_ui_tree.lock().await;
-            if let Some(node) = tree.iter().find(|n| n.ref_id == ref_id) {
+        if let Some(ref_id) = args
+            .get("ref_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let st = self.state.lock().await;
+            if let Some(node) = st.last_ui_tree.iter().find(|n| n.ref_id == ref_id) {
                 return Some((node.center_x, node.center_y));
             }
         }
@@ -2190,14 +3202,14 @@ impl Tool for SeedDeviceActionAdkTool {
     }
 
     fn description(&self) -> &str {
-        "在指定本机浏览器（备授课 Web 端）或真机（学生端 App）上执行视觉 UI 造数动作（observe / navigate_url / launch_app / tap / swipe / input_text / key）。每次动作后自动回传最新视觉截图与控件树（支持 ref_id 或归一化坐标 x,y，支持 {{CRED:<id>:username}} 与 {{CRED:<id>:password}} 内存安全替换）。"
+        "在指定物理真机（学生端 App）上执行 Skydive + Jev System 1 视觉 UI 造数动作（observe / launch_app / tap / swipe / input_text / key / wait / navigate_url）。每次动作后自动回传最新视觉截图、控件树与 Jev 页面状态信号；支持 ref_id 或归一化坐标 x,y，支持 {{CRED:<id>:username}} 与 {{CRED:<id>:password}} 内存安全替换。"
     }
 
     fn parameters_schema(&self) -> Option<Value> {
         Some(json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["observe", "navigate_url", "launch_app", "tap", "swipe", "input_text", "key"] },
+                "action": { "type": "string", "enum": ["observe", "navigate_url", "launch_app", "tap", "swipe", "input_text", "key", "wait"] },
                 "url": { "type": "string", "description": "action=navigate_url 时必填，支持 http:// 或 https://" },
                 "bundle_name": { "type": "string", "description": "action=launch_app 时的移动端包名" },
                 "ref_id": { "type": "string", "description": "优先传控件树 ref_id（如 e4）精准点击或聚焦输入" },
@@ -2208,7 +3220,8 @@ impl Tool for SeedDeviceActionAdkTool {
                 "text": { "type": "string" },
                 "clear_first": { "type": "boolean" },
                 "submit": { "type": "boolean" },
-                "key": { "type": "string" }
+                "key": { "type": "string" },
+                "wait_ms": { "type": "integer", "description": "action=wait 时的等待毫秒数（100~10000，可用于等待视频播放或页面加载）" }
             },
             "required": ["action"]
         }))
@@ -2217,128 +3230,211 @@ impl Tool for SeedDeviceActionAdkTool {
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_rust::Result<Value> {
         let t0 = Instant::now();
         let action = args.get("action").and_then(Value::as_str).unwrap_or("observe");
-
-        if action == "observe" {
-            let payload = self
-                .capture_screen_payload(json!({ "ok": true, "summary": "已采集当前最新视觉画面与控件树" }))
-                .await?;
-            let ui_cnt = self.last_ui_tree.lock().await.len();
-            self.audits.lock().await.push(AgentToolCallAudit {
-                tool_name: "seed_device_action(observe)".to_string(),
-                server_name: None,
-                ok: true,
-                duration_ms: t0.elapsed().as_millis() as i64,
-                summary: format!("采集视觉画面与 {ui_cnt} 个控件节点"),
-            });
-            return Ok(payload);
-        }
-
-        let cmd = match action {
-            "navigate_url" => {
-                let url = args.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    return Err(AdkError::tool("navigate_url 仅支持 http:// 或 https:// 地址"));
-                }
-                ViewportControlAction::NavigateUrl {
-                    url: url.to_string(),
-                    reuse_single_tab: true,
-                }
-            }
-            "launch_app" => ViewportControlAction::LaunchApp {
-                bundle_name: args
-                    .get("bundle_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                ability_name: None,
-            },
-            "tap" => {
-                let (tx, ty) = self.resolve_target_xy(&args).await.unwrap_or((0.5, 0.5));
-                ViewportControlAction::ManualPointer {
-                    kind: "tap".to_string(),
-                    from_x: tx,
-                    from_y: ty,
-                    to_x: None,
-                    to_y: None,
-                    duration_ms: None,
-                }
-            }
-            "swipe" => ViewportControlAction::ManualPointer {
-                kind: "swipe".to_string(),
-                from_x: (args.get("x").and_then(Value::as_f64).unwrap_or(0.5) as f32).clamp(0.0, 1.0),
-                from_y: (args.get("y").and_then(Value::as_f64).unwrap_or(0.75) as f32).clamp(0.0, 1.0),
-                to_x: Some((args.get("to_x").and_then(Value::as_f64).unwrap_or(0.5) as f32).clamp(0.0, 1.0)),
-                to_y: Some((args.get("to_y").and_then(Value::as_f64).unwrap_or(0.25) as f32).clamp(0.0, 1.0)),
-                duration_ms: Some(350),
-            },
-            "input_text" => {
-                let raw = args.get("text").and_then(Value::as_str).unwrap_or("");
-                let resolved = if raw.contains("{{CRED:") {
-                    self.credentials.resolve_placeholders_in_memory(raw).await
-                } else {
-                    raw.to_string()
-                };
-                if let Some((fx, fy)) = self.resolve_target_xy(&args).await {
-                    let rt_focus = self.edge.clone();
-                    let dref_focus = self.device_ref.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = rt_focus.execute_device_action(
-                            &dref_focus,
-                            None,
-                            &ViewportControlAction::ManualKey {
-                                key: "hide_keyboard".to_string(),
-                            },
-                        );
-                        let _ = rt_focus.execute_device_action(
-                            &dref_focus,
-                            None,
-                            &ViewportControlAction::ManualPointer {
-                                kind: "tap".to_string(),
-                                from_x: fx,
-                                from_y: fy,
-                                to_x: None,
-                                to_y: None,
-                                duration_ms: None,
-                            },
-                        );
-                        std::thread::sleep(Duration::from_millis(350));
-                    })
-                    .await;
-                }
-                ViewportControlAction::ManualInputText {
-                    text: resolved,
-                    submit: args.get("submit").and_then(Value::as_bool).unwrap_or(false),
-                    clear_first: args.get("clear_first").and_then(Value::as_bool).unwrap_or(true),
-                }
-            }
-            "key" => ViewportControlAction::ManualKey {
-                key: args.get("key").and_then(Value::as_str).unwrap_or("back").to_string(),
-            },
-            other => return Err(AdkError::tool(format!("不支持的动作类型：{other}"))),
+        let (prev_seq, prev_dhash) = {
+            let st = self.state.lock().await;
+            (st.last_seq, st.last_dhash.clone())
         };
 
-        let rt = self.edge.clone();
-        let dref = self.device_ref.clone();
-        let res = tokio::task::spawn_blocking(move || rt.execute_device_action(&dref, None, &cmd))
+        let (ok, summary, settle_ms) = if action == "observe" {
+            (true, "已采集当前真机最新视觉画面与控件树".to_string(), 0u64)
+        } else if action == "wait" {
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1500)
+                .clamp(100, 10_000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            (true, format!("已等待 {wait_ms}ms"), 100u64)
+        } else {
+            let cmd = match action {
+                "navigate_url" => {
+                    let url = args.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(AdkError::tool("navigate_url 仅支持 http:// 或 https:// 地址"));
+                    }
+                    ViewportControlAction::NavigateUrl {
+                        url: url.to_string(),
+                        reuse_single_tab: true,
+                    }
+                }
+                "launch_app" => ViewportControlAction::LaunchApp {
+                    bundle_name: args
+                        .get("bundle_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    ability_name: None,
+                },
+                "tap" => {
+                    let (tx, ty) = self.resolve_target_xy(&args).await.unwrap_or((0.5, 0.5));
+                    ViewportControlAction::ManualPointer {
+                        kind: "tap".to_string(),
+                        from_x: tx,
+                        from_y: ty,
+                        to_x: None,
+                        to_y: None,
+                        duration_ms: None,
+                    }
+                }
+                "swipe" => ViewportControlAction::ManualPointer {
+                    kind: "swipe".to_string(),
+                    from_x: (args.get("x").and_then(Value::as_f64).unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+                    from_y: (args.get("y").and_then(Value::as_f64).unwrap_or(0.75) as f32).clamp(0.0, 1.0),
+                    to_x: Some((args.get("to_x").and_then(Value::as_f64).unwrap_or(0.5) as f32).clamp(0.0, 1.0)),
+                    to_y: Some((args.get("to_y").and_then(Value::as_f64).unwrap_or(0.25) as f32).clamp(0.0, 1.0)),
+                    duration_ms: Some(350),
+                },
+                "input_text" => {
+                    let raw = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    let resolved = if raw.contains("{{CRED:") {
+                        self.credentials.resolve_placeholders_in_memory(raw).await
+                    } else {
+                        raw.to_string()
+                    };
+                    if let Some((fx, fy)) = self.resolve_target_xy(&args).await {
+                        let rt_focus = self.edge.clone();
+                        let dref_focus = self.device_ref.clone();
+                        let plat_focus = self.platform.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if plat_focus.eq_ignore_ascii_case("android") {
+                                let _ = rt_focus.execute_device_action(
+                                    &dref_focus,
+                                    Some(&plat_focus),
+                                    &ViewportControlAction::ManualKey {
+                                        key: "hide_keyboard".to_string(),
+                                    },
+                                );
+                            }
+                            let _ = rt_focus.execute_device_action(
+                                &dref_focus,
+                                Some(&plat_focus),
+                                &ViewportControlAction::ManualPointer {
+                                    kind: "tap".to_string(),
+                                    from_x: fx,
+                                    from_y: fy,
+                                    to_x: None,
+                                    to_y: None,
+                                    duration_ms: None,
+                                },
+                            );
+                            std::thread::sleep(Duration::from_millis(350));
+                        })
+                        .await;
+                    }
+                    ViewportControlAction::ManualInputText {
+                        text: resolved,
+                        submit: args.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                        clear_first: args.get("clear_first").and_then(Value::as_bool).unwrap_or(true),
+                    }
+                }
+                "key" => ViewportControlAction::ManualKey {
+                    key: args.get("key").and_then(Value::as_str).unwrap_or("back").to_string(),
+                },
+                other => return Err(AdkError::tool(format!("不支持的动作类型：{other}"))),
+            };
+
+            let rt = self.edge.clone();
+            let dref = self.device_ref.clone();
+            let plat = self.platform.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                rt.execute_device_action(&dref, Some(&plat), &cmd)
+            })
             .await
             .map_err(|_| AdkError::tool("设备执行线程异常"))?;
-        let settle_ms = if matches!(action, "navigate_url" | "launch_app") {
-            1200
-        } else {
-            650
+            let settle = if matches!(action, "navigate_url" | "launch_app") {
+                1400
+            } else {
+                850
+            };
+            (res.ok, res.summary, settle)
         };
-        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
 
+        let action_done_ms = Utc::now().timestamp_millis();
+        let after_seq = if action == "observe" {
+            0
+        } else if let Some(ref sid) = self.active_stream_id {
+            self.edge.latest_skydive_seq(sid).await.max(prev_seq)
+        } else {
+            prev_seq
+        };
+        let min_ts = if matches!(action, "observe" | "wait") {
+            0
+        } else {
+            action_done_ms + 200
+        };
+        let prefer_diff = if matches!(action, "observe" | "wait") || !ok || prev_dhash.is_empty() {
+            None
+        } else {
+            Some(prev_dhash.as_str())
+        };
+        if settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        }
+
+        let (img_opt, mime_type, w, h, ui_tree, frame_seq, dhash, shot_or_err, jev_note) = self
+            .capture_after_action(action, after_seq, min_ts, prefer_diff)
+            .await?;
+
+        let audit_summary = match jev_note.as_deref() {
+            Some(jn) => format!("{summary} | {jn}"),
+            None => summary.clone(),
+        };
         self.audits.lock().await.push(AgentToolCallAudit {
             tool_name: format!("seed_device_action({action})"),
             server_name: None,
-            ok: res.ok,
+            ok,
             duration_ms: t0.elapsed().as_millis() as i64,
-            summary: res.summary.clone(),
+            summary: audit_summary,
         });
 
-        self.capture_screen_payload(json!({ "ok": res.ok, "summary": res.summary }))
-            .await
+        let ui_preview: Vec<String> = ui_tree
+            .iter()
+            .take(50)
+            .map(|n| {
+                format!(
+                    "[{}] {} id={} text='{}' ({:.3},{:.3})",
+                    n.ref_id, n.role, n.resource_id, n.text, n.center_x, n.center_y
+                )
+            })
+            .collect();
+
+        let mut payload = json!({
+            "response": {
+                "action_result": { "ok": ok, "summary": summary },
+                "screen": {
+                    "ok": img_opt.is_some(),
+                    "width": w,
+                    "height": h,
+                    "frame_seq": frame_seq,
+                    "dhash": dhash,
+                    "ui_nodes_count": ui_tree.len(),
+                    "artifact_or_note": shot_or_err,
+                },
+                "jev_system1_summary": jev_note,
+                "untrusted_ui_tree": ui_preview,
+            }
+        });
+        if let Some(ref img_bytes) = img_opt {
+            if !img_bytes.is_empty() {
+                *self.last_screenshot.lock().await = Some((mime_type.clone(), img_bytes.clone()));
+            }
+        }
+        if self.supports_vision {
+            if let Some(img_bytes) = img_opt {
+                if !img_bytes.is_empty() {
+                    let part = InlineDataPart {
+                        mime_type,
+                        data: img_bytes,
+                        uri: None,
+                        annotations: None,
+                    };
+                    if let Ok(arr) = serde_json::to_value(vec![part]) {
+                        payload["inline_data"] = arr;
+                    }
+                }
+            }
+        }
+        Ok(payload)
     }
 }
 
@@ -2555,6 +3651,8 @@ fn build_deterministic_plan_draft(
             title: "核对并绑定测试环境多角色账号".to_string(),
             system_name: "账号与班级环境".to_string(),
             execution_mode: "mcp_tool".to_string(),
+            target_url: String::new(),
+            target_app_bundle: String::new(),
             required_account_role: "teacher_primary".to_string(),
             credential_id: bindings.first().and_then(|b| b.credential_id.clone()),
             linked_case_ids: case_ids.clone(),
@@ -2562,26 +3660,30 @@ fn build_deterministic_plan_draft(
             expected_artifact: "确认可用账号清单、班级 ID 与加密凭据占位符映射".to_string(),
         },
         GeneratedItemDraft {
-            title: "上游业务系统创建并布置基础任务数据".to_string(),
-            system_name: "上游备授课/管理端".to_string(),
-            execution_mode: "mcp_tool".to_string(),
+            title: "上游业务系统 UI 创建并布置基础任务数据".to_string(),
+            system_name: "备授课系统 (Web)".to_string(),
+            execution_mode: "web_ui".to_string(),
+            target_url: String::new(),
+            target_app_bundle: String::new(),
             required_account_role: "teacher_primary".to_string(),
             credential_id: bindings.first().and_then(|b| b.credential_id.clone()),
             linked_case_ids: case_ids.clone(),
             spec_md: format!(
-                "根据需求「{req_title}」及关联用例前置条件，通过已挂载 MCP 或管理端创建满足任务项要求的课时与练习并布置给目标测试班级。"
+                "根据需求「{req_title}」及关联用例前置条件，通过 Web 浏览器 UI 自动化登录教师端备授课系统，创建满足任务项要求的课时与练习并布置给目标测试班级。"
             ),
-            expected_artifact: "真实创建的课时 ID/名称、练习 ID/名称、任务项清单与目标班级".to_string(),
+            expected_artifact: "真实创建的课时名称/ID、练习名称/ID、任务项清单与目标班级".to_string(),
         },
         GeneratedItemDraft {
-            title: "多学生账号梯度完成学习、作答与自主学习".to_string(),
-            system_name: "被测学生端".to_string(),
-            execution_mode: "hybrid".to_string(),
+            title: "多学生账号真机 UI 梯度完成学习、作答与自主学习".to_string(),
+            system_name: "被测学生端 (App)".to_string(),
+            execution_mode: "device_ui".to_string(),
+            target_url: String::new(),
+            target_app_bundle: String::new(),
             required_account_role: "student_primary".to_string(),
             credential_id: bindings.get(1).and_then(|b| b.credential_id.clone()),
             linked_case_ids: case_ids,
-            spec_md: "按用例要求构造不同完成度的学生数据（高正确率完成、部分未完成课堂/未提交练习、收录错题与改错、学习 Tab 自学记录），并核验后端落库状态。".to_string(),
-            expected_artifact: "各学生账号的完成数、正确率、错题数、自学时长实造记录".to_string(),
+            spec_md: "在真机上通过 UI 自动化依次切换不同学生账号构造差异化学习梯度（高正确率完成、部分未完成课堂/未提交练习、收录错题与改错、学习 Tab 自学记录），并结合只读库核验落库状态。".to_string(),
+            expected_artifact: "各学生账号的完成数、正确率、错题数、自学时长实造记录与截屏证据".to_string(),
         },
     ];
 
@@ -2724,7 +3826,8 @@ fn normalize_env_name(raw: &str) -> String {
 
 fn normalize_execution_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "device_ui" => "device_ui",
+        "web_ui" | "web" | "playwright" => "web_ui",
+        "device_ui" | "mobile_ui" => "device_ui",
         "hybrid" => "hybrid",
         "manual_confirm" | "manual" => "manual_confirm",
         _ => "mcp_tool",

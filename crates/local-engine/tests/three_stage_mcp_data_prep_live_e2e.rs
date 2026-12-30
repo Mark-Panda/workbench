@@ -172,6 +172,8 @@ async fn live_three_stage_mcp_data_prep_and_feishu_ledger_verification() {
         .execute_plan(ExecuteTestDataPlanRequest {
             plan_id: detail.plan.id.clone(),
             item_ids: vec![first_mcp_item_id.clone()],
+            web_target_url: None,
+            web_headless: Some(true),
             device_ref: None,
             target_app_bundle: None,
             agent_id: Some("agt_builtin_data_prep".to_string()),

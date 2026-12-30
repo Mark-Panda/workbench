@@ -8,6 +8,7 @@ import {
   Database,
   ExternalLink,
   FileSpreadsheet,
+  Globe,
   KeyRound,
   Loader2,
   Pencil,
@@ -62,9 +63,10 @@ const ITEM_STATUS_META: Record<
 };
 
 const EXEC_MODE_LABELS: Record<string, string> = {
-  mcp_tool: "MCP 工具造数",
-  device_ui: "真机/桌面 UI",
-  hybrid: "MCP + UI 混合",
+  web_ui: "Web 浏览器 UI (Playwright)",
+  device_ui: "真机 App UI (Skydive+Jev)",
+  hybrid: "跨端 UI + MCP 混合",
+  mcp_tool: "只读 MCP 核验",
   manual_confirm: "人工确认",
 };
 
@@ -73,8 +75,10 @@ function emptyItemForm(nextOrder: number): UpsertTestDataItemPayload {
     id: null,
     seq_order: nextOrder,
     title: "",
-    system_name: "备授课/管理端",
-    execution_mode: "mcp_tool",
+    system_name: "备授课系统 (Web)",
+    execution_mode: "web_ui",
+    target_url: "",
+    target_app_bundle: "",
     required_account_role: "",
     credential_id: null,
     linked_case_ids: [],
@@ -134,7 +138,9 @@ export function TestDataPrepTab({
   const [genAgentId, setGenAgentId] = useState(activeDataPrepAgent?.id ?? "");
   const [genExtraInstructions, setGenExtraInstructions] = useState("");
 
-  // 执行选项（供 hybrid/device_ui 项可选指定真机）
+  // 执行选项（支持跨端 UI 自动化造数：Web Playwright 备授课入口 + 移动端真机 Skydive+Jev）
+  const [execWebTargetUrl, setExecWebTargetUrl] = useState("");
+  const [execWebVisible, setExecWebVisible] = useState(true);
   const [execDeviceRef, setExecDeviceRef] = useState("");
   const [execAppBundle, setExecAppBundle] = useState("");
   const [execAutoSyncFeishu, setExecAutoSyncFeishu] = useState(true);
@@ -289,6 +295,8 @@ export function TestDataPrepTab({
       const updated = await adapter.testData.executePlan({
         plan_id: detail.plan.id,
         item_ids: itemIds,
+        web_target_url: execWebTargetUrl.trim() || null,
+        web_headless: !execWebVisible,
         device_ref: execDeviceRef || null,
         target_app_bundle: execAppBundle.trim() || null,
         agent_id: activeDataPrepAgent?.id ?? detail.plan.agent_id ?? null,
@@ -367,6 +375,8 @@ export function TestDataPrepTab({
         ...itemForm,
         title: itemForm.title.trim(),
         system_name: (itemForm.system_name || "业务系统").trim(),
+        target_url: (itemForm.target_url || "").trim(),
+        target_app_bundle: (itemForm.target_app_bundle || "").trim(),
         credential_id: itemForm.credential_id || null,
       });
       setItemFormOpen(false);
@@ -389,6 +399,8 @@ export function TestDataPrepTab({
         title: item.title,
         system_name: item.system_name,
         execution_mode: item.execution_mode,
+        target_url: item.target_url,
+        target_app_bundle: item.target_app_bundle,
         required_account_role: item.required_account_role,
         credential_id: item.credential_id,
         linked_case_ids: item.linked_case_ids,
@@ -440,6 +452,8 @@ export function TestDataPrepTab({
       title: item.title,
       system_name: item.system_name,
       execution_mode: item.execution_mode,
+      target_url: item.target_url,
+      target_app_bundle: item.target_app_bundle,
       required_account_role: item.required_account_role,
       credential_id: item.credential_id,
       linked_case_ids: item.linked_case_ids,
@@ -914,18 +928,30 @@ export function TestDataPrepTab({
               </p>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 pt-1 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5 pt-1 text-xs">
+              <label className="space-y-1">
+                <span className="text-[11px] font-medium text-slate-600 flex items-center gap-1">
+                  <Globe className="w-3 h-3 text-blue-600" />
+                  Web 端入口 URL（如备授课教师端）
+                </span>
+                <input
+                  value={execWebTargetUrl}
+                  onChange={(e) => setExecWebTargetUrl(e.target.value)}
+                  placeholder="https://xy-test.yangcong345.com"
+                  className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono"
+                />
+              </label>
               <label className="space-y-1">
                 <span className="text-[11px] font-medium text-slate-600 flex items-center gap-1">
                   <Smartphone className="w-3 h-3 text-emerald-600" />
-                  UI 视觉造数设备（支持本机浏览器操作备授课 Web 端或真机操作学生端）
+                  真机 UI 造数设备（学生端 App）
                 </span>
                 <select
                   value={execDeviceRef}
                   onChange={(e) => setExecDeviceRef(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                 >
-                  <option value="">不绑定设备（仅执行 MCP 工具造数）</option>
+                  <option value="">不绑定真机（仅跑 Web/MCP 项）</option>
                   {devices.map((d) => (
                     <option key={d.edge_ref} value={d.edge_ref}>
                       {d.display_name} ({platformLabels[d.platform] ?? d.platform})
@@ -935,12 +961,12 @@ export function TestDataPrepTab({
               </label>
               <label className="space-y-1">
                 <span className="text-[11px] font-medium text-slate-600">
-                  UI 造数目标 App 包名（可选）
+                  真机目标 App 包名（可选）
                 </span>
                 <input
                   value={execAppBundle}
                   onChange={(e) => setExecAppBundle(e.target.value)}
-                  placeholder="例如：com.yangcong345.zhike"
+                  placeholder="com.yangcong345.zhike"
                   className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono"
                 />
               </label>
@@ -951,7 +977,7 @@ export function TestDataPrepTab({
                   onChange={(e) => setExecFeishuBotId(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                 >
-                  <option value="">自动（优先机器人，无写权限时降级本机飞书登录态）</option>
+                  <option value="">自动（优先机器人，降级本机飞书登录态）</option>
                   {feishuBots.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.name}
@@ -959,14 +985,24 @@ export function TestDataPrepTab({
                   ))}
                 </select>
               </label>
-              <label className="flex items-center gap-2 pt-5 text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={execAutoSyncFeishu}
-                  onChange={(e) => setExecAutoSyncFeishu(e.target.checked)}
-                />
-                执行后自动同步飞书造数账本
-              </label>
+              <div className="flex flex-col justify-center gap-1.5 pt-2 text-[11px] text-slate-700">
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={execWebVisible}
+                    onChange={(e) => setExecWebVisible(e.target.checked)}
+                  />
+                  弹出浏览器实时观看 Web 造数
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={execAutoSyncFeishu}
+                    onChange={(e) => setExecAutoSyncFeishu(e.target.checked)}
+                  />
+                  执行后自动同步飞书账本
+                </label>
+              </div>
             </div>
           </div>
 
@@ -1176,6 +1212,26 @@ export function TestDataPrepTab({
                       ))}
                     </select>
                   </label>
+                  <label className="space-y-1 md:col-span-2">
+                    <span className="font-medium text-slate-700">Web 入口 URL（web_ui / hybrid 项可选）</span>
+                    <input
+                      value={itemForm.target_url ?? ""}
+                      onChange={(e) => setItemForm({ ...itemForm, target_url: e.target.value })}
+                      placeholder="https://xy-test.yangcong345.com"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1 md:col-span-2">
+                    <span className="font-medium text-slate-700">移动端 App 包名（device_ui / hybrid 项可选）</span>
+                    <input
+                      value={itemForm.target_app_bundle ?? ""}
+                      onChange={(e) =>
+                        setItemForm({ ...itemForm, target_app_bundle: e.target.value })
+                      }
+                      placeholder="com.yangcong345.zhike"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                    />
+                  </label>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <label className="space-y-1">
@@ -1293,6 +1349,12 @@ export function TestDataPrepTab({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+                      {item.target_url && (
+                        <span className="font-mono text-blue-700">Web: {item.target_url}</span>
+                      )}
+                      {item.target_app_bundle && (
+                        <span className="font-mono text-emerald-700">App: {item.target_app_bundle}</span>
+                      )}
                       {item.required_account_role && (
                         <span>
                           账号角色：<strong className="text-slate-700">{item.required_account_role}</strong>

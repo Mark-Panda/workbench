@@ -1745,7 +1745,9 @@ async fn data_prep_builtin_agent_dynamic_mcp_binding_and_stage3_context_stay_sec
                 seq_order: 9,
                 title: "备授课创建数学课时并完成梯度作答".to_string(),
                 system_name: "备授课系统".to_string(),
-                execution_mode: "mcp_tool".to_string(),
+                execution_mode: "web_ui".to_string(),
+                target_url: "https://xy-test.yangcong345.com".to_string(),
+                target_app_bundle: "com.yangcong345.zhike".to_string(),
                 required_account_role: "student_c1_active".to_string(),
                 credential_id: Some(cred.id.clone()),
                 linked_case_ids: case_ids.clone(),
@@ -1758,6 +1760,9 @@ async fn data_prep_builtin_agent_dynamic_mcp_binding_and_stage3_context_stay_sec
         .await
         .unwrap();
     assert_eq!(seeded_item.status, "ready");
+    assert_eq!(seeded_item.execution_mode, "web_ui");
+    assert_eq!(seeded_item.target_url, "https://xy-test.yangcong345.com");
+    assert_eq!(seeded_item.target_app_bundle, "com.yangcong345.zhike");
 
     let updated_plan = engine
         .test_data
