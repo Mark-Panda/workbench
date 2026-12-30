@@ -2764,10 +2764,13 @@ struct PrdSection<'a> {
     content: &'a str,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct ProposedPoint {
+    #[serde(default)]
     module: String,
+    #[serde(default)]
     scenario: String,
+    #[serde(default)]
     behavior: String,
     #[serde(default)]
     source_line: Option<usize>,
@@ -2775,12 +2778,19 @@ struct ProposedPoint {
     quote: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 struct PointBatchResponse {
     #[serde(default)]
     points: Vec<ProposedPoint>,
     #[serde(default)]
     no_testable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedPointBatch {
+    response: PointBatchResponse,
+    explicit_points_array: bool,
+    top_level_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2859,7 +2869,7 @@ async fn split_via_adk_segmented_coverage(
         4. scenario 沿用 PRD 场景编号或具体子功能（如 M1.1 进入成长、M2.1 四组概览）。\n\
         5. 将同一功能点的多句细节合并为清晰、高价值、可独立验证的 behavior（每段聚焦精炼 4~15 个核心验收点，不把单句拆碎）。\n\
         6. source_line 必须严格取自输入 source_lines 中对应的全局整数行号。\n\
-        只输出合法 JSON 对象：{{\"points\":[{{\"module\":\"业务模块名\",\"scenario\":\"具体场景名\",\"behavior\":\"完整可验证的业务规则与预期\",\"source_line\":343}}],\"no_testable_reason\":null}}"
+        只输出合法 JSON 对象：有可测验收点时返回 {{\"points\":[{{\"module\":\"业务模块名\",\"scenario\":\"具体场景名\",\"behavior\":\"完整可验证的业务规则与预期\",\"source_line\":343}}],\"no_testable_reason\":null}}；若本段确实无独立可测功能，必须返回 {{\"points\":[],\"no_testable_reason\":\"简要说明本段为何无独立功能测试点\"}}（严禁 points 为空且 no_testable_reason 为 null）。"
     );
 
     let audit_sys = format!(
@@ -2977,9 +2987,9 @@ async fn split_via_adk_segmented_coverage(
                         4096,
                     )
                     .await
-                    .and_then(|r| parse_json_value::<PointBatchResponse>(&r))
+                    .and_then(|r| parse_point_batch_response(&r))
                     {
-                        Ok(a) => a.points,
+                        Ok(a) => a.response.points,
                         Err(err) => {
                             warn!(section = sec.index, error = %err, "AUDIT_SECTION skipped on non-fatal error");
                             Vec::new()
@@ -3315,11 +3325,15 @@ fn plan_section_with_recovery<'a>(
         });
         let input_str = input.to_string();
         let repair_sys = format!(
-            "{plan_sys}\n注意：请输出紧凑、完整的单一 JSON 对象，避免冗长重复；source_line 必须为输入中的整数行号。"
+            "{plan_sys}\n注意：请输出紧凑、完整的单一 JSON 对象，避免冗长重复；source_line 必须为输入中的整数行号。若本段存在业务功能/规则/交互/口径/异常，必须输出非空 points 数组；若本段确实仅为概述、目录、版本记录、背景理念或参考链接而无独立功能测试点，必须返回 {{\"points\":[],\"no_testable_reason\":\"具体说明\"}}，严禁 points 为空且 no_testable_reason 为 null。"
         );
 
         let mut last_err = None;
-        for (prompt, temp) in [(plan_sys, 0.1f32), (repair_sys.as_str(), 0.0f32)] {
+        let mut last_was_explicit_empty = false;
+        for (attempt, (prompt, temp)) in [(plan_sys, 0.1f32), (repair_sys.as_str(), 0.0f32)]
+            .into_iter()
+            .enumerate()
+        {
             match run_adk_json_turn(
                 Arc::clone(&adk_llm),
                 llm_cfg,
@@ -3330,14 +3344,74 @@ fn plan_section_with_recovery<'a>(
                 8192,
             )
             .await
-            .and_then(|raw| parse_json_value::<PointBatchResponse>(&raw))
+            .and_then(|raw| parse_point_batch_response(&raw))
             {
-                Ok(parsed) => return Ok(parsed),
+                Ok(parsed) => {
+                    let has_valid_points = parsed
+                        .response
+                        .points
+                        .iter()
+                        .any(|p| !p.behavior.trim().is_empty());
+                    let has_reason = parsed
+                        .response
+                        .no_testable_reason
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_valid_points || has_reason {
+                        return Ok(parsed.response);
+                    }
+                    if parsed.explicit_points_array {
+                        last_was_explicit_empty = true;
+                        warn!(
+                            section = section_index,
+                            depth,
+                            attempt = attempt + 1,
+                            keys = ?parsed.top_level_keys,
+                            "PLAN_SECTION returned explicit empty points without no_testable_reason; retrying with repair prompt"
+                        );
+                        last_err = Some(EngineError::Unavailable(format!(
+                            "PRD 第 {section_index} 段既未拆出验收点，也未给出不可测试说明"
+                        )));
+                    } else {
+                        last_was_explicit_empty = false;
+                        warn!(
+                            section = section_index,
+                            depth,
+                            attempt = attempt + 1,
+                            keys = ?parsed.top_level_keys,
+                            "PLAN_SECTION returned JSON without points/no_testable_reason schema; retrying"
+                        );
+                        last_err = Some(EngineError::Unavailable(format!(
+                            "PRD 第 {section_index} 段返回 JSON 缺少 points 字段（实际键：{:?}）",
+                            parsed.top_level_keys
+                        )));
+                    }
+                }
                 Err(err) => {
-                    warn!(section = section_index, depth, error = %err, "PLAN_SECTION attempt failed");
+                    last_was_explicit_empty = false;
+                    warn!(section = section_index, depth, attempt = attempt + 1, error = %err, "PLAN_SECTION attempt failed");
                     last_err = Some(err);
                 }
             }
+        }
+
+        // 若经明确纠正重试后，模型最终仍显式返回 {"points":[]} 而仅漏填 no_testable_reason，
+        // 视为模型确认本段为非功能/概述/背景段，安全跳过而不是一票否决整篇文档；
+        // 若全文所有段落都无可测点，外层仍会统一返回明确错误。
+        if last_was_explicit_empty {
+            warn!(
+                section = section_index,
+                depth,
+                context = %section_context,
+                "PLAN_SECTION confirmed explicit empty points across retries; treating section as non-testable"
+            );
+            return Ok(PointBatchResponse {
+                points: Vec::new(),
+                no_testable_reason: Some(
+                    "模型两次规划均显式返回空验收点（未附原因），已按非功能/概述段自动跳过"
+                        .to_string(),
+                ),
+            });
         }
 
         // 若单段仍然超长截断/解析失败，自动将本段二分后分别规划，确保单段不拖垮全文
@@ -3759,9 +3833,14 @@ fn validate_planned_points(
         } else {
             raw_mod.to_string()
         };
-        let scenario = p.scenario.trim().to_string();
+        let raw_scenario = p.scenario.trim();
+        let scenario = if raw_scenario.is_empty() {
+            "核心场景".to_string()
+        } else {
+            raw_scenario.to_string()
+        };
         let behavior = p.behavior.trim().to_string();
-        if scenario.is_empty() || behavior.is_empty() {
+        if behavior.is_empty() {
             continue;
         }
         let resolved_line = p
@@ -3923,6 +4002,115 @@ fn parse_json_value<T: for<'de> Deserialize<'de>>(raw: &str) -> EngineResult<T> 
         .ok_or_else(|| EngineError::Unavailable("模型未返回合法的 JSON 对象".to_string()))?;
     serde_json::from_str(cleaned)
         .map_err(|_| EngineError::Unavailable("解析模型输出的 JSON 失败".to_string()))
+}
+
+fn parse_point_batch_response(raw: &str) -> EngineResult<ParsedPointBatch> {
+    let root: Value = parse_json_value(raw)?;
+    let obj = root
+        .as_object()
+        .and_then(|m| {
+            if m.contains_key("points")
+                || m.contains_key("acceptance_points")
+                || m.contains_key("test_points")
+                || m.contains_key("items")
+                || m.contains_key("no_testable_reason")
+                || m.contains_key("reason")
+                || m.contains_key("skip_reason")
+            {
+                Some(m)
+            } else {
+                m.get("data")
+                    .or_else(|| m.get("result"))
+                    .and_then(Value::as_object)
+                    .or(Some(m))
+            }
+        })
+        .ok_or_else(|| EngineError::Unavailable("模型返回的 JSON 顶层不是对象".to_string()))?;
+
+    let top_level_keys: Vec<String> = obj.keys().cloned().collect();
+    let raw_points_arr = obj
+        .get("points")
+        .or_else(|| obj.get("acceptance_points"))
+        .or_else(|| obj.get("test_points"))
+        .or_else(|| obj.get("items"))
+        .and_then(Value::as_array);
+    let explicit_points_array = raw_points_arr.is_some();
+
+    let mut points = Vec::new();
+    if let Some(arr) = raw_points_arr {
+        for item in arr {
+            let Some(m) = item.as_object() else { continue };
+            let module = m
+                .get("module")
+                .or_else(|| m.get("module_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let behavior = m
+                .get("behavior")
+                .or_else(|| m.get("description"))
+                .or_else(|| m.get("rule"))
+                .or_else(|| m.get("expected"))
+                .or_else(|| m.get("detail"))
+                .or_else(|| m.get("requirement"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if behavior.is_empty() {
+                continue;
+            }
+            let scenario = m
+                .get("scenario")
+                .or_else(|| m.get("sub_module"))
+                .or_else(|| m.get("feature"))
+                .or_else(|| m.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let source_line = m.get("source_line").and_then(|v| {
+                v.as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            });
+            let quote = m
+                .get("quote")
+                .or_else(|| m.get("source_excerpt"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            points.push(ProposedPoint {
+                module,
+                scenario,
+                behavior,
+                source_line,
+                quote,
+            });
+        }
+    }
+
+    let no_testable_reason = obj
+        .get("no_testable_reason")
+        .or_else(|| obj.get("reason"))
+        .or_else(|| obj.get("skip_reason"))
+        .or_else(|| obj.get("explanation"))
+        .or_else(|| obj.get("note"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(ParsedPointBatch {
+        response: PointBatchResponse {
+            points,
+            no_testable_reason,
+        },
+        explicit_points_array,
+        top_level_keys,
+    })
 }
 
 fn parse_steps_value(val: &Value) -> Vec<TestStepSpec> {
@@ -4377,5 +4565,67 @@ fn normalize_priority(raw: &str) -> &'static str {
         "P0" => "P0",
         "P2" => "P2",
         _ => "P1",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_point_batch_distinguishes_explicit_empty_from_missing_schema() {
+        let explicit = parse_point_batch_response(r#"{"points":[],"no_testable_reason":null}"#)
+            .expect("should parse explicit empty");
+        assert!(explicit.explicit_points_array);
+        assert!(explicit.response.points.is_empty());
+        assert!(explicit.response.no_testable_reason.is_none());
+
+        let missing_schema = parse_point_batch_response(r#"{"unexpected":"value"}"#)
+            .expect("should parse json object");
+        assert!(!missing_schema.explicit_points_array);
+        assert!(missing_schema.response.points.is_empty());
+        assert!(missing_schema.response.no_testable_reason.is_none());
+    }
+
+    #[test]
+    fn parse_point_batch_accepts_wrapped_aliases_and_reason_fallbacks() {
+        let wrapped = parse_point_batch_response(
+            r#"{"data":{"acceptance_points":[{"module_name":"学习概览","feature":"","description":"展示今日学习时长与题数","source_line":"12"}]}}"#,
+        )
+        .expect("should parse wrapped aliases");
+        assert!(wrapped.explicit_points_array);
+        assert_eq!(wrapped.response.points.len(), 1);
+        assert_eq!(wrapped.response.points[0].module, "学习概览");
+        assert_eq!(wrapped.response.points[0].source_line, Some(12));
+
+        let reason_alias = parse_point_batch_response(
+            r#"{"points":[],"reason":"本段为文档版本变更记录，无可测功能"}"#,
+        )
+        .expect("should parse reason alias");
+        assert_eq!(
+            reason_alias.response.no_testable_reason.as_deref(),
+            Some("本段为文档版本变更记录，无可测功能")
+        );
+    }
+
+    #[test]
+    fn validate_planned_points_keeps_valid_behavior_even_when_scenario_empty() {
+        let doc_lines = vec!["第一行".to_string(), "学生进入首页展示成长卡片".to_string()];
+        let planned = validate_planned_points(
+            1,
+            "MODULE-1 首页成长",
+            &doc_lines,
+            vec![ProposedPoint {
+                module: String::new(),
+                scenario: String::new(),
+                behavior: "学生进入首页展示成长卡片".to_string(),
+                source_line: Some(2),
+                quote: String::new(),
+            }],
+            &[],
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].module, "MODULE-1 首页成长");
+        assert_eq!(planned[0].scenario, "核心场景");
     }
 }

@@ -192,19 +192,23 @@ pub fn build_adk_llm_for_provider(
 
 /// 为结构化 JSON 抽取任务（需求分段拆解、遗漏复审、批量用例生成、对话改用例提案）构造适配供应商的
 /// `adk_rust::GenerateContentConfig`：
-/// - DeepSeek V4 默认开启 thinking，且 `max_tokens` 包含 `reasoning_tokens`；在纯 JSON 抽取场景中关闭
-///   thinking（`EffortLevel::None`）并启用 `json_object` 输出模式，既消除推理 token 挤占 JSON 导致的截断，
-///   也显著提升响应速度；
-/// - 其他供应商使用充足的 `max_output_tokens`（>= 8192），不附带第三方网关可能拒绝的专有参数。
+/// - 当实际走官方 `DeepSeekClient`（`provider == "deepseek"` 或未指定 provider 且为 deepseek 模型）时，
+///   `DeepSeekClient` 会将 `response_schema` 映射为 `response_format: {"type": "json_object"}`，
+///   同时关闭 thinking（`EffortLevel::None`）消除推理 token 挤占 JSON 导致的截断；
+/// - 当走 `OpenAICompatible` 等其他客户端（即使模型名包含 `deepseek`，如经网关调用 `deepseek-v4.1-flash`）时，
+///   **严禁**设置空对象 schema `{"type": "object"}`，因为 `adk-model` 的 `OpenAICompatible` 会将其包装成
+///   `response_format: {"type": "json_schema", "strict": true, "schema": {"type": "object", "additionalProperties": false}}`，
+///   会通过受约束解码强制模型只能输出空对象 `{}`！
 pub fn structured_json_generation_config(
     provider: &str,
     model_name: &str,
     temperature: f32,
     max_output_tokens: i32,
 ) -> GenerateContentConfig {
-    let is_deepseek = provider.eq_ignore_ascii_case("deepseek")
-        || model_name.to_ascii_lowercase().contains("deepseek");
-    if is_deepseek {
+    let provider_trimmed = provider.trim();
+    let uses_deepseek_client = provider_trimmed.eq_ignore_ascii_case("deepseek")
+        || (provider_trimmed.is_empty() && model_name.to_ascii_lowercase().contains("deepseek"));
+    if uses_deepseek_client {
         let mut cfg = GenerateContentConfig {
             temperature: Some(temperature),
             max_output_tokens: Some(max_output_tokens.clamp(1024, 8192)),
@@ -505,4 +509,28 @@ pub fn prune_old_inline_images(contents: &mut [Content], keep_recent_image_turns
     }
 
     stripped_images
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_compatible_deepseek_model_must_not_emit_empty_object_response_schema() {
+        let cfg = structured_json_generation_config(
+            "openai_compatible",
+            "deepseek-v4.1-flash",
+            0.1,
+            8192,
+        );
+        assert!(
+            cfg.response_schema.is_none(),
+            "OpenAICompatible converts bare {{type:object}} response_schema into strict additionalProperties:false, forcing empty {{}} outputs"
+        );
+        assert_eq!(cfg.max_output_tokens, Some(8192));
+
+        let native_ds =
+            structured_json_generation_config("deepseek", "deepseek-v4.1-flash", 0.1, 8192);
+        assert!(native_ds.response_schema.is_some());
+    }
 }
