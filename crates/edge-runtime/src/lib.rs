@@ -1,3 +1,4 @@
+pub mod adb_stability;
 pub mod coding_cli;
 pub mod credentials;
 pub mod discovery;

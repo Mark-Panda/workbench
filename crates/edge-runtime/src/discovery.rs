@@ -222,23 +222,42 @@ impl HardwareDiscovery {
         summaries.extend(host_s);
         raws.extend(host_r);
 
-        let (adb_s, adb_r, adb_serials) = self.probe_adb_devices();
+        let (mut adb_s, mut adb_r, mut adb_serials) = self.probe_adb_devices();
+        let (hdc_s, hdc_r, hdc_serials) = self.probe_hdc_devices();
+        let (ios_s, ios_r, ios_serials) = self.probe_ios_devices();
+
+        // macOS USB 总线辅助诊断：当真机已物理插线但 ADB 读不到任何在线 Android 设备时，
+        // 先尝试自愈因 macOS USB bulk-in data overrun 卡死的 ADB FIFO 并重扫一次（20s 冷却防抖）。
+        let mut known_serials = adb_serials.clone();
+        known_serials.extend(hdc_serials.iter().cloned());
+        known_serials.extend(ios_serials.iter().cloned());
+        let mut uninitialized_usb = self.probe_uninitialized_usb_mobile_devices(&known_serials);
+        let has_ready_android = adb_s
+            .iter()
+            .any(|d| d.platform == "android" && d.readiness == DeviceReadiness::Ready);
+        let has_pending_android_usb = uninitialized_usb.iter().any(|d| d.platform == "android");
+        if !has_ready_android && has_pending_android_usb {
+            if let Some(adb_bin) = find_adb_binary() {
+                if crate::adb_stability::try_recover_stuck_macos_usb_adb(&adb_bin) {
+                    let (adb_s2, adb_r2, adb_serials2) = self.probe_adb_devices();
+                    adb_s = adb_s2;
+                    adb_r = adb_r2;
+                    adb_serials = adb_serials2;
+                    known_serials = adb_serials;
+                    known_serials.extend(hdc_serials.iter().cloned());
+                    known_serials.extend(ios_serials.iter().cloned());
+                    uninitialized_usb = self.probe_uninitialized_usb_mobile_devices(&known_serials);
+                }
+            }
+        }
+
         summaries.extend(adb_s);
         raws.extend(adb_r);
-
-        let (hdc_s, hdc_r, hdc_serials) = self.probe_hdc_devices();
         summaries.extend(hdc_s);
         raws.extend(hdc_r);
-
-        let (ios_s, ios_r, ios_serials) = self.probe_ios_devices();
         summaries.extend(ios_s);
         raws.extend(ios_r);
-
-        // macOS USB 总线辅助诊断：当真机已物理插线但尚未开启 USB/HDC 调试时，仅在本地桌面展示引导原因（绝不标为 Ready）
-        let mut known_serials = adb_serials;
-        known_serials.extend(hdc_serials);
-        known_serials.extend(ios_serials);
-        summaries.extend(self.probe_uninitialized_usb_mobile_devices(&known_serials));
+        summaries.extend(uninitialized_usb);
 
         // 清理已拔出设备的 attach_session_id（重新插线才会产生新会话）
         let present_refs: std::collections::HashSet<&str> =
@@ -463,11 +482,83 @@ impl HardwareDiscovery {
             Ok(out) if out.status.success() => out,
             _ => return (Vec::new(), Vec::new(), serials),
         };
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let mut rows = parse_adb_devices_output(&stdout);
+
+        // 清理上一次进程退出遗留的离线回环转发条目（127.0.0.1:* offline），避免污染设备列表
+        let mut cleaned_stale_loopback = false;
+        for (serial, state, _) in &rows {
+            if state != "device" && serial.starts_with("127.0.0.1:") {
+                let _ = Command::new(&adb_bin).args(["disconnect", serial]).output();
+                cleaned_stale_loopback = true;
+            }
+        }
+        if cleaned_stale_loopback {
+            rows.retain(|(s, st, _)| !(st != "device" && s.starts_with("127.0.0.1:")));
+        }
+
+        // macOS 下对已就绪的 USB Android 设备自动升级建立 LAN TCP ADB（含双网卡 IP_BOUND_IF 中继），
+        // 彻底规避 macOS USB 2.0 Hub 在 scrcpy / screencap 大包传输时触发 data overrun 断连。
+        #[cfg(target_os = "macos")]
+        {
+            let ready_serials: Vec<String> = rows
+                .iter()
+                .filter(|(_, st, _)| st == "device")
+                .map(|(s, _, _)| s.clone())
+                .collect();
+            let mut promoted_any = false;
+            for (serial, state, _) in &rows {
+                if state == "device" && !serial.contains(':') {
+                    if let Some(tcp_target) =
+                        crate::adb_stability::ensure_stable_adb_tcp_for_usb_device(
+                            &adb_bin,
+                            serial,
+                            &ready_serials,
+                        )
+                    {
+                        if !ready_serials.iter().any(|s| s == &tcp_target) {
+                            promoted_any = true;
+                        }
+                    }
+                }
+            }
+            if promoted_any {
+                if let Ok(out2) = Command::new(&adb_bin).args(["devices", "-l"]).output() {
+                    if out2.status.success() {
+                        rows = parse_adb_devices_output(&String::from_utf8_lossy(&out2.stdout));
+                    }
+                }
+            }
+        }
+
+        // 记录已有稳定 TCP 通道接管的物理 USB 序列号：既用于去重，也加入 known_serials 避免误报 usb_pending
+        let ready_serials_now: Vec<String> = rows
+            .iter()
+            .filter(|(_, st, _)| st == "device")
+            .map(|(s, _, _)| s.clone())
+            .collect();
+        let superseded_usb_serials: std::collections::HashSet<String> =
+            crate::adb_stability::all_known_usb_serials_backed_by_live_tcp(&ready_serials_now)
+                .into_iter()
+                .collect();
+        for usb_ser in &superseded_usb_serials {
+            serials.insert(usb_ser.clone());
+        }
+
         let mut parsed = Vec::new();
         let mut raws = Vec::new();
-        for (serial, state, model) in parse_adb_devices_output(&stdout) {
+        for (serial, state, model) in rows {
             serials.insert(serial.clone());
+            // 若同一部物理真机已有在线的 LAN TCP 通道，隐藏易 data overrun 的 USB 重复项，统一走稳定 TCP
+            if !serial.contains(':') && superseded_usb_serials.contains(&serial) {
+                continue;
+            }
+            // 清理已被本进程回环中继接管但残留的旧离线直连 IP 项，避免干扰设备列表
+            if state != "device" && serial.contains(':') && !serial.starts_with("127.0.0.1:") {
+                if !superseded_usb_serials.is_empty() {
+                    continue;
+                }
+            }
             let edge_ref = format!("android:{serial}");
             let attach_session_id = self.session_id_for(&edge_ref);
             let policy = self.policy_for(&edge_ref);

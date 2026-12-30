@@ -1988,10 +1988,14 @@ impl TestDataService {
              UI 自动化造数执行纪律：\n\
              1. **坚持真实 UI 操作造数，严禁伪造实体 ID 或虚报完成**：\n\
                 - 若挂载了 `seed_web_action`（Playwright 持久化浏览器，支持 `navigate`/`observe`/`click`/`fill`/`select_option`/`press`/`scroll`/`wait`）：先 `navigate` 打开目标 Web 系统（如备授课测试环境），优先用返回 DOM 清单里的 `ref_id`（`w1..w120`）或 `match_text` 精准点击和填写；每次操作后会自动返回最新页面截图、可交互元素列表与 Jev 画面信号；\n\
-                - 若挂载了 `seed_device_action`（Skydive 实时流 + Jev System 1 真机操控，支持 `observe`/`launch_app`/`tap`/`swipe`/`input_text`/`key`/`wait`）：先 `observe` 查看当前画面，若当前已登录错误账号请先退出再切换目标账号登录；看教学视频需要等待播放进度时可调用 `action=\"wait\"`；\n\
+                - 若挂载了 `seed_device_action`（Skydive 实时流 + Jev System 1 真机操控，支持 `observe`/`launch_app`/`tap`/`swipe`/`input_text`/`key`/`wait`）：\n\
+                  * 先 `observe` 查看当前画面与右上角/个人中心当前登录账号；若已经是目标账号则直接复用，勿无故退出重登；若为其他账号请先退出再切换目标账号登录；\n\
+                  * **切勿误点测试包边缘悬浮调试齿轮图标**（如 WebView Eruda/vConsole 调试球）；若不慎点开 Console/Elements 调试抽屉，只需**再次点击该悬浮齿轮图标**即可立即关闭，切勿反复按物理 BACK；\n\
+                  * 播放教学微课视频需达成 100% 进度时：优先选择该课时内时长最短的微课（如 20s~50s 短视频），或点播放栏「倍速」/直接 `wait`（单次最长支持 30000ms）；若视频中途弹出互动讨论/答题浮层，先关闭或作答浮层后再继续；\n\
+                  * 完成课堂视频后若规格同时要求练习作业，务必返回「全部任务」切换到「练习」Tab 完成全部题目并点击提交，截图留存提交结果与正确率；\n\
              2. **加密测试账号安全填写规范**：本地加密凭据库中每条账号均已安全保存真实用户名与密码，填写登录表单时务必在 `text` 中原样传入 `{{{{CRED:<id>:username}}}}` 与 `{{{{CRED:<id>:password}}}}`，引擎会在发送给浏览器/真机前于内存中自动替换为真实明文，严禁猜测密码，严禁在任何总结里输出明文密码；\n\
              3. **只读核验**：已挂载的 Archery / CodeWiki 等只读 MCP 可用于核对班级/账号/任务落库状态；\n\
-             4. **步数与收敛纪律**：每轮专注推进一个真实界面动作；完成全部造数动作或确认遇到无法绕过的环境阻断（如图形验证码、账号未开通权限、页面报错）后，立即调用 `record_seeded_data_result` 提交最终状态（`ready` / `failed` / `skipped`）、真实构造出的实体名称/ID/数据表现与截图/查库证据。"
+             4. **步数与收敛纪律**：每轮专注推进一个真实界面动作；完成全部造数动作或确认遇到无法绕过的环境阻断（如短信验证码/「需要验证您的手机号」风控弹窗、图形验证码、账号未激活/未开通权限、页面报错）后，**严禁猜测验证码或反复重试**，立即调用 `record_seeded_data_result` 提交最终状态（`ready` / `failed` / `skipped`）、真实构造出的实体名称/ID/数据表现与截图/查库证据。"
         );
 
         let mut gen_cfg = GenerateContentConfig {
@@ -2012,7 +2016,7 @@ impl TestDataService {
             .static_instruction(system_prompt)
             .model(Arc::clone(&adk_llm))
             .generate_content_config(gen_cfg.clone())
-            .max_iterations(if ui_mode_active { 42 } else { 14 })
+            .max_iterations(if ui_mode_active { 48 } else { 14 })
             .tool_execution_strategy(ToolExecutionStrategy::Sequential)
             .history_processor(Box::new(|_cb_ctx, mut contents| {
                 Box::pin(async move {
@@ -2340,7 +2344,7 @@ impl TestDataService {
         let mut stream = invocation.into_events();
         let mut last_text = String::new();
         let mut last_flushed_audits = 0usize;
-        let run_timeout = Duration::from_secs(if ui_mode_active { 420 } else { 150 });
+        let run_timeout = Duration::from_secs(if ui_mode_active { 540 } else { 150 });
         let _ = tokio::time::timeout(run_timeout, async {
             let mut cancel_loop = cancel_rx.clone();
             loop {
@@ -3485,7 +3489,7 @@ impl Tool for SeedDeviceActionAdkTool {
                 "clear_first": { "type": "boolean" },
                 "submit": { "type": "boolean" },
                 "key": { "type": "string" },
-                "wait_ms": { "type": "integer", "description": "action=wait 时的等待毫秒数（100~10000，可用于等待视频播放或页面加载）" }
+                "wait_ms": { "type": "integer", "description": "action=wait 时的等待毫秒数（100~30000，可用于等待微课视频播完或页面加载）" }
             },
             "required": ["action"]
         }))
@@ -3499,6 +3503,7 @@ impl Tool for SeedDeviceActionAdkTool {
             (st.last_seq, st.last_dhash.clone())
         };
 
+        let mut tapped_norm_xy: Option<(f32, f32)> = None;
         let (ok, summary, settle_ms) = if action == "observe" {
             (true, "已采集当前真机最新视觉画面与控件树".to_string(), 0u64)
         } else if action == "wait" {
@@ -3506,7 +3511,7 @@ impl Tool for SeedDeviceActionAdkTool {
                 .get("wait_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(1500)
-                .clamp(100, 10_000);
+                .clamp(100, 30_000);
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             (true, format!("已等待 {wait_ms}ms"), 100u64)
         } else {
@@ -3531,6 +3536,7 @@ impl Tool for SeedDeviceActionAdkTool {
                 },
                 "tap" => {
                     let (tx, ty) = self.resolve_target_xy(&args).await.unwrap_or((0.5, 0.5));
+                    tapped_norm_xy = Some((tx, ty));
                     ViewportControlAction::ManualPointer {
                         kind: "tap".to_string(),
                         from_x: tx,
@@ -3662,9 +3668,26 @@ impl Tool for SeedDeviceActionAdkTool {
             })
             .collect();
 
+        let screen_changed = prev_dhash.is_empty() || dhash.is_empty() || dhash != prev_dhash;
+        let no_change_hint = if action == "tap" && !screen_changed {
+            tapped_norm_xy.map(|(tx, ty)| {
+                format!(
+                    "⚠️ 点击归一化坐标 ({tx:.3}, {ty:.3}) 后画面 dHash 完全未变化，极可能未命中目标按钮！请重新对照截图位置调整坐标（向上/向下/向左/向右偏移 0.06~0.12），切勿重复点击同一坐标。"
+                )
+            })
+        } else {
+            None
+        };
+
         let mut payload = json!({
             "response": {
-                "action_result": { "ok": ok, "summary": summary },
+                "action_result": {
+                    "ok": ok,
+                    "summary": summary,
+                    "requested_norm_xy": tapped_norm_xy.map(|(x, y)| vec![x, y]),
+                    "screen_changed": screen_changed,
+                    "calibration_hint": no_change_hint,
+                },
                 "screen": {
                     "ok": img_opt.is_some(),
                     "width": w,

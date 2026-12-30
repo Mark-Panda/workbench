@@ -558,13 +558,54 @@ impl HardwareDeviceExecutor {
                         false,
                     );
                 }
+                if matches!(
+                    key.trim().to_ascii_lowercase().as_str(),
+                    "ctrl+a" | "ctrl_a" | "select_all"
+                ) {
+                    if let Some((jar_path, server_ver)) = find_scrcpy_server_jar() {
+                        if scrcpy_control_send_key(
+                            adb_bin,
+                            serial,
+                            &jar_path,
+                            &server_ver,
+                            29,
+                            0x3000,
+                        )
+                        .is_ok()
+                        {
+                            return (
+                                true,
+                                "[ADB 真机 · scrcpy] 已发送全选快捷键 CTRL+A".to_string(),
+                                false,
+                            );
+                        }
+                    }
+                    let res = Command::new(adb_bin)
+                        .args(["-s", serial, "shell", "input", "keycombination", "113", "29"])
+                        .output();
+                    return match res {
+                        Ok(o) if o.status.success() => (
+                            true,
+                            "[ADB 真机] 已发送全选快捷键 CTRL+A".to_string(),
+                            false,
+                        ),
+                        _ => (
+                            false,
+                            "[ADB 真机] 当前系统不支持 CTRL+A，请直接调用 input_text(clear_first=true) 清空重填".to_string(),
+                            false,
+                        ),
+                    };
+                }
                 let code = match key.trim().to_ascii_lowercase().as_str() {
                     "back" => Some("4"),
                     "home" => Some("3"),
                     "enter" | "return" => Some("66"),
                     "search" => Some("84"),
                     "escape" | "esc" => Some("111"),
-                    "delete" | "backspace" => Some("67"),
+                    "delete" | "backspace" | "del" => Some("67"),
+                    "forward_del" | "fwd_del" => Some("112"),
+                    "move_home" => Some("122"),
+                    "move_end" => Some("123"),
                     "tab" => Some("61"),
                     "app_switch" => Some("187"),
                     "wakeup" => Some("224"),
@@ -1614,8 +1655,14 @@ impl ScrcpyControlSession {
     }
 
     fn clear_focused_field(&mut self) -> Result<(), String> {
-        // 先跳至末尾并连发 36 次 DEL + 8 次 FORWARD_DEL，随后等待 450ms 让 Android InputDispatcher
-        // 完整排空所有删除事件，防止后续 SET_CLIPBOARD(paste=true) 刚贴入就被队列里残留的 DEL 删掉。
+        // 1) 优先发送 Ctrl+A（KEYCODE_A=29, AMETA_CTRL_ON|AMETA_CTRL_LEFT_ON=0x3000）+ DEL：
+        //    对 Android WebView 多行 `<textarea>`（如百字数学解答题）可瞬间全选清空全部文本，避免旧答案残留混贴；
+        // 2) 再补发 MOVE_END + 36×DEL + 8×FORWARD_DEL，兜底 ColorOS/搜狗安全键盘等忽略 Ctrl+A 的原生输入框；
+        // 3) 留足 450ms 让 InputDispatcher 排空删除事件，防止后续 SET_CLIPBOARD(paste=true) 被误删。
+        self.send_key(29, 0x3000)?; // CTRL + A
+        self.send_key(67, 0)?; // KEYCODE_DEL
+        let _ = self.stream.flush();
+        std::thread::sleep(Duration::from_millis(80));
         self.send_key(123, 0)?; // KEYCODE_MOVE_END
         for _ in 0..36 {
             self.send_key(67, 0)?; // KEYCODE_DEL
@@ -1700,7 +1747,19 @@ pub fn try_recover_adb_connection(adb_bin: &std::path::Path, serial: &str) -> Op
     if serial.contains(':') {
         let _ = Command::new(adb_bin).args(["connect", serial]).output();
     } else {
+        if let Some(promoted) = crate::adb_stability::promoted_tcp_for_usb(serial) {
+            let _ = Command::new(adb_bin).args(["connect", &promoted]).output();
+            if Command::new(adb_bin)
+                .args(["-s", &promoted, "get-state"])
+                .output()
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
+                .unwrap_or(false)
+            {
+                return Some(promoted);
+            }
+        }
         let _ = Command::new(adb_bin).args(["reconnect", "offline"]).output();
+        let _ = crate::adb_stability::try_recover_stuck_macos_usb_adb(adb_bin);
     }
 
     for attempt in 0..3 {
@@ -1744,6 +1803,45 @@ pub fn try_recover_adb_connection(adb_bin: &std::path::Path, serial: &str) -> Op
         }
     }
     None
+}
+
+fn scrcpy_control_send_key(
+    adb_bin: &PathBuf,
+    serial: &str,
+    jar_path: &PathBuf,
+    server_ver: &str,
+    keycode: u32,
+    metastate: u32,
+) -> Result<(), String> {
+    let mut pool = scrcpy_control_sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        let need_new = match pool.get_mut(serial) {
+            Some(sess) => !sess.is_alive(),
+            None => true,
+        };
+        if need_new {
+            pool.remove(serial);
+            let fresh = ScrcpyControlSession::connect(adb_bin, serial, jar_path, server_ver)?;
+            pool.insert(serial.to_string(), fresh);
+        }
+        let sess = pool.get_mut(serial).expect("session just inserted");
+        match sess.send_key(keycode, metastate).and_then(|_| {
+            sess.stream
+                .flush()
+                .map_err(|e| format!("刷新 scrcpy 按键控制通道失败: {e}"))
+        }) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                pool.remove(serial);
+                if attempt == 1 {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err("scrcpy 控制键发送失败".to_string())
 }
 
 fn scrcpy_control_input_text(

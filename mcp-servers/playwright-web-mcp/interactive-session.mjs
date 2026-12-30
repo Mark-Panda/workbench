@@ -138,6 +138,17 @@ async function captureObservation(screenshotPath) {
     domSnapshot = await page.evaluate(() => {
       const vw = window.innerWidth || 1366;
       const vh = window.innerHeight || 840;
+      // 优先采集当前处于打开状态的浮层/下拉菜单选项（NaiveUI / ElementPlus / AntD / ARIA），
+      // 避免被主页面大量元素挤出 120 槽位上限。
+      const popupOptionSelector = [
+        ".n-base-select-option",
+        ".n-dropdown-option",
+        ".n-cascader-option",
+        ".el-select-dropdown__item",
+        ".ant-select-item-option",
+        "[role='option']",
+        "[role='menuitem']",
+      ].join(",");
       const selector = [
         "a[href]",
         "button",
@@ -146,8 +157,6 @@ async function captureObservation(screenshotPath) {
         "select",
         "[role='button']",
         "[role='tab']",
-        "[role='menuitem']",
-        "[role='option']",
         "[role='checkbox']",
         "[role='radio']",
         "[role='switch']",
@@ -155,7 +164,10 @@ async function captureObservation(screenshotPath) {
         "[tabindex]:not([tabindex='-1'])",
       ].join(",");
 
-      const candidates = Array.from(document.querySelectorAll(selector));
+      const candidates = [
+        ...Array.from(document.querySelectorAll(popupOptionSelector)),
+        ...Array.from(document.querySelectorAll(selector)),
+      ];
       const seen = new Set();
       const elements = [];
       let idx = 0;
@@ -165,6 +177,12 @@ async function captureObservation(screenshotPath) {
         if (seen.has(el)) return;
         seen.add(el);
 
+        if (
+          typeof el.checkVisibility === "function" &&
+          !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+        ) {
+          return;
+        }
         const style = window.getComputedStyle(el);
         if (
           style.display === "none" ||
@@ -305,7 +323,23 @@ async function resolveLocator(cmd) {
     return page.locator(cmd.selector.trim()).first();
   }
   if (cmd.match_text && typeof cmd.match_text === "string" && cmd.match_text.trim()) {
-    return page.getByText(cmd.match_text.trim(), { exact: false }).first();
+    const txt = cmd.match_text.trim();
+    // 若当前打开了下拉/浮层菜单，优先命中可见浮层中的匹配选项，避免误点页面底层静态文本
+    const popupSel =
+      ".n-base-select-option, .n-dropdown-option, .n-cascader-option, .el-select-dropdown__item, .ant-select-item-option, [role='option'], [role='menuitem']";
+    const popupExact = page.locator(popupSel).filter({ hasText: txt });
+    const popupCount = await popupExact.count().catch(() => 0);
+    for (let i = 0; i < Math.min(popupCount, 8); i++) {
+      const cand = popupExact.nth(i);
+      if (await cand.isVisible().catch(() => false)) {
+        return cand;
+      }
+    }
+    const visMatch = page.getByText(txt, { exact: false }).locator("visible=true").first();
+    if ((await visMatch.count().catch(() => 0)) > 0) {
+      return visMatch;
+    }
+    return page.getByText(txt, { exact: false }).first();
   }
   return null;
 }
