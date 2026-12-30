@@ -22,9 +22,40 @@ pub const VALID_PROVIDERS: &[&str] = &[
     "gemini",
     "ollama",
     "openrouter",
+    "typesafe_jev",
 ];
 
-pub const VALID_CAPABILITIES: &[&str] = &["chat", "vision", "realtime", "code", "embedding"];
+pub const VALID_CAPABILITIES: &[&str] = &[
+    "chat",
+    "vision",
+    "realtime",
+    "code",
+    "embedding",
+    "decision",
+];
+
+/// 判断模型配置是否具备 System 1 决策能力（如 TypeSafe Jev 系列或显式勾选 `decision` 标签）。
+pub fn is_decision_model_spec(provider: &str, model_name: &str, capabilities: &[String]) -> bool {
+    provider.eq_ignore_ascii_case("typesafe_jev")
+        || model_name.trim().to_ascii_lowercase().starts_with("jev")
+        || capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("decision"))
+}
+
+/// 判断模型是否为纯决策模型（不能用于 System 2 生成式 `/v1/chat/completions` 调用）。
+pub fn is_pure_decision_model_spec(
+    provider: &str,
+    model_name: &str,
+    capabilities: &[String],
+) -> bool {
+    provider.eq_ignore_ascii_case("typesafe_jev")
+        || model_name.trim().to_ascii_lowercase().starts_with("jev")
+        || (capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("decision"))
+            && !capabilities.iter().any(|c| c.eq_ignore_ascii_case("chat")))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmModelDto {
@@ -160,6 +191,27 @@ struct ModelRow {
     enabled: i64,
     created_at: String,
     updated_at: String,
+}
+
+impl ModelRow {
+    fn clone_meta_only(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            model_name: self.model_name.clone(),
+            api_key_enc: None,
+            supports_vision: self.supports_vision,
+            capabilities: self.capabilities.clone(),
+            embedding_dimensions: self.embedding_dimensions,
+            embedding_space_key: self.embedding_space_key.clone(),
+            is_default: self.is_default,
+            enabled: self.enabled,
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+        }
+    }
 }
 
 impl From<ModelRow> for LlmModelDto {
@@ -393,8 +445,9 @@ impl ModelService {
     }
 
     pub async fn resolve_model(&self, preferred_model_id: Option<&str>) -> EngineResult<Option<ResolvedLlmConfig>> {
-        let row: Option<ModelRow> = if let Some(mid) = preferred_model_id.filter(|s| !s.trim().is_empty()) {
-            sqlx::query_as(
+        let mut chosen: Option<ModelRow> = None;
+        if let Some(mid) = preferred_model_id.filter(|s| !s.trim().is_empty()) {
+            let candidate: Option<ModelRow> = sqlx::query_as(
                 "SELECT id, name, provider, base_url, model_name, api_key_enc, supports_vision,
                         capabilities, embedding_dimensions, embedding_space_key,
                         is_default, enabled, created_at, updated_at
@@ -402,24 +455,31 @@ impl ModelService {
             )
             .bind(mid)
             .fetch_optional(&self.pool)
-            .await?
-        } else {
-            None
-        };
+            .await?;
+            if let Some(r) = candidate {
+                let dto = LlmModelDto::from(r.clone_meta_only());
+                if !is_pure_decision_model_spec(&dto.provider, &dto.model_name, &dto.capabilities) {
+                    chosen = Some(r);
+                }
+            }
+        }
 
-        let row = match row {
+        let row = match chosen {
             Some(r) => Some(r),
             None => {
-                sqlx::query_as(
+                let enabled_rows: Vec<ModelRow> = sqlx::query_as(
                     "SELECT id, name, provider, base_url, model_name, api_key_enc, supports_vision,
                             capabilities, embedding_dimensions, embedding_space_key,
                             is_default, enabled, created_at, updated_at
                      FROM llm_models WHERE enabled = 1
-                     ORDER BY is_default DESC, updated_at DESC
-                     LIMIT 1",
+                     ORDER BY is_default DESC, updated_at DESC",
                 )
-                .fetch_optional(&self.pool)
-                .await?
+                .fetch_all(&self.pool)
+                .await?;
+                enabled_rows.into_iter().find(|r| {
+                    let caps: Vec<String> = serde_json::from_str(&r.capabilities).unwrap_or_default();
+                    !is_pure_decision_model_spec(&r.provider, &r.model_name, &caps)
+                })
             }
         };
 
@@ -433,6 +493,43 @@ impl ModelService {
             .map(|enc| self.cipher.decrypt(enc))
             .transpose()
             .map_err(|_| EngineError::Internal("无法解密模型 API Key，请重新保存凭据".to_string()))?;
+
+        let dto = LlmModelDto::from(r);
+        Ok(Some(ResolvedLlmConfig {
+            id: dto.id,
+            name: dto.name,
+            provider: dto.provider,
+            base_url: dto.base_url,
+            model_name: dto.model_name,
+            api_key,
+            supports_vision: dto.supports_vision,
+        }))
+    }
+
+    /// 解析当前已启用的 System 1 决策模型（支持 `decision` 能力标签、`typesafe_jev` 供应商或 `jev-*` 模型名）。
+    pub async fn resolve_decision_model(&self) -> EngineResult<Option<ResolvedLlmConfig>> {
+        let enabled_rows: Vec<ModelRow> = sqlx::query_as(
+            "SELECT id, name, provider, base_url, model_name, api_key_enc, supports_vision,
+                    capabilities, embedding_dimensions, embedding_space_key,
+                    is_default, enabled, created_at, updated_at
+             FROM llm_models WHERE enabled = 1
+             ORDER BY is_default DESC, updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let Some(r) = enabled_rows.into_iter().find(|r| {
+            let caps: Vec<String> = serde_json::from_str(&r.capabilities).unwrap_or_default();
+            is_decision_model_spec(&r.provider, &r.model_name, &caps)
+        }) else {
+            return Ok(None);
+        };
+        let api_key = r
+            .api_key_enc
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|enc| self.cipher.decrypt(enc))
+            .transpose()
+            .map_err(|_| EngineError::Internal("无法解密决策模型 API Key，请重新保存凭据".to_string()))?;
 
         let dto = LlmModelDto::from(r);
         Ok(Some(ResolvedLlmConfig {
@@ -653,6 +750,36 @@ impl ModelService {
             .transpose()
             .map_err(|_| EngineError::Internal("无法解密模型 API Key".to_string()))?;
 
+        let caps: Vec<String> = serde_json::from_str(&r.capabilities).unwrap_or_default();
+        if is_decision_model_spec(&r.provider, &r.model_name, &caps) {
+            let cfg = ResolvedLlmConfig {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                provider: r.provider.clone(),
+                base_url: r.base_url.clone(),
+                model_name: r.model_name.clone(),
+                api_key,
+                supports_vision: r.supports_vision != 0,
+            };
+            let dec = crate::decision::DecisionService::new(self.clone());
+            return match dec.probe_decision_model(&cfg).await {
+                Ok((latency_ms, preview)) => Ok(ModelProbeResultDto {
+                    ok: true,
+                    latency_ms,
+                    response_model: Some(r.model_name),
+                    detail: format!(
+                        "System One 决策模型探测通过（{latency_ms} ms · {preview}）"
+                    ),
+                }),
+                Err(err) => Ok(ModelProbeResultDto {
+                    ok: false,
+                    latency_ms: 0,
+                    response_model: None,
+                    detail: err,
+                }),
+            };
+        }
+
         match probe_model_with_adk(&r.provider, &r.base_url, api_key.as_deref(), &r.model_name)
             .await
         {
@@ -693,15 +820,32 @@ impl ModelService {
             .transpose()
             .map_err(|_| EngineError::Internal("无法解密模型 API Key".to_string()))?;
 
-        let result = run_model_benchmark_with_adk(
-            &r.id,
-            &r.provider,
-            &r.base_url,
-            api_key.as_deref(),
-            &r.model_name,
-        )
-        .await
-        .map_err(EngineError::Unavailable)?;
+        let caps: Vec<String> = serde_json::from_str(&r.capabilities).unwrap_or_default();
+        let result = if is_decision_model_spec(&r.provider, &r.model_name, &caps) {
+            let cfg = ResolvedLlmConfig {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                provider: r.provider.clone(),
+                base_url: r.base_url.clone(),
+                model_name: r.model_name.clone(),
+                api_key,
+                supports_vision: r.supports_vision != 0,
+            };
+            let dec = crate::decision::DecisionService::new(self.clone());
+            dec.benchmark_decision_model(&cfg)
+                .await
+                .map_err(EngineError::Unavailable)?
+        } else {
+            run_model_benchmark_with_adk(
+                &r.id,
+                &r.provider,
+                &r.base_url,
+                api_key.as_deref(),
+                &r.model_name,
+            )
+            .await
+            .map_err(EngineError::Unavailable)?
+        };
 
         let result_json = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
         sqlx::query(
@@ -1226,6 +1370,8 @@ pub fn classify_discovered_model(
         .collect();
     let has_ep = |needle: &str| endpoints_lower.iter().any(|e| e.contains(needle));
 
+    let is_decision = has_ep("systemone") || lower.starts_with("jev");
+
     let is_embedding = has_ep("embedding")
         || lower.contains("embedding")
         || lower.contains("embed")
@@ -1246,7 +1392,12 @@ pub fn classify_discovered_model(
     let mut emb_dims: Option<i32> = None;
     let mut emb_space: Option<String> = None;
 
-    if is_embedding {
+    if is_decision {
+        caps.push("decision".to_string());
+        reasons.push(
+            "检测到 System One 决策模型（支持 choice / score / noul 与截图多模态快判），自动勾选「决策」",
+        );
+    } else if is_embedding {
         caps.push("embedding".to_string());
         reasons.push("检测到向量/Embeddings 模型特征，自动勾选「向量」并填充维度与空间标识");
         let dims = if lower.contains("3-large") || lower.contains("3072") {

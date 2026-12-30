@@ -43,6 +43,7 @@ struct SkydiveStreamBuffer {
     latest: Option<SkydiveFrameSnapshot>,
     frames_observed: u64,
     frames_skipped_static: u64,
+    stream_closed: bool,
 }
 
 static ACTIVE_TMP_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -332,6 +333,8 @@ impl EdgeRuntime {
                     });
                 }
             }
+            let mut guard = buf_writer.lock().await;
+            guard.stream_closed = true;
         });
 
         self.skydive
@@ -349,27 +352,83 @@ impl EdgeRuntime {
         stream_id
     }
 
-    /// 等待并获取 Skydive 流中序号大于 `after_seq` 的最新变化帧（超时则返回当前最新缓冲帧）。
+    /// 读取 Skydive 流当前已缓冲的最新帧序号（供动作执行后对齐 `after_seq`，避免误取动作前的保活旧帧）。
+    pub async fn latest_skydive_seq(&self, stream_id: &str) -> u64 {
+        let Some(buf) = self.skydive_buffers.lock().await.get(stream_id).cloned() else {
+            return 0;
+        };
+        let guard = buf.lock().await;
+        guard.latest.as_ref().map(|s| s.frame_seq).unwrap_or(0)
+    }
+
+    /// 等待并获取 Skydive 流中序号大于 `after_seq` 的最新变化帧（默认不限制采样时间与画面变化）。
     pub async fn wait_skydive_frame(
         &self,
         stream_id: &str,
         after_seq: u64,
         wait_timeout: Duration,
     ) -> Option<SkydiveFrameSnapshot> {
+        self.wait_skydive_frame_since(stream_id, after_seq, 0, None, wait_timeout)
+            .await
+    }
+
+    /// 等待并获取 Skydive 流中序号大于 `after_seq` 且采样时间不早于 `min_captured_at_ms` 的最新帧：
+    /// - 当提供 `prefer_diff_from_dhash`（用于 tap/swipe/input 等交互动作后）时，优先等待画面 `dhash_hex`
+    ///   真正发生变化的新帧，避免被动作前遗留的 `changed_bits == 0` 静止保活帧提前截胡导致 Agent 误判画面未刷新；
+    /// - 若动作本身确实未引起画面变化，超时后仅在流存活且保活帧在 5 秒内时平滑返回当前最新帧；
+    /// - 后台帧流若已关闭（如设备断连导致 pump 退出），立即返回 `None` 触发直连采集或断连检测，绝不返回死前冻结旧帧。
+    pub async fn wait_skydive_frame_since(
+        &self,
+        stream_id: &str,
+        after_seq: u64,
+        min_captured_at_ms: i64,
+        prefer_diff_from_dhash: Option<&str>,
+        wait_timeout: Duration,
+    ) -> Option<SkydiveFrameSnapshot> {
         let buf = self.skydive_buffers.lock().await.get(stream_id).cloned()?;
         let deadline = tokio::time::Instant::now() + wait_timeout;
+        let mut fallback_fresh_static: Option<SkydiveFrameSnapshot> = None;
         loop {
             {
                 let guard = buf.lock().await;
                 if let Some(ref snap) = guard.latest {
-                    if snap.frame_seq > after_seq {
-                        return Some(snap.clone());
+                    if snap.frame_seq > after_seq && snap.captured_at_ms >= min_captured_at_ms {
+                        let wants_diff = prefer_diff_from_dhash
+                            .filter(|h| !h.is_empty())
+                            .is_some_and(|prev| snap.dhash_hex == prev);
+                        if !wants_diff {
+                            return Some(snap.clone());
+                        }
+                        fallback_fresh_static = Some(snap.clone());
                     }
+                }
+                if guard.stream_closed {
+                    return None;
                 }
             }
             if tokio::time::Instant::now() >= deadline {
                 let guard = buf.lock().await;
-                return guard.latest.clone();
+                if guard.stream_closed {
+                    return None;
+                }
+                if let Some(snap) = fallback_fresh_static {
+                    return Some(snap);
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                return guard
+                    .latest
+                    .as_ref()
+                    .filter(|s| {
+                        // scrcpy H.264 流由设备 SurfaceFlinger 像素变化驱动且断连立即关闭 TCP（stream_closed=true）；
+                        // 静止画面（如 device_wait）期间编码器可能数秒不发新帧，流存活时允许复用 20s 内最新静止帧。
+                        let max_age_ms = if s.source == "scrcpy_mjpeg_dhash" {
+                            20_000
+                        } else {
+                            5_000
+                        };
+                        now_ms.saturating_sub(s.captured_at_ms) <= max_age_ms
+                    })
+                    .cloned();
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
@@ -381,6 +440,55 @@ impl EdgeRuntime {
             .handle_control(stream_id, "", false, 1, 4, 960, None, tx)
             .await;
         self.skydive_buffers.lock().await.remove(stream_id);
+    }
+
+    /// 主动释放该设备缓存的底层控制会话（如 Android `scrcpy-server` 控制通道），避免测试结束后占住 USB 转发端口。
+    pub fn release_device_control_session(&self, edge_ref: &str) {
+        if let Some(crate::mobile_driver::PhysicalTarget::Adb { serial }) =
+            self.executor.resolve_physical_target(edge_ref)
+        {
+            crate::mobile_driver::release_scrcpy_control_session(&serial);
+        } else if let Some(serial) = edge_ref.strip_prefix("android:") {
+            crate::mobile_driver::release_scrcpy_control_session(serial);
+        }
+    }
+
+    /// 长批次（如 170 条用例连续执行）每条用例前的轻量化设备保活与前台检测：
+    /// - 若 Android 屏幕已熄屏则自动发送 `KEYCODE_WAKEUP` 唤醒；
+    /// - 检测 `bundle_name` 当前是否已处于前台（若已在前台则返回 `true`，外层可跳过冷启动以免重置页面状态）。
+    pub fn prepare_mobile_foreground(
+        &self,
+        edge_ref: &str,
+        platform: Option<&str>,
+        bundle_name: &str,
+    ) -> bool {
+        self.executor
+            .remember_route(edge_ref, platform, Some(edge_ref));
+        let Some(crate::mobile_driver::PhysicalTarget::Adb { serial }) =
+            self.executor.resolve_physical_target(edge_ref)
+        else {
+            return false;
+        };
+        let Some(adb_bin) = crate::discovery::find_adb_binary() else {
+            return false;
+        };
+        let serial_lock = crate::mobile_driver::adb_serial_lock(&serial);
+        let _guard = serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::process::Command::new(&adb_bin)
+            .args([
+                "-s",
+                &serial,
+                "shell",
+                "dumpsys power | grep -q 'mWakefulness=Awake' || input keyevent 224; dumpsys window | grep mCurrentFocus | head -n 1",
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                txt.contains(&format!("{bundle_name}/"))
+            }
+            _ => false,
+        }
     }
 
     /// 检测当前宿主机自动化测试所需依赖包是否齐备（只读检查，不修改环境）。
@@ -468,6 +576,74 @@ mod tests {
         let target = after.iter().find(|d| d.edge_ref == first_ref).unwrap();
         assert!(!target.allow_schedule);
         assert_eq!(target.visibility_scope, "owner_only");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn skydive_wait_rejects_closed_stream_stale_frames_and_honors_min_timestamp() {
+        let tmp_root = std::env::temp_dir().join(format!("aiw_sky_test_{}", ulid::Ulid::generate()));
+        let storage = WorkbenchStoragePaths::from_root(tmp_root.clone()).unwrap();
+        let rt = EdgeRuntime::new_with_storage_and_store(
+            storage,
+            Arc::new(InMemoryCredentialStore::default()),
+        );
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let buf = Arc::new(AsyncMutex::new(SkydiveStreamBuffer {
+            latest: Some(SkydiveFrameSnapshot {
+                stream_id: "sky_test".to_string(),
+                frame_seq: 12,
+                captured_at_ms: now_ms - 10_000,
+                width: 960,
+                height: 443,
+                mime_type: "image/jpeg".to_string(),
+                image_b64: "AQID".to_string(),
+                dhash_hex: "4c8e0e86060e0ecc".to_string(),
+                changed_bits: 0,
+                frames_observed: 12,
+                frames_skipped_static: 34,
+                source: "scrcpy_mjpeg_dhash".to_string(),
+            }),
+            frames_observed: 12,
+            frames_skipped_static: 34,
+            stream_closed: true,
+        }));
+        rt.skydive_buffers
+            .lock()
+            .await
+            .insert("sky_test".to_string(), Arc::clone(&buf));
+
+        // 已关闭的死流绝不能返回冻结的第 12 帧旧画面，必须立刻返回 None 触发直连采集/断连检测
+        let t0 = tokio::time::Instant::now();
+        let stale = rt
+            .wait_skydive_frame_since("sky_test", 12, now_ms, None, Duration::from_secs(4))
+            .await;
+        assert!(stale.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "closed Skydive stream must fail fast without waiting full timeout"
+        );
+
+        // 存活流优先等待 dhash 相对动作前真正变化的新帧，不被相同 dhash 的静止保活帧提前截胡
+        {
+            let mut g = buf.lock().await;
+            g.stream_closed = false;
+            g.latest.as_mut().unwrap().frame_seq = 13;
+            g.latest.as_mut().unwrap().captured_at_ms = now_ms + 400;
+            g.latest.as_mut().unwrap().dhash_hex = "1122334455667788".to_string();
+        }
+        let fresh = rt
+            .wait_skydive_frame_since(
+                "sky_test",
+                12,
+                now_ms + 250,
+                Some("4c8e0e86060e0ecc"),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("expected fresh changed frame");
+        assert_eq!(fresh.frame_seq, 13);
+
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

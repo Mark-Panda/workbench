@@ -59,6 +59,7 @@ export function DevicesFeature() {
   const [doctor, setDoctor] = useState<DependencyHealthItem[]>([]);
   const [provisionReport, setProvisionReport] = useState<HostProvisionReport | null>(null);
   const [provisioning, setProvisioning] = useState(false);
+  const [installingPkgId, setInstallingPkgId] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<AuthorizedCodeWorkspace[]>([]);
   const [codingClis, setCodingClis] = useState<CodingCliCandidate[]>([]);
   const [isolationMode, setIsolationMode] = useState<"git_worktree" | "snapshot" | "read_only">(
@@ -89,8 +90,11 @@ export function DevicesFeature() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeDevice]);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (opts?: { preserveProvisionReport?: boolean }) => {
+    const preserveProvision = opts?.preserveProvisionReport ?? false;
+    if (!preserveProvision) {
+      setLoading(true);
+    }
     try {
       const [st, devs, ws, clis, paths, readiness] = await Promise.all([
         adapter.devices.getRuntimeStatus(),
@@ -98,18 +102,24 @@ export function DevicesFeature() {
         adapter.devices.listAuthorizedWorkspaces(),
         adapter.devices.discoverCodingClis().catch(() => [] as CodingCliCandidate[]),
         adapter.storage.getPaths().catch(() => null),
-        adapter.devices.inspectHostReadiness().catch(() => null),
+        preserveProvision
+          ? Promise.resolve(null)
+          : adapter.devices.inspectHostReadiness().catch(() => null),
       ]);
       setStatus(st);
       setDevices(devs);
       setWorkspaces(ws);
       setCodingClis(clis);
       setStorageInfo(paths);
-      if (readiness) setProvisionReport(readiness);
+      if (!preserveProvision && readiness) {
+        setProvisionReport(readiness);
+      }
     } catch (err) {
       setFeedback({ kind: "err", text: formatError(err, "扫描本机设备失败") });
     } finally {
-      setLoading(false);
+      if (!preserveProvision) {
+        setLoading(false);
+      }
     }
   }, [adapter]);
 
@@ -136,13 +146,18 @@ export function DevicesFeature() {
     }
   }
 
-  async function handleAutoProvisionAndDebug(installMissing: boolean) {
+  async function handleAutoProvisionAndDebug(
+    installMissing: boolean,
+    requestedTargets: string[] = [],
+    pkgId?: string,
+  ) {
     setProvisioning(true);
+    if (pkgId) setInstallingPkgId(pkgId);
     setFeedback(null);
     try {
       const report = await adapter.devices.autoProvisionAndDebug({
         installMissing,
-        requestedPlatforms: [],
+        requestedPlatforms: requestedTargets,
       });
       setProvisionReport(report);
       setFeedback({
@@ -150,13 +165,15 @@ export function DevicesFeature() {
         text: report.summary,
       });
       pushToast(report.all_connected_ready ? "success" : "info", report.summary);
-      await loadAll();
+      // 仅刷新设备/工作区列表，严禁覆盖刚返回的 installed_actions 与 device_reports 诊断详情
+      await loadAll({ preserveProvisionReport: true });
     } catch (err) {
       const msg = formatError(err, "自动安装依赖或设备调试失败");
       setFeedback({ kind: "err", text: msg });
       pushToast("error", msg);
     } finally {
       setProvisioning(false);
+      setInstallingPkgId(null);
     }
   }
 
@@ -572,6 +589,23 @@ export function DevicesFeature() {
                     </div>
                   )}
                   <div className="text-[11px] text-slate-600">{pkg.detail}</div>
+                  {pkg.status !== "ready" && pkg.auto_installable && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        disabled={provisioning}
+                        onClick={() => void handleAutoProvisionAndDebug(true, [pkg.id], pkg.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                      >
+                        {installingPkgId === pkg.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <PackageCheck className="w-3 h-3" />
+                        )}
+                        {installingPkgId === pkg.id ? "正在安装..." : `立即安装 ${pkg.id}`}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

@@ -47,13 +47,22 @@ const DEFAULT_BASE_URLS: Record<string, string> = {
   gemini: "https://generativelanguage.googleapis.com",
   openrouter: "https://openrouter.ai/api/v1",
   ollama: "http://127.0.0.1:11434",
+  typesafe_jev: "https://api.typesafe.ai",
 };
 
-const ALL_CAPABILITIES: ModelCapability[] = ["chat", "vision", "realtime", "code", "embedding"];
+const ALL_CAPABILITIES: ModelCapability[] = [
+  "chat",
+  "vision",
+  "realtime",
+  "code",
+  "embedding",
+  "decision",
+];
 
 function inferProviderFromUrl(url: string): string | null {
   const lower = url.trim().toLowerCase();
   if (!lower) return null;
+  if (lower.includes("typesafe.ai")) return "typesafe_jev";
   if (lower.includes("deepseek.com")) return "deepseek";
   if (lower.includes("anthropic.com")) return "anthropic";
   if (lower.includes("generativelanguage.googleapis.com")) return "gemini";
@@ -571,6 +580,12 @@ export function ModelsFeature({ models, onRefreshGlobal }: ModelsFeatureProps) {
             </div>
           </div>
 
+          {(form.capabilities ?? []).includes("decision") && (
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 text-xs text-indigo-900">
+              System 1 决策模型（如 TypeSafe Jev `/v1/systemone`）将自动作为快脑协同层接入：真机画面加载态/阻断弹窗/页面阶段毫秒级快判、多 MCP 工具动态路由裁剪、长 PRD 非功能段预过滤、写操作安全护栏及失败秒级归因（未配置或异常时自动平滑降级回常规大模型）。
+            </div>
+          )}
+
           {(form.capabilities ?? []).includes("embedding") && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-lg border border-amber-200 bg-amber-50/40 p-3">
               <label className="block space-y-1">
@@ -738,9 +753,11 @@ export function ModelsFeature({ models, onRefreshGlobal }: ModelsFeatureProps) {
                           className={`rounded border px-1.5 py-0.2 text-[10px] ${badgeClass(
                             cap === "vision" || cap === "realtime"
                               ? "emerald"
-                              : cap === "embedding"
-                                ? "amber"
-                                : "neutral",
+                              : cap === "decision"
+                                ? "blue"
+                                : cap === "embedding"
+                                  ? "amber"
+                                  : "neutral",
                           )}`}
                         >
                           {modelCapabilityLabels[cap] ?? cap}

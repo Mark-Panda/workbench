@@ -925,8 +925,38 @@ impl FeishuBotService {
         Ok(())
     }
 
-    /// 使用指定或任一已配置飞书机器人凭据读取飞书 Docx / Wiki / 思维笔记（Mindnote）正文，供需求拆分直接导入。
+    /// 使用指定或任一已配置飞书机器人凭据读取飞书 Docx / Wiki / 思维笔记（Mindnote）正文，供需求拆分与测试账号导入使用；
+    /// 若未配置飞书应用或机器人无该个人文档权限，自动回退本机已授权的 `lark-cli docs +fetch --as user`。
     pub async fn fetch_feishu_doc_content(
+        &self,
+        doc_url_or_token: &str,
+        preferred_bot_id: Option<&str>,
+    ) -> EngineResult<(String, String)> {
+        match self
+            .fetch_feishu_doc_content_via_bot(doc_url_or_token, preferred_bot_id)
+            .await
+        {
+            Ok((title, raw)) => {
+                // 飞书 OpenAPI raw_content 会抹掉 Markdown 标题层级与表格管道符；
+                // 若本机已安装/登录 lark-cli，则优先升级为保真 Markdown 以便表格与章节解析。
+                let lacks_md_structure = !raw.contains("\n|") && !raw.contains("\n# ");
+                if lacks_md_structure {
+                    if let Ok(cli_res) = fetch_feishu_doc_via_lark_cli(doc_url_or_token).await {
+                        return Ok(cli_res);
+                    }
+                }
+                Ok((title, raw))
+            }
+            Err(bot_err) => {
+                if let Ok(cli_res) = fetch_feishu_doc_via_lark_cli(doc_url_or_token).await {
+                    return Ok(cli_res);
+                }
+                Err(bot_err)
+            }
+        }
+    }
+
+    async fn fetch_feishu_doc_content_via_bot(
         &self,
         doc_url_or_token: &str,
         preferred_bot_id: Option<&str>,
@@ -1205,6 +1235,134 @@ impl FeishuBotService {
         }
 
         Ok(format!("https://my.feishu.cn/docx/{doc_id}"))
+    }
+
+    /// 将 Markdown 测试数据造数账本创建为新飞书云文档，或向已有飞书云文档追加最新造数记录快照。
+    /// 返回 `(doc_token, doc_url)`。若机器人无文档写权限且本机已登录 `lark-cli`，自动回退用户态 `lark-cli`。
+    pub async fn publish_feishu_markdown_docx(
+        &self,
+        preferred_bot_id: Option<&str>,
+        existing_doc_token: Option<&str>,
+        title: &str,
+        markdown: &str,
+    ) -> EngineResult<(String, String)> {
+        match self
+            .publish_feishu_markdown_docx_via_bot(
+                preferred_bot_id,
+                existing_doc_token,
+                title,
+                markdown,
+            )
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(bot_err) => {
+                if let Ok(cli_res) =
+                    publish_feishu_markdown_via_lark_cli(existing_doc_token, title, markdown).await
+                {
+                    return Ok(cli_res);
+                }
+                Err(bot_err)
+            }
+        }
+    }
+
+    async fn publish_feishu_markdown_docx_via_bot(
+        &self,
+        preferred_bot_id: Option<&str>,
+        existing_doc_token: Option<&str>,
+        title: &str,
+        markdown: &str,
+    ) -> EngineResult<(String, String)> {
+        let creds = match preferred_bot_id {
+            Some(bid) => self.resolve_credentials(bid).await?,
+            None => self.resolve_any_credentials().await?.ok_or_else(|| {
+                EngineError::BadRequest(
+                    "同步飞书文档需要先在「飞书机器人管理」配置至少一个飞书应用（或在本机登录 lark-cli）".to_string(),
+                )
+            })?,
+        };
+        let token = self
+            .fetch_tenant_access_token(&creds)
+            .await
+            .map_err(EngineError::Unavailable)?;
+        let api_base = creds.api_base.trim_end_matches('/');
+
+        let doc_id = if let Some(existing) = existing_doc_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (_, parsed) = parse_feishu_doc_input(existing)?;
+            parsed
+        } else {
+            let doc_resp = self
+                .http
+                .post(format!("{api_base}/open-apis/docx/v1/documents"))
+                .bearer_auth(&token)
+                .json(&json!({ "title": title }))
+                .send()
+                .await
+                .map_err(|e| EngineError::Unavailable(format!("创建飞书测试数据文档失败: {e}")))?;
+            let doc_json: Value = doc_resp
+                .json()
+                .await
+                .map_err(|_| EngineError::Unavailable("创建飞书文档返回无效 JSON".to_string()))?;
+            if doc_json.get("code").and_then(Value::as_i64) != Some(0) {
+                return Err(EngineError::Unavailable(format!(
+                    "飞书创建文档被拒绝 (code {:?})，请确认应用已开通 docx:document 写权限",
+                    doc_json.get("code")
+                )));
+            }
+            let new_id = doc_json
+                .pointer("/data/document/document_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    EngineError::Unavailable("飞书创建文档未返回 document_id".to_string())
+                })?
+                .to_string();
+
+            let _ = self
+                .http
+                .patch(format!(
+                    "{api_base}/open-apis/drive/v2/permissions/{new_id}/public?type=docx"
+                ))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "link_share_entity": "tenant_editable",
+                    "external_access_entity": "closed"
+                }))
+                .send()
+                .await;
+            new_id
+        };
+
+        let blocks = markdown_to_feishu_docx_blocks(markdown);
+        for chunk in blocks.chunks(40) {
+            let resp = self
+                .http
+                .post(format!(
+                    "{api_base}/open-apis/docx/v1/documents/{doc_id}/blocks/{doc_id}/children"
+                ))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "children": chunk,
+                    "index": -1
+                }))
+                .send()
+                .await
+                .map_err(|e| EngineError::Unavailable(format!("写入飞书文档内容块失败: {e}")))?;
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            if body.get("code").and_then(Value::as_i64) != Some(0) {
+                return Err(EngineError::Unavailable(format!(
+                    "写入飞书文档内容块被拒绝 (code {:?}): {}",
+                    body.get("code"),
+                    body.get("msg").and_then(Value::as_str).unwrap_or("")
+                )));
+            }
+        }
+
+        Ok((doc_id.clone(), format!("https://my.feishu.cn/docx/{doc_id}")))
     }
 
     /// 将测试用例写入或更新至飞书多维表格（Bitable），返回 `(record_id, feishu_record_url)`。
@@ -1593,4 +1751,168 @@ fn read_len_delimited<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (head, tail) = data.split_at(len);
     *data = tail;
     Some(head)
+}
+
+fn markdown_to_feishu_docx_blocks(markdown: &str) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let make_el = |text: &str| {
+            json!([{ "text_run": { "content": text.chars().take(1800).collect::<String>() } }])
+        };
+        if let Some(rest) = line.strip_prefix("### ") {
+            blocks.push(json!({ "block_type": 5, "heading3": { "elements": make_el(rest.trim()) } }));
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            blocks.push(json!({ "block_type": 4, "heading2": { "elements": make_el(rest.trim()) } }));
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            blocks.push(json!({ "block_type": 3, "heading1": { "elements": make_el(rest.trim()) } }));
+        } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            blocks.push(json!({ "block_type": 12, "bullet": { "elements": make_el(rest.trim()) } }));
+        } else {
+            blocks.push(json!({ "block_type": 2, "text": { "elements": make_el(line) } }));
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({
+            "block_type": 2,
+            "text": { "elements": [{ "text_run": { "content": "（空内容）" } }] }
+        }));
+    }
+    blocks
+}
+
+async fn fetch_feishu_doc_via_lark_cli(doc_url_or_token: &str) -> Result<(String, String), String> {
+    let bin = edge_runtime::discovery::resolve_tool_binary("lark-cli", None, &[])
+        .ok_or_else(|| "lark-cli not found".to_string())?;
+    let out = tokio::process::Command::new(bin)
+        .env("LARK_CLI_NO_PROXY_WARN", "1")
+        .args([
+            "docs",
+            "+fetch",
+            "--as",
+            "user",
+            "--doc",
+            doc_url_or_token.trim(),
+            "--doc-format",
+            "markdown",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("spawn lark-cli failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let body: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid lark-cli json: {e}"))?;
+    if body.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(body.to_string());
+    }
+    let raw_content = body
+        .pointer("/data/document/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut title = "飞书云文档".to_string();
+    let content = if let Some(rest) = raw_content.strip_prefix("<title>") {
+        if let Some((t, body_md)) = rest.split_once("</title>") {
+            if !t.trim().is_empty() {
+                title = t.trim().to_string();
+            }
+            body_md.trim().to_string()
+        } else {
+            raw_content
+        }
+    } else {
+        raw_content
+    };
+    if content.trim().is_empty() {
+        return Err("empty document content".to_string());
+    }
+    Ok((title, content))
+}
+
+async fn publish_feishu_markdown_via_lark_cli(
+    existing_doc_token: Option<&str>,
+    title: &str,
+    markdown: &str,
+) -> Result<(String, String), String> {
+    use tokio::io::AsyncWriteExt;
+    let bin = edge_runtime::discovery::resolve_tool_binary("lark-cli", None, &[])
+        .ok_or_else(|| "lark-cli not found".to_string())?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env("LARK_CLI_NO_PROXY_WARN", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(existing) = existing_doc_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.args([
+            "docs",
+            "+update",
+            "--as",
+            "user",
+            "--doc",
+            existing,
+            "--command",
+            "append",
+            "--doc-format",
+            "markdown",
+            "--content",
+            "-",
+        ]);
+    } else {
+        cmd.args([
+            "docs",
+            "+create",
+            "--as",
+            "user",
+            "--doc-format",
+            "markdown",
+            "--title",
+            title,
+            "--content",
+            "-",
+        ]);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn lark-cli failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(markdown.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("wait lark-cli failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(if !stderr.is_empty() { stderr } else { stdout });
+    }
+    let body: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid lark-cli json: {e}"))?;
+    if body.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(body.to_string());
+    }
+    let doc_id = body
+        .pointer("/data/document/document_id")
+        .or_else(|| body.pointer("/data/document_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| existing_doc_token.map(|s| s.trim().to_string()))
+        .ok_or_else(|| "lark-cli did not return document_id".to_string())?;
+    let doc_url = body
+        .pointer("/data/document/url")
+        .or_else(|| body.pointer("/data/doc_url"))
+        .or_else(|| body.pointer("/data/url"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://my.feishu.cn/docx/{doc_id}"));
+    Ok((doc_id, doc_url))
 }

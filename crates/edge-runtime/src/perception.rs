@@ -23,7 +23,9 @@ use crate::host_pc_driver::capture_host_pc_privacy_tree;
 use crate::host_pc_driver::{
     capture_host_pc_pruned_ui_tree, capture_local_browser_jpeg, probe_host_pc,
 };
-use crate::mobile_driver::{capture_hdc_jpeg, PhysicalTarget};
+use crate::mobile_driver::{
+    adb_serial_lock, capture_hdc_jpeg, try_recover_adb_connection, PhysicalTarget,
+};
 use crate::privacy_gate::{redact_capture_pixels, scrub_ui_tree, visual_privacy_enabled};
 
 const MAX_PRUNED_UI_NODES: usize = 120;
@@ -230,25 +232,22 @@ fn capture_ui_tree_only_observation(
                     error: Some("adb binary not found on edge host".to_string()),
                 };
             };
+            let serial_lock = adb_serial_lock(&serial);
+            let _adb_guard = serial_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (w, h) = Command::new(&adb_bin)
-                .args(["-s", &serial, "shell", "dumpsys", "window", "displays"])
+                .args([
+                    "-s",
+                    &serial,
+                    "shell",
+                    "wm size; dumpsys input | grep SurfaceOrientation",
+                ])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| {
-                    crate::mobile_driver::parse_display_cur_size(&String::from_utf8_lossy(
+                    crate::mobile_driver::parse_wm_size_with_orientation(&String::from_utf8_lossy(
                         &o.stdout,
                     ))
-                })
-                .or_else(|| {
-                    Command::new(&adb_bin)
-                        .args(["-s", &serial, "shell", "wm", "size"])
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .and_then(|o| {
-                            crate::mobile_driver::parse_wm_size(&String::from_utf8_lossy(&o.stdout))
-                        })
                 })
                 .unwrap_or((1080, 2400));
             let ui_tree = capture_adb_pruned_ui_tree(&adb_bin, &serial, w, h);
@@ -319,6 +318,9 @@ fn capture_adb_observation(
         };
     };
 
+    let serial_lock = adb_serial_lock(serial);
+    let _adb_guard = serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let raw_png = match Command::new(&adb_bin)
         .args(["-s", serial, "exec-out", "screencap", "-p"])
         .output()
@@ -327,6 +329,50 @@ fn capture_adb_observation(
             out.stdout
         }
         Ok(out) => {
+            // ColorOS / MIUI / 隐私密码页在密码框聚焦时会触发 FLAG_SECURE 导致 screencap 返回 0 字节；
+            // 此时 uiautomator 控件树仍完整可用，降级返回真实控件树（已遮罩密码）以确保自动化可继续点击登录按钮。
+            if include_ui_tree {
+                let (orig_w, orig_h) = Command::new(&adb_bin)
+                    .args([
+                        "-s",
+                        serial,
+                        "shell",
+                        "wm size; dumpsys input | grep SurfaceOrientation",
+                    ])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        crate::mobile_driver::parse_wm_size_with_orientation(
+                            &String::from_utf8_lossy(&o.stdout),
+                        )
+                    })
+                    .unwrap_or((1080, 2400));
+                let ui_tree = capture_adb_pruned_ui_tree(&adb_bin, serial, orig_w, orig_h);
+                if !ui_tree.is_empty() {
+                    debug!(
+                        serial = %serial,
+                        width = orig_w,
+                        height = orig_h,
+                        ui_nodes = ui_tree.len(),
+                        "adb screencap blocked (likely FLAG_SECURE); returning pruned UI tree fallback"
+                    );
+                    return EdgeToCloudPacket::ObservationResult {
+                        request_id: request_id.to_string(),
+                        device_id: device_id.to_string(),
+                        ok: true,
+                        width: orig_w,
+                        height: orig_h,
+                        mime_type: "image/jpeg".to_string(),
+                        image_b64: String::new(),
+                        dhash_hex: String::new(),
+                        ui_tree,
+                        error: Some(
+                            "当前界面启用了系统防截屏保护（FLAG_SECURE，常见于密码输入态），已降级返回原生控件树（密码已脱敏）".to_string(),
+                        ),
+                    };
+                }
+            }
             return EdgeToCloudPacket::ObservationResult {
                 request_id: request_id.to_string(),
                 device_id: device_id.to_string(),
@@ -382,7 +428,20 @@ fn capture_adb_observation(
     }
     let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_png, max_width) {
         Some(v) => v,
-        None => (raw_png, orig_w, orig_h, 0),
+        None => {
+            return EdgeToCloudPacket::ObservationResult {
+                request_id: request_id.to_string(),
+                device_id: device_id.to_string(),
+                ok: false,
+                width: 0,
+                height: 0,
+                mime_type: "image/jpeg".to_string(),
+                image_b64: String::new(),
+                dhash_hex: String::new(),
+                ui_tree: Vec::new(),
+                error: Some("adb screencap returned incomplete or unreadable PNG data".to_string()),
+            };
+        }
     };
 
     debug!(
@@ -463,7 +522,20 @@ fn capture_hdc_observation(
     }
     let (jpeg_bytes, w, h, dhash) = match transcode_for_vlm_and_dhash(&raw_jpeg, max_width) {
         Some(v) => v,
-        None => (raw_jpeg, orig_w, orig_h, 0),
+        None => {
+            return EdgeToCloudPacket::ObservationResult {
+                request_id: request_id.to_string(),
+                device_id: device_id.to_string(),
+                ok: false,
+                width: 0,
+                height: 0,
+                mime_type: "image/jpeg".to_string(),
+                image_b64: String::new(),
+                dhash_hex: String::new(),
+                ui_tree: Vec::new(),
+                error: Some("hdc snapshot returned incomplete or unreadable image data".to_string()),
+            };
+        }
     };
     debug!(
         serial = %serial,
@@ -1211,7 +1283,8 @@ async fn run_skydive_stream_pump(
         return;
     };
 
-    // 1. 物理 Android/HarmonyOS 真机：scrcpy-server 5.2 硬件 H.264 -> ffmpeg MJPEG 帧流
+    // 1. 物理 Android/HarmonyOS 真机：scrcpy-server 硬件 H.264 -> ffmpeg MJPEG 帧流
+    let mut effective_target = target.clone();
     if let Some(PhysicalTarget::Adb { ref serial }) = target {
         if let (Some(adb_bin), Some((server_jar, server_ver))) =
             (find_adb_binary(), find_scrcpy_server_jar())
@@ -1232,12 +1305,27 @@ async fn run_skydive_stream_pump(
             )
             .await
             {
-                Ok(emitted) if emitted > 0 || *stop_rx.borrow() => return,
-                Ok(_) => {
-                    warn!(serial = %serial, "scrcpy Skydive stream emitted 0 frames; falling back")
+                Ok(_) if *stop_rx.borrow() => return,
+                Ok(emitted) => {
+                    warn!(
+                        serial = %serial,
+                        emitted,
+                        "scrcpy Skydive stream ended mid-run before stop signal; trying ADB reconnect & snapshot fallback"
+                    );
                 }
                 Err(err) => {
-                    warn!(serial = %serial, error = %err, "scrcpy Skydive stream failed; falling back")
+                    warn!(serial = %serial, error = %err, "scrcpy Skydive stream failed; trying ADB reconnect & snapshot fallback");
+                }
+            }
+            if !*stop_rx.borrow() {
+                let adb_clone = adb_bin.clone();
+                let ser_clone = serial.clone();
+                if let Ok(Some(recovered)) = tokio::task::spawn_blocking(move || {
+                    try_recover_adb_connection(&adb_clone, &ser_clone)
+                })
+                .await
+                {
+                    effective_target = Some(PhysicalTarget::Adb { serial: recovered });
                 }
             }
         }
@@ -1304,10 +1392,15 @@ async fn run_skydive_stream_pump(
         }
     }
 
-    // 2.5 物理 HarmonyOS 真机或本机浏览器：直接走真实硬件/浏览器窗口定时采集 + dHash 过滤（绝不回退 testsrc2 彩条）
+    // 2.5 物理 Android（未装 scrcpy 或建连/中途断流时）/ HarmonyOS 真机 / 本机浏览器：
+    // 直接走真实硬件/浏览器窗口定时采集 + dHash 过滤（绝不回退 testsrc2 彩条）
     if matches!(
-        target,
-        Some(PhysicalTarget::Hdc { .. } | PhysicalTarget::LocalBrowser { .. })
+        effective_target,
+        Some(
+            PhysicalTarget::Adb { .. }
+                | PhysicalTarget::Hdc { .. }
+                | PhysicalTarget::LocalBrowser { .. }
+        )
     ) {
         run_periodic_snapshot_stream(
             stream_id,
@@ -1315,7 +1408,7 @@ async fn run_skydive_stream_pump(
             fps,
             dhash_threshold,
             max_width,
-            target,
+            effective_target,
             out_tx,
             stop_rx,
         )
@@ -1381,21 +1474,31 @@ async fn run_scrcpy_mjpeg_stream(
     out_tx: mpsc::UnboundedSender<EdgeToCloudPacket>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<u64> {
-    let _ = fps; // 帧节拍由上层硬件码流 + 边缘 dHash 汉明距离自适应控制
-    let push = TokioCommand::new(adb_bin)
-        .args([
-            "-s",
-            serial,
-            "push",
-            &server_jar.to_string_lossy(),
-            "/data/local/tmp/wb-scrcpy-server.jar",
-        ])
+    let remote_jar = "/data/local/tmp/wb-scrcpy-server.jar";
+    let jar_exists = TokioCommand::new(adb_bin)
+        .args(["-s", serial, "shell", &format!("[ -s {remote_jar} ]")])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .await?;
-    if !push.status.success() {
-        anyhow::bail!("adb push scrcpy-server failed");
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !jar_exists {
+        let push = TokioCommand::new(adb_bin)
+            .args([
+                "-s",
+                serial,
+                "push",
+                &server_jar.to_string_lossy(),
+                remote_jar,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await?;
+        if !push.status.success() {
+            anyhow::bail!("adb push scrcpy-server failed");
+        }
     }
 
     let local_port = {
@@ -1414,8 +1517,17 @@ async fn run_scrcpy_mjpeg_stream(
         anyhow::bail!("adb forward failed");
     }
 
+    // macOS ADB 37.x USB 通道对高码率并发敏感：USB 直连主动降频降码率（<=3fps / 500kbps），
+    // 为并发的 scrcpy 控制输入与 uiautomator 留出充足 USB bulk-in 带宽余量；Wi-Fi TCP 则保持流畅帧率。
+    let is_usb_adb = !serial.contains(':');
+    let enc_fps = if is_usb_adb {
+        fps.clamp(1, 3)
+    } else {
+        fps.clamp(2, 6)
+    };
+    let bit_rate = if is_usb_adb { 500_000 } else { 1_000_000 };
     let shell_cmd = format!(
-        "CLASSPATH=/data/local/tmp/wb-scrcpy-server.jar app_process / com.genymobile.scrcpy.Server {server_ver} scid={scid_hex} tunnel_forward=true audio=false control=false raw_stream=true video_codec=h264 max_size={max_width} max_fps=30 video_bit_rate=4000000 video_codec_options=repeat-previous-frame-after:long=33333,i-frame-interval:int=1 cleanup=true"
+        "CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server {server_ver} scid={scid_hex} tunnel_forward=true audio=false control=false raw_stream=true video_codec=h264 max_size={max_width} max_fps={enc_fps} video_bit_rate={bit_rate} video_codec_options=repeat-previous-frame-after:long=150000,i-frame-interval:int=1 cleanup=false"
     );
     let mut server_proc = TokioCommand::new(adb_bin)
         .args(["-s", serial, "shell", &shell_cmd])
@@ -1424,41 +1536,50 @@ async fn run_scrcpy_mjpeg_stream(
         .kill_on_drop(true)
         .spawn()?;
 
+    // 给 scrcpy-server 留出启动与绑定 abstract socket 的初始化窗口
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
     let mut tcp_opt: Option<TcpStream> = None;
-    for _ in 0..30 {
+    for _ in 0..25 {
         if *stop_rx.borrow() {
             break;
         }
         if let Ok(s) = TcpStream::connect(("127.0.0.1", local_port)).await {
             let mut peek = [0u8; 4];
+            // 未监听时 adb forward 会瞬间返回 Ok(0)；一旦 scrcpy-server 接受连接，
+            // 需给 MediaCodec 编码器充足时间输出首帧 SPS/PPS（3000ms），切勿过早断开一次性连接！
             if matches!(
-                tokio::time::timeout(Duration::from_millis(700), s.peek(&mut peek)).await,
+                tokio::time::timeout(Duration::from_millis(3000), s.peek(&mut peek)).await,
                 Ok(Ok(n)) if n > 0
             ) {
                 tcp_opt = Some(s);
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     let emitted = if let Some(mut tcp) = tcp_opt {
         info!(serial = %serial, local_port, "connected scrcpy-server H.264 stream into Skydive MJPEG decoder");
-        let vf = format!(
-            "fps={},scale={max_width}:-2,format=yuvj420p",
-            fps.clamp(1, 10)
-        );
+        // 严禁使用 ffmpeg `fps=...` 滤镜：CFR 滤镜必须等下一帧到达才能吐出上一帧，
+        // 会人为造成 1~2 帧（1~2 秒）画面滞后（导致键盘已收起但截屏仍停留在键盘画面）。
+        // 严禁在 raw h264 管道上叠加 `-fflags nobuffer`：否则 avformat_find_stream_info 会丢弃
+        // 静止画面下的唯一首帧 IDR 关键帧，导致 8s+ 首帧超时并被迫降级直连截屏；
+        // 仅保留 `-flags low_delay -probesize 4096 -analyzeduration 50000` 可在 ~1.4s 内吐出首帧。
+        let vf = format!("scale={max_width}:-2,format=yuvj420p");
         let mut ff = TokioCommand::new(ffmpeg_bin)
             .args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-flags",
+                "low_delay",
                 "-use_wallclock_as_timestamps",
                 "1",
                 "-probesize",
-                "32768",
+                "4096",
                 "-analyzeduration",
-                "200000",
+                "50000",
                 "-threads",
                 "1",
                 "-f",
@@ -1467,6 +1588,8 @@ async fn run_scrcpy_mjpeg_stream(
                 "pipe:0",
                 "-vf",
                 &vf,
+                "-fps_mode",
+                "passthrough",
                 "-strict",
                 "unofficial",
                 "-q:v",
@@ -1552,9 +1675,15 @@ async fn run_periodic_snapshot_stream(
     out_tx: mpsc::UnboundedSender<EdgeToCloudPacket>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(250));
+    let min_interval_ms = if matches!(target, Some(PhysicalTarget::Adb { .. })) {
+        1000
+    } else {
+        250
+    };
+    let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(min_interval_ms));
     let mut seq = 0u64;
     let mut skipped = 0u64;
+    let mut consecutive_failures = 0u32;
     let mut last_hash: Option<u64> = None;
     let mut last_emit = Instant::now() - Duration::from_secs(5);
     loop {
@@ -1577,6 +1706,7 @@ async fn run_periodic_snapshot_stream(
             ..
         }) = obs
         {
+            consecutive_failures = 0;
             let h = u64::from_str_radix(&dhash_hex, 16).unwrap_or(0);
             let diff = last_hash.map(|p| hamming_distance(p, h)).unwrap_or(64);
             if diff >= dhash_threshold || last_emit.elapsed() >= Duration::from_millis(1200) {
@@ -1599,6 +1729,16 @@ async fn run_periodic_snapshot_stream(
                 });
             } else {
                 skipped += 1;
+            }
+        } else {
+            consecutive_failures += 1;
+            if consecutive_failures >= 3 {
+                warn!(
+                    stream_id = %stream_id,
+                    device_id = %device_id,
+                    "Skydive snapshot fallback hit 3 consecutive capture failures; closing stream cleanly"
+                );
+                break;
             }
         }
         tokio::select! {

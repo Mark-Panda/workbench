@@ -182,9 +182,16 @@ export type LlmProviderType =
   | "anthropic"
   | "gemini"
   | "ollama"
-  | "openrouter";
+  | "openrouter"
+  | "typesafe_jev";
 
-export type ModelCapability = "chat" | "vision" | "realtime" | "code" | "embedding";
+export type ModelCapability =
+  | "chat"
+  | "vision"
+  | "realtime"
+  | "code"
+  | "embedding"
+  | "decision";
 
 export interface LlmModelItem {
   id: string;
@@ -352,7 +359,7 @@ export interface McpProbeResult {
 // Agent 管理（含 1-to-1 飞书机器人绑定）
 // ============================================================================
 
-export type AgentCategory = "prd" | "test" | "device" | "dev" | "ops" | "general";
+export type AgentCategory = "prd" | "data_prep" | "test" | "device" | "dev" | "ops" | "general";
 
 export interface AgentItem {
   id: string;
@@ -549,6 +556,7 @@ export interface RequirementItem {
   source_revision: string;
   split_agent_id: string | null;
   split_agent_name: string | null;
+  split_mcp_audits?: AgentToolCallAudit[];
   mindmap_feishu_url: string | null;
   content_md: string;
   mindmap: PrdMindmapTree | null;
@@ -594,6 +602,10 @@ export interface RequirementImportJob {
   platforms: string[];
   state: string;
   stage: string;
+  progress_message: string;
+  progress_current: number;
+  progress_total: number;
+  progress_percent: number;
   error_message: string | null;
   requirement_id: string | null;
   created_at: string;
@@ -786,6 +798,158 @@ export interface CreateTestCredentialPayload {
 }
 
 // ============================================================================
+// 阶段二：跨系统测试数据构造与飞书账本
+// ============================================================================
+
+export interface AgentToolCallAudit {
+  tool_name: string;
+  server_name: string | null;
+  ok: boolean;
+  duration_ms: number;
+  summary: string;
+}
+
+export interface TestAccountBinding {
+  role_key: string;
+  role_label: string;
+  environment: string;
+  credential_id: string | null;
+  username_display: string;
+  class_or_scope: string;
+  source: string;
+  status: string;
+  notes: string;
+}
+
+export interface TestDataItem {
+  id: string;
+  plan_id: string;
+  seq_order: number;
+  title: string;
+  system_name: string;
+  execution_mode: "mcp_tool" | "device_ui" | "hybrid" | "manual_confirm" | string;
+  required_account_role: string;
+  credential_id: string | null;
+  linked_case_ids: string[];
+  spec_md: string;
+  expected_artifact: string;
+  status: "pending" | "running" | "ready" | "failed" | "skipped" | string;
+  actual_result_md: string;
+  tool_calls: AgentToolCallAudit[];
+  evidence: string[];
+  updated_at: string;
+}
+
+export interface TestDataPlan {
+  id: string;
+  requirement_id: string | null;
+  name: string;
+  environment: string;
+  account_source_doc_url: string;
+  agent_id: string | null;
+  status: "draft" | "running" | "ready" | "partial" | "failed" | string;
+  account_bindings: TestAccountBinding[];
+  summary: string;
+  feishu_doc_token: string | null;
+  feishu_doc_url: string | null;
+  feishu_synced_at: string | null;
+  total_items: number;
+  ready_items: number;
+  failed_items: number;
+  pending_items: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TestDataPlanDetail {
+  plan: TestDataPlan;
+  items: TestDataItem[];
+  active_agent_name: string | null;
+  mounted_skills_count: number;
+  mounted_mcp_tools_count: number;
+}
+
+export interface ImportFeishuAccountsPayload {
+  doc_url_or_token: string;
+  environment?: string;
+  default_password: string;
+  target_scope_prefix?: string;
+  feishu_bot_id?: string | null;
+}
+
+export interface ImportedAccountItem {
+  credential_id: string;
+  label: string;
+  role_label: string;
+  username: string;
+  target_scope: string;
+  username_placeholder: string;
+  password_placeholder: string;
+  created_new: boolean;
+}
+
+export interface ImportFeishuAccountsResult {
+  doc_title: string;
+  environment: string;
+  parsed_count: number;
+  created_count: number;
+  reused_count: number;
+  accounts: ImportedAccountItem[];
+}
+
+export interface GenerateTestDataPlanPayload {
+  requirement_id: string;
+  name?: string | null;
+  environment?: string;
+  account_source_doc_url?: string | null;
+  default_password?: string | null;
+  test_case_ids?: string[];
+  agent_id?: string | null;
+  extra_instructions?: string | null;
+}
+
+export interface UpsertTestDataItemPayload {
+  id?: string | null;
+  seq_order: number;
+  title: string;
+  system_name?: string;
+  execution_mode?: string;
+  required_account_role?: string;
+  credential_id?: string | null;
+  linked_case_ids?: string[];
+  spec_md?: string;
+  expected_artifact?: string;
+  status?: string;
+  actual_result_md?: string;
+}
+
+export interface ExecuteTestDataPlanPayload {
+  plan_id: string;
+  item_ids?: string[];
+  device_ref?: string | null;
+  target_app_bundle?: string | null;
+  agent_id?: string | null;
+  auto_sync_feishu?: boolean;
+  feishu_bot_id?: string | null;
+}
+
+export interface PublishDataPlanFeishuPayload {
+  plan_id: string;
+  feishu_bot_id?: string | null;
+  existing_doc_token?: string | null;
+  title?: string | null;
+}
+
+export interface PublishDataPlanFeishuResult {
+  plan_id: string;
+  feishu_doc_token: string | null;
+  feishu_doc_url: string | null;
+  local_export_path: string;
+  synced_to_feishu: boolean;
+  message: string;
+}
+
+// ============================================================================
 // 测试用例自动化测试
 // ============================================================================
 
@@ -810,6 +974,7 @@ export interface TestRunStep {
 
 export interface TestRunSummary {
   id: string;
+  batch_id: string | null;
   name: string;
   requirement_id: string | null;
   test_case_id: string | null;
@@ -844,6 +1009,7 @@ export interface ExecuteWebTestPayload {
   target_url?: string;
   assertion?: string;
   agent_id?: string | null;
+  data_plan_id?: string | null;
 }
 
 export interface ExecuteDeviceTestPayload {
@@ -852,7 +1018,9 @@ export interface ExecuteDeviceTestPayload {
   test_case_id?: string | null;
   goal: string;
   target_url?: string;
+  target_app_bundle?: string | null;
   agent_id?: string | null;
+  data_plan_id?: string | null;
   mode?: DeviceAgentMode;
   max_steps?: number;
   stream_fps?: number;
@@ -868,8 +1036,11 @@ export interface ExecuteBatchTestPayload {
   device_refs?: string[];
   mode?: DeviceAgentMode;
   agent_id?: string | null;
+  data_plan_id?: string | null;
   goal?: string;
   target_url?: string;
+  target_app_bundle?: string | null;
+  stop_on_failure?: boolean;
   max_steps?: number;
   stream_fps?: number;
   dhash_threshold?: number;
@@ -885,6 +1056,29 @@ export interface BatchRunErrorItem {
 export interface BatchExecuteResult {
   runs: TestRunDetail[];
   errors: BatchRunErrorItem[];
+}
+
+export interface TestBatchSummary {
+  id: string;
+  name: string;
+  requirement_id: string | null;
+  mode: DeviceAgentMode | string;
+  platforms: string[];
+  device_refs: string[];
+  target_app_bundle: string | null;
+  stop_on_failure: boolean;
+  status: "running" | "passed" | "partial" | "failed" | "cancelled" | string;
+  total_items: number;
+  completed_items: number;
+  passed_items: number;
+  failed_items: number;
+  skipped_items: number;
+  current_item_label: string;
+  run_ids: string[];
+  failed_case_ids: string[];
+  errors: BatchRunErrorItem[];
+  started_at: string;
+  finished_at: string | null;
 }
 
 export interface DiagnosisBranch {

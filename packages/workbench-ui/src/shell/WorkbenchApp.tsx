@@ -217,7 +217,9 @@ function WorkbenchShell() {
             setUnreadChatPing(true);
           }
         } else if (evt.type === "data_changed") {
-          void refreshGlobal();
+          if (evt.domain !== "requirement_jobs") {
+            void refreshGlobal();
+          }
         }
       })
       .then((fn) => {
@@ -589,7 +591,7 @@ function WorkbenchShell() {
               onRefreshGlobal={refreshGlobal}
               onRunWebCases={handleRunWebCases}
               onOpenTestRun={(runId) => {
-                setFocusedRunId(runId);
+                setFocusedRunId(runId || null);
                 setSection("test-runs");
               }}
             />

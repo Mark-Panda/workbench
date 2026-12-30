@@ -4,6 +4,7 @@
   "scripts": {
     "desktop:dev": "pnpm --filter @ai-workbench/desktop dev",
     "desktop:build": "pnpm --filter @ai-workbench/desktop build",
+    "desktop:package": "bash scripts/package-desktop.sh",
     "desktop:typecheck": "pnpm --filter @ai-workbench/desktop typecheck"
   }
 }

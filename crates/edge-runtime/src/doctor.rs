@@ -112,23 +112,8 @@ pub fn run_environment_doctor() -> Vec<DependencyHealthItem> {
 }
 
 fn probe_binary(id: &str, name: &str, args: &[&str], required: bool) -> DependencyHealthItem {
-    match Command::new(id).args(args).output() {
-        Ok(out) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let first_line = raw
-                .lines()
-                .next()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            DependencyHealthItem {
-                id: id.to_string(),
-                name: name.to_string(),
-                status: "ok".to_string(),
-                version: first_line.clone(),
-                detail: first_line.unwrap_or_else(|| "可用".to_string()),
-            }
-        }
-        _ => DependencyHealthItem {
+    let Some(bin) = crate::discovery::resolve_tool_binary(id, None, &[]) else {
+        return DependencyHealthItem {
             id: id.to_string(),
             name: name.to_string(),
             status: if required {
@@ -142,6 +127,38 @@ fn probe_binary(id: &str, name: &str, args: &[&str], required: bool) -> Dependen
             } else {
                 format!("未安装可选扩展工具 `{id}`（不影响当前 Web 回归能力）")
             },
+        };
+    };
+    match Command::new(&bin).args(args).output() {
+        Ok(out) if out.status.success() => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let first_line = raw
+                .lines()
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            DependencyHealthItem {
+                id: id.to_string(),
+                name: name.to_string(),
+                status: "ok".to_string(),
+                version: first_line.clone(),
+                detail: format!(
+                    "{} ({})",
+                    first_line.unwrap_or_else(|| "可用".to_string()),
+                    bin.display()
+                ),
+            }
+        }
+        _ => DependencyHealthItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            status: if required {
+                "missing".to_string()
+            } else {
+                "optional_missing".to_string()
+            },
+            version: None,
+            detail: format!("找到 `{}` 但执行探测未返回成功", bin.display()),
         },
     }
 }

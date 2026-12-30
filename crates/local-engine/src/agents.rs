@@ -5,7 +5,15 @@ use sqlx::SqlitePool;
 
 use crate::error::{EngineError, EngineResult};
 
-pub const VALID_AGENT_CATEGORIES: &[&str] = &["prd", "test", "device", "dev", "ops", "general"];
+pub const VALID_AGENT_CATEGORIES: &[&str] = &[
+    "prd",
+    "data_prep",
+    "test",
+    "device",
+    "dev",
+    "ops",
+    "general",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentDto {

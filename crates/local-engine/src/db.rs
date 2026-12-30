@@ -237,6 +237,10 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             agent_id TEXT,
             state TEXT NOT NULL DEFAULT 'queued',
             stage TEXT NOT NULL DEFAULT 'queued',
+            progress_message TEXT NOT NULL DEFAULT '',
+            progress_current INTEGER NOT NULL DEFAULT 0,
+            progress_total INTEGER NOT NULL DEFAULT 0,
+            progress_percent INTEGER NOT NULL DEFAULT 0,
             error_message TEXT,
             requirement_id TEXT,
             created_at TEXT NOT NULL,
@@ -291,6 +295,65 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )"#,
+        r#"CREATE TABLE IF NOT EXISTS test_batches (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            requirement_id TEXT,
+            mode TEXT NOT NULL DEFAULT 'realtime_stream',
+            platforms_json TEXT NOT NULL DEFAULT '[]',
+            device_refs_json TEXT NOT NULL DEFAULT '[]',
+            target_app_bundle TEXT,
+            stop_on_failure INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'running',
+            total_items INTEGER NOT NULL DEFAULT 0,
+            completed_items INTEGER NOT NULL DEFAULT 0,
+            passed_items INTEGER NOT NULL DEFAULT 0,
+            failed_items INTEGER NOT NULL DEFAULT 0,
+            skipped_items INTEGER NOT NULL DEFAULT 0,
+            current_item_label TEXT NOT NULL DEFAULT '',
+            run_ids_json TEXT NOT NULL DEFAULT '[]',
+            failed_case_ids_json TEXT NOT NULL DEFAULT '[]',
+            errors_json TEXT NOT NULL DEFAULT '[]',
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS test_data_plans (
+            id TEXT PRIMARY KEY,
+            requirement_id TEXT REFERENCES requirements(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            environment TEXT NOT NULL DEFAULT 'test',
+            account_source_doc_url TEXT NOT NULL DEFAULT '',
+            agent_id TEXT,
+            status TEXT NOT NULL DEFAULT 'draft',
+            account_bindings_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL DEFAULT '',
+            feishu_doc_token TEXT,
+            feishu_doc_url TEXT,
+            feishu_synced_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS test_data_items (
+            id TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL REFERENCES test_data_plans(id) ON DELETE CASCADE,
+            seq_order INTEGER NOT NULL DEFAULT 1,
+            title TEXT NOT NULL,
+            system_name TEXT NOT NULL DEFAULT '业务系统',
+            execution_mode TEXT NOT NULL DEFAULT 'mcp_tool',
+            required_account_role TEXT NOT NULL DEFAULT '',
+            credential_id TEXT,
+            linked_case_ids_json TEXT NOT NULL DEFAULT '[]',
+            spec_md TEXT NOT NULL DEFAULT '',
+            expected_artifact TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            actual_result_md TEXT NOT NULL DEFAULT '',
+            tool_calls_json TEXT NOT NULL DEFAULT '[]',
+            evidence_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        )"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_test_data_plans_req ON test_data_plans(requirement_id)"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_test_data_items_plan ON test_data_items(plan_id, seq_order)"#,
+        r#"CREATE INDEX IF NOT EXISTS idx_test_batches_started ON test_batches(started_at DESC)"#,
         r#"CREATE INDEX IF NOT EXISTS idx_test_cases_req ON test_cases(requirement_id)"#,
         r#"CREATE INDEX IF NOT EXISTS idx_test_case_revisions_case ON test_case_revisions(test_case_id, revision DESC)"#,
         r#"CREATE INDEX IF NOT EXISTS idx_req_baselines_req ON requirement_baselines(requirement_id, approved_at DESC)"#,
@@ -374,6 +437,15 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             .execute(pool)
             .await?;
     }
+    // 兼容存量本地数据库：已添加的 Jev 系列决策模型若之前因缺少「决策」类别而标为 ["chat"]，自动升级为 ["decision"]
+    sqlx::query(
+        "UPDATE llm_models
+         SET capabilities = '[\"decision\"]'
+         WHERE (LOWER(model_name) LIKE 'jev%' OR LOWER(provider) = 'typesafe_jev')
+           AND (capabilities = '[\"chat\"]' OR capabilities = '[]' OR capabilities = '')",
+    )
+    .execute(pool)
+    .await?;
 
     // 兼容存量本地数据库：补齐 test_runs 与 test_run_steps 的 Skydive / 耗时 / 控件树指标列
     let run_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
@@ -413,6 +485,33 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
         .execute(pool)
         .await?;
     }
+    if !run_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "batch_id")
+    {
+        sqlx::query("ALTER TABLE test_runs ADD COLUMN batch_id TEXT")
+            .execute(pool)
+            .await?;
+    }
+
+    // 启动恢复：若上次进程异常退出留下孤立 running 批次或单测，自动标记为 cancelled 防止 UI 永久转圈
+    let now_reconcile = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE test_batches
+         SET status = 'cancelled', current_item_label = '上次应用退出时已中断', finished_at = ?
+         WHERE status = 'running'",
+    )
+    .bind(&now_reconcile)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE test_runs
+         SET status = 'cancelled', verdict = '上次应用退出时已中断（启动自动回收）', finished_at = ?
+         WHERE status = 'running'",
+    )
+    .bind(&now_reconcile)
+    .execute(pool)
+    .await?;
 
     let step_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
         sqlx::query_as("PRAGMA table_info(test_run_steps)")
@@ -488,6 +587,72 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             .execute(pool)
             .await?;
     }
+    if !req_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "split_mcp_audit_json")
+    {
+        sqlx::query("ALTER TABLE requirements ADD COLUMN split_mcp_audit_json TEXT NOT NULL DEFAULT '[]'")
+            .execute(pool)
+            .await?;
+    }
+
+    // 兼容存量本地数据库：补齐 requirement_import_jobs 的实时进度列，并在启动时清理遗留的中断任务
+    let import_job_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(requirement_import_jobs)")
+            .fetch_all(pool)
+            .await?;
+    if !import_job_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "progress_message")
+    {
+        sqlx::query(
+            "ALTER TABLE requirement_import_jobs ADD COLUMN progress_message TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(pool)
+        .await?;
+    }
+    if !import_job_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "progress_current")
+    {
+        sqlx::query(
+            "ALTER TABLE requirement_import_jobs ADD COLUMN progress_current INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+    if !import_job_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "progress_total")
+    {
+        sqlx::query(
+            "ALTER TABLE requirement_import_jobs ADD COLUMN progress_total INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+    if !import_job_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "progress_percent")
+    {
+        sqlx::query(
+            "ALTER TABLE requirement_import_jobs ADD COLUMN progress_percent INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE requirement_import_jobs
+         SET state = 'failed',
+             stage = 'failed',
+             error_message = COALESCE(error_message, '上次应用退出时拆分/导入任务已中断，请重新发起'),
+             progress_message = '上次应用退出时任务已中断',
+             updated_at = ?
+         WHERE state IN ('queued', 'running')",
+    )
+    .bind(&now_reconcile)
+    .execute(pool)
+    .await?;
 
     let tc_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
         sqlx::query_as("PRAGMA table_info(test_cases)")
@@ -556,21 +721,28 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
 pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> EngineResult<()> {
     let now = Utc::now().to_rfc3339();
 
-    // 1. 内置 2 个基础 SKILL SOP
+    // 1. 内置基础 SKILL SOP（幂等补齐，老库升级后自动补建 data_prep SKILL）
     let builtin_skills = [
         (
             "skl_builtin_prd_split",
             "需求拆解与验收标准 SOP",
             "prd",
-            "指导需求拆分 Agent 按模块、场景、验收标准（AC）与正反用例完整覆盖需求。",
-            "# 需求拆解与验收标准 SOP\n\n1. 先识别业务模块、核心用户角色与状态流转。\n2. 为每个功能点拆分正常路径、边界条件、异常/容错路径。\n3. 每条测试用例必须包含清晰的验收编号（AC-01...）、前置条件、操作步骤和可验证断言。\n4. 对 Web 类用例优先给出可执行的确定性断言（status_ok / title_equals / visible_text / url_contains）。",
+            "指导需求拆分 Agent 先调用已挂载知识库/数据库 MCP 补全隐含规则，再拆解带前置账号/数据要求的测试用例。",
+            "# 需求拆解与验收标准 SOP\n\n1. 先调用已挂载的知识库/代码/数据库 MCP（如 CodeWiki、Archery 等）补充线上现状、接口契约与数据口径，消除文档省略的隐含规则。\n2. 按核心业务模块逐一拆解，为每条验收点分配稳定 AC 编号（AC-01、AC-02...）与优先级（P0/P1/P2）。\n3. 每条测试用例必须明确：前置账号角色（如老师/班级1学生/班级2学生/无班级学生）、前置跨系统测试数据（课时/练习/作答程度/自学记录）、可执行步骤与可验证断言。",
+        ),
+        (
+            "skl_builtin_data_prep",
+            "跨系统测试造数与飞书数据账本 SOP",
+            "data_prep",
+            "依据需求与用例规划并执行跨系统造数（备授课建课布置→多梯度学生学习/练习/错题/自学→后端核验），支持动态挂载 MCP/SKILL 并落档飞书数据账本。",
+            "# 跨系统测试造数与飞书数据账本 SOP\n\n1. **账号获取与隔离**：优先从本地加密凭据库（`list_test_credentials`）或导入的飞书账号文档中匹配各测试角色（老师、高正确率学生、部分未完成学生、二班对比学生、空态学生）；若缺少满足条件的账号，主动调用已挂载的数据库/账号中心 MCP 查询测试环境候选账号。严禁在日志或文档中输出明文密码。\n2. **跨系统有序造数**：按真实业务依赖顺序拆分并执行造数项：\n   - 阶段 A（教师端/备授课系统）：创建符合任务项要求的课时（视频+题目）与练习任务并布置到目标测试班级；\n   - 阶段 B（学生端多梯度学习）：按不同账号梯度完成课时学习、练习作答（区分高正确率/部分作答/未提交/错题收录/改错），以及学习 Tab 自主学习；\n   - 阶段 C（后端状态核验）：调用已挂载的数据库/日志/业务 MCP 确认数据已真实落库且统计口径对齐。\n3. **优先调用动态挂载的 MCP 与 SKILL**：团队会持续补充备授课造数、学生作答造数等 MCP 与 SKILL，每次执行须先查阅当前已挂载的工具列表和参考文档，优先走 MCP 高效造数，无 MCP 时再通过真机/浏览器 UI 或人工确认补齐。\n4. **实造记录落档**：每完成一项造数必须记录真实生成的实体 ID/名称、账号、班级、完成程度与证据，并同步至飞书测试数据账本供后续自动化测试直接引用。",
         ),
         (
             "skl_builtin_auto_test",
             "自动化测试执行与证据留存 SOP",
             "test",
-            "指导测试自动化 Agent 先确认目标用例与设备状态，执行后基于真实回执和截图给出严谨结论。",
-            "# 自动化测试执行与证据留存 SOP\n\n1. 执行前先列出待测用例与本机在线设备。\n2. Web 用例调用 Playwright 执行，真机或桌面用例通过本机硬件驱动执行并采集截图。\n3. 严禁编造未实际运行的测试通过结论；任何失败必须给出具体错误原因和复现步骤。",
+            "结合已造测试数据账本、加密多账号凭据与已挂载 MCP 执行 Web/真机自动化测试并留存截图证据。",
+            "# 自动化测试执行与证据留存 SOP\n\n1. 执行前先核对关联的测试数据账本与加密测试账号占位符（`{{CRED:<id>:username}}` / `{{CRED:<id>:password}}`），按用例要求切换对应账号验证，严禁泄露明文密码。\n2. 积极利用当前挂载的 MCP 工具（如数据库查询、日志排查、业务状态核验）辅助做端到端白盒断言与失败归因。\n3. 真机执行期间禁止擅自打开被测 App 调试按钮切换服务器环境，禁止随意切到无关 App。\n4. 严禁编造未实际运行的测试通过结论；任何失败或前置数据缺口必须如实给出实际界面观察、MCP 核验结果与复现步骤。",
         ),
     ];
 
@@ -590,46 +762,54 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
         .await?;
     }
 
-    // 2. 内置 4 个功能型 Agent（仅当 agents 表为空时写入，允许用户后续自由编辑或删除）
+    // 2. 内置功能型 Agent（空库全量写入；老库升级时自动补齐缺失的 data_prep 内置 Agent，不覆盖用户已有配置）
+    let builtin_agents = [
+        (
+            "agt_builtin_prd",
+            "需求拆分助手",
+            "prd",
+            "将自然语言需求、Markdown PRD 或飞书文档拆解为思维导图与可执行测试用例，并支持调用挂载的 MCP（如 CodeWiki/数据库）补全业务上下文。",
+            "你是资深测试架构师与需求分析专家 Agent。当用户提供需求正文、功能描述或飞书文档链接时，优先调用已挂载的知识库/接口 MCP 补全隐含规则，再调用 split_requirement_to_cases 工具将其拆解为结构化思维导图与带前置账号/数据要求的测试用例并保存到工作台。回答请简洁清晰，重点列出拆出的模块、AC 编号和前置数据需求。",
+            r#"["skl_builtin_prd_split"]"#,
+        ),
+        (
+            "agt_builtin_data_prep",
+            "测试数据构造专家",
+            "data_prep",
+            "依据需求与测试用例，调用已挂载的 MCP（备授课/学生作答/数据库/账号查询）与 SKILL 规划并执行跨系统造数，生成加密账号映射并将实造账本落档飞书文档。",
+            "你是跨系统测试数据构造专家 Agent。你需要先依据需求与测试用例规划所需测试账号和跨系统造数步骤（如备授课创建课时与练习任务、布置给指定班级、多梯度学生账号完成学习/练习/错题/自学等），优先通过已挂载的 MCP 工具和 SKILL 规范自动查询账号与构造真实测试数据；所有密码严禁明文出现，仅使用 {{CRED:<id>:username}} 与 {{CRED:<id>:password}} 占位符；造数完成后将真实实体 ID、账号、班级与验证结果记录入账并同步飞书文档。",
+            r#"["skl_builtin_data_prep"]"#,
+        ),
+        (
+            "agt_builtin_test",
+            "自动化测试专家",
+            "test",
+            "结合已造测试数据账本、多账号凭据池与已挂载的 MCP/SKILL，调度本地浏览器或真机执行自动化测试，留存截图与白盒证据。",
+            "你是自动化测试执行专家 Agent。当用户要求执行测试、回归某条用例或运行某个需求下的全部用例时，请结合已就绪的测试数据账本、加密测试账号和已挂载的 MCP 工具（如查库核验、查日志）主动完成端到端测试执行，严格依据真机截图和工具真实返回值给出结论，绝不凭空编造通过结果。",
+            r#"["skl_builtin_auto_test"]"#,
+        ),
+        (
+            "agt_builtin_device",
+            "设备管理专家",
+            "device",
+            "发现与诊断本机 Android/HarmonyOS/桌面/浏览器设备，支持截屏观察、点击、滑动、输入与网页跳转。",
+            "你是本机设备发现与硬件操控专家 Agent。请使用 list_local_devices 扫描本机真实设备，使用 capture_device_screen 获取实时界面与控件树，使用 control_device 执行点击/滑动/输入/按键/跳转网址，使用 run_env_doctor 检查本机 adb/hdc/ffmpeg/node 等环境依赖。",
+            "[]",
+        ),
+        (
+            "agt_builtin_general",
+            "全能工作台助手",
+            "general",
+            "综合协作 Agent，可按需调用需求拆分、测试造数、自动化测试、设备管理及所有已绑定的 SKILL 与 MCP 工具。",
+            "你是 AI Workbench 本地桌面工作台全能助手。你可以根据用户意图灵活调用已绑定的 MCP 工具以及需求拆分、测试数据规划与造数、测试用例查询、自动化测试、本机设备发现与操控工具，用中文给出清晰、准确、基于真实执行结果的答复。",
+            "[]",
+        ),
+    ];
+
     let existing_agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
         .fetch_one(pool)
         .await?;
     if existing_agents == 0 {
-        let builtin_agents = [
-            (
-                "agt_builtin_prd",
-                "需求拆分助手",
-                "prd",
-                "将自然语言需求、Markdown PRD 或飞书文档拆解为思维导图与可执行测试用例，并直接写入本地用例库。",
-                "你是资深测试架构师与需求分析专家 Agent。当用户提供需求正文、功能描述或飞书文档链接时，优先调用 split_requirement_to_cases 工具将其拆解为结构化思维导图与测试用例并保存到工作台；也可以调用 list_requirements / list_test_cases 查询已有需求与用例。回答请简洁清晰，重点列出拆出的模块、AC 编号和可执行建议。",
-                r#"["skl_builtin_prd_split"]"#,
-            ),
-            (
-                "agt_builtin_test",
-                "自动化测试专家",
-                "test",
-                "调度本地 Playwright 浏览器或真机/桌面端执行测试用例自动化测试，留存截图证据并输出测试报告。",
-                "你是自动化测试执行专家 Agent。当用户要求执行测试、回归某条用例、测试某个网址或运行某个需求下的全部用例时，请主动调用 list_test_cases、list_local_devices、run_web_test、run_device_test 或 list_test_runs 等真实工具完成执行，并严格依据工具返回的真实通过/失败结果与截图证据进行汇报，绝不凭空编造测试结果。",
-                r#"["skl_builtin_auto_test"]"#,
-            ),
-            (
-                "agt_builtin_device",
-                "设备管理专家",
-                "device",
-                "发现与诊断本机 Android/HarmonyOS/桌面/浏览器设备，支持截屏观察、点击、滑动、输入与网页跳转。",
-                "你是本机设备发现与硬件操控专家 Agent。请使用 list_local_devices 扫描本机真实设备，使用 capture_device_screen 获取实时界面与控件树，使用 control_device 执行点击/滑动/输入/按键/跳转网址，使用 run_env_doctor 检查本机 adb/hdc/ffmpeg/node 等环境依赖。",
-                "[]",
-            ),
-            (
-                "agt_builtin_general",
-                "全能工作台助手",
-                "general",
-                "综合协作 Agent，可按需调用设备、需求拆分、自动化测试及所有已绑定的 SKILL 与 MCP 工具。",
-                "你是 AI Workbench 本地桌面工作台全能助手。你可以根据用户意图灵活调用已绑定的 MCP 工具以及需求拆分、测试用例查询、自动化测试、本机设备发现与操控工具，用中文给出清晰、准确、基于真实执行结果的答复。",
-                "[]",
-            ),
-        ];
-
         for (id, name, category, desc, prompt, skills_json) in builtin_agents {
             sqlx::query(
                 "INSERT OR IGNORE INTO agents
@@ -643,6 +823,36 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
             .bind(desc)
             .bind(prompt)
             .bind(skills_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(pool)
+            .await?;
+        }
+    } else {
+        let has_data_prep: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE category = 'data_prep'")
+                .fetch_one(pool)
+                .await?;
+        if has_data_prep == 0 {
+            let inherited_mcps: String = sqlx::query_scalar(
+                "SELECT bound_mcp_ids FROM agents WHERE category = 'test' AND enabled = 1 LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_else(|| "[]".to_string());
+            let (_, name, category, desc, prompt, skills_json) = builtin_agents[1];
+            sqlx::query(
+                "INSERT OR IGNORE INTO agents
+                 (id, name, category, description, system_prompt, model_id, temperature, max_steps,
+                  bound_skill_ids, bound_mcp_ids, feishu_bot_id, enabled, is_builtin, created_at, updated_at)
+                 VALUES ('agt_builtin_data_prep', ?, ?, ?, ?, NULL, 0.2, 18, ?, ?, NULL, 1, 1, ?, ?)",
+            )
+            .bind(name)
+            .bind(category)
+            .bind(desc)
+            .bind(prompt)
+            .bind(skills_json)
+            .bind(&inherited_mcps)
             .bind(&now)
             .bind(&now)
             .execute(pool)

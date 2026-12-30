@@ -159,17 +159,23 @@ pub fn find_scrcpy_binary() -> Option<PathBuf> {
 }
 
 pub fn find_scrcpy_server_jar() -> Option<(PathBuf, String)> {
+    let scrcpy_bin = find_scrcpy_binary();
+    let derived_from_bin = scrcpy_bin
+        .as_deref()
+        .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())))
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|root| root.join("share").join("scrcpy").join("scrcpy-server")));
     let candidates = [
         std::env::var("WORKBENCH_SCRCPY_SERVER_PATH")
             .ok()
             .map(PathBuf::from),
+        derived_from_bin,
         Some(PathBuf::from("/opt/homebrew/share/scrcpy/scrcpy-server")),
         Some(PathBuf::from("/usr/local/share/scrcpy/scrcpy-server")),
     ];
     let server_path = candidates.into_iter().flatten().find(|p| p.is_file())?;
 
     // 从同版本 scrcpy --version 读取精确服务端版本号（scrcpy Server 要求主版本号严格一致）
-    let version = find_scrcpy_binary()
+    let version = scrcpy_bin
         .and_then(|bin| Command::new(bin).arg("--version").output().ok())
         .filter(|o| o.status.success())
         .and_then(|o| {
@@ -179,7 +185,7 @@ pub fn find_scrcpy_server_jar() -> Option<(PathBuf, String)> {
                 .and_then(|line| line.split_whitespace().nth(1))
                 .map(|v| v.trim().to_string())
         })
-        .unwrap_or_else(|| "5.2".to_string());
+        .unwrap_or_else(|| "3.1".to_string());
 
     Some((server_path, version))
 }
@@ -448,7 +454,12 @@ impl HardwareDiscovery {
         let Some(adb_bin) = find_adb_binary() else {
             return (Vec::new(), Vec::new(), serials);
         };
-        let output = match Command::new(&adb_bin).args(["devices", "-l"]).output() {
+        let mut adb_cmd = Command::new(&adb_bin);
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("ADB_LIBUSB").is_none() {
+            adb_cmd.env("ADB_LIBUSB", "1");
+        }
+        let output = match adb_cmd.args(["devices", "-l"]).output() {
             Ok(out) if out.status.success() => out,
             _ => return (Vec::new(), Vec::new(), serials),
         };
@@ -509,7 +520,11 @@ impl HardwareDiscovery {
                 allow_schedule: policy.allow_schedule,
                 visibility_scope: policy.visibility_scope,
                 privacy_policy: policy.privacy_policy,
-                transport_mode: "usb_adb".to_string(),
+                transport_mode: if serial.contains(':') {
+                    "tcp_adb".to_string()
+                } else {
+                    "usb_adb".to_string()
+                },
                 active_run_id: policy.active_run_id,
             });
             raws.push(RawObservedDevice {
@@ -718,8 +733,20 @@ impl HardwareDiscovery {
                 let edge_ref = format!("usb_pending:{serial}");
                 let attach_session_id = self.session_id_for(&edge_ref);
                 let policy = self.policy_for(&edge_ref);
-                let hint = if is_hdc {
-                    "已检测到 USB 接入的鸿蒙真机，请确认安装并配置 hdc 工具链且在真机端允许 USB 调试授权"
+                let hint = if platform == "ios" {
+                    if resolve_tool_binary("idevice_id", None, &[]).is_none() {
+                        "已检测到 USB 接入的 iOS 真机，但本机尚未安装 libimobiledevice，请点击「一键安装缺失包并自动调试」自动安装"
+                    } else {
+                        "已检测到 USB 接入的 iOS 真机，请在设备屏幕点击「信任此电脑」并确认已开启开发者模式"
+                    }
+                } else if is_hdc {
+                    if find_hdc_binary().is_none() {
+                        "已检测到 USB 接入的鸿蒙真机，但本机尚未安装 HDC 工具链，请点击「一键安装缺失包并自动调试」自动安装至 ~/ai-workbench/tools/hdc/"
+                    } else {
+                        "已检测到 USB 接入的鸿蒙真机，请解锁手机并在真机端允许 USB 调试授权"
+                    }
+                } else if find_adb_binary().is_none() {
+                    "已检测到 USB 接入的 Android 真机，但本机尚未安装 ADB 调试桥，请点击「一键安装缺失包并自动调试」自动安装至 ~/ai-workbench/tools/android-platform-tools/"
                 } else {
                     "已检测到 USB 接入的移动真机但未开放 ADB 调试接口：请在真机「开发者选项」中开启「USB 调试」与「仅充电模式下允许 ADB 调试」"
                 };
@@ -857,11 +884,20 @@ pub fn find_local_chromium_executable() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let mut cache_roots = Vec::new();
+    // 优先检查受控工作区 ~/ai-workbench/tools/playwright-browsers
+    if let Ok(storage) = shared_protocol::WorkbenchStoragePaths::default_home() {
+        cache_roots.push(storage.root_dir().join("tools").join("playwright-browsers"));
+    }
     if let Ok(home) = std::env::var("HOME") {
-        let cache = PathBuf::from(&home)
-            .join("Library")
-            .join("Caches")
-            .join("ms-playwright");
+        cache_roots.push(
+            PathBuf::from(&home)
+                .join("Library")
+                .join("Caches")
+                .join("ms-playwright"),
+        );
+    }
+    for cache in cache_roots {
         if let Ok(entries) = std::fs::read_dir(&cache) {
             let mut dirs: Vec<PathBuf> = entries
                 .filter_map(|e| e.ok().map(|x| x.path()))
@@ -883,6 +919,15 @@ pub fn find_local_chromium_executable() -> Option<PathBuf> {
                     .join("Google Chrome for Testing");
                 if mac_arm.exists() {
                     return Some(mac_arm);
+                }
+                let mac_x64 = dir
+                    .join("chrome-mac")
+                    .join("Chromium.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("Chromium");
+                if mac_x64.exists() {
+                    return Some(mac_x64);
                 }
                 let linux_bin = dir.join("chrome-linux").join("chrome");
                 if linux_bin.exists() {

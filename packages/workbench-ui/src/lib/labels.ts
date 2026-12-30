@@ -9,6 +9,7 @@ export const codingCliNames: Record<CodingCliKind, string> = {
 
 export const agentCategoryLabels: Record<string, string> = {
   prd: "需求拆分",
+  data_prep: "测试数据构造",
   test: "自动化测试",
   device: "设备管理",
   dev: "代码研发",
@@ -23,6 +24,7 @@ export const providerLabels: Record<string, string> = {
   gemini: "Google Gemini",
   ollama: "本地 Ollama",
   openrouter: "OpenRouter",
+  typesafe_jev: "TypeSafe Jev (决策)",
 };
 
 export const modelCapabilityLabels: Record<string, string> = {
@@ -31,6 +33,7 @@ export const modelCapabilityLabels: Record<string, string> = {
   realtime: "实时多模态",
   code: "代码",
   embedding: "向量",
+  decision: "决策",
 };
 
 export function formatExecutionMode(mode: string): {

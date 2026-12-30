@@ -1,9 +1,11 @@
 pub mod adk_runtime;
+pub mod agent_runtime;
 pub mod agents;
 pub mod case_edit;
 pub mod chat;
 pub mod crypto;
 pub mod db;
+pub mod decision;
 pub mod error;
 pub mod feishu_bots;
 pub mod mcp;
@@ -11,6 +13,7 @@ pub mod models;
 pub mod requirements;
 pub mod skills;
 pub mod test_credentials;
+pub mod test_data;
 pub mod test_runs;
 pub mod wasm_assertions;
 
@@ -30,6 +33,7 @@ use crate::case_edit::CaseEditService;
 use crate::chat::AgentChatService;
 use crate::crypto::SecretCipher;
 use crate::db::{open_in_memory_pool, open_sqlite_pool, seed_builtin_defaults};
+use crate::decision::DecisionService;
 use crate::error::{EngineError, EngineResult};
 use crate::feishu_bots::{
     FeishuAgentDispatcher, FeishuBotConnStatusDto, FeishuBotService, FeishuIncomingMessage,
@@ -39,6 +43,7 @@ use crate::models::ModelService;
 use crate::requirements::RequirementService;
 use crate::skills::SkillService;
 use crate::test_credentials::TestCredentialService;
+use crate::test_data::TestDataService;
 use crate::test_runs::TestRunService;
 
 /// 提前安装 rustls ring CryptoProvider，确保 reqwest 与 tokio-tungstenite TLS 握手稳定。
@@ -131,6 +136,7 @@ pub struct LocalEngine {
     pub pool: SqlitePool,
     pub edge: EdgeRuntime,
     pub models: ModelService,
+    pub decision: DecisionService,
     pub skills: SkillService,
     pub mcps: McpService,
     pub agents: AgentService,
@@ -138,6 +144,7 @@ pub struct LocalEngine {
     pub requirements: RequirementService,
     pub case_edit: CaseEditService,
     pub test_credentials: TestCredentialService,
+    pub test_data: TestDataService,
     pub test_runs: TestRunService,
     pub chat: AgentChatService,
     events: broadcast::Sender<EngineEvent>,
@@ -179,6 +186,7 @@ impl LocalEngine {
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         let models = ModelService::new(pool.clone(), cipher.clone());
+        let decision = DecisionService::new(models.clone());
         let skills = SkillService::new(pool.clone(), storage.clone());
         let mcps = McpService::new(pool.clone(), cipher.clone());
         let agents = AgentService::new(pool.clone());
@@ -186,18 +194,37 @@ impl LocalEngine {
         let test_credentials = TestCredentialService::new(pool.clone(), cipher);
         let requirements = RequirementService::new(
             pool.clone(),
+            storage.clone(),
             models.clone(),
+            skills.clone(),
+            mcps.clone(),
             feishu_bots.clone(),
             events.clone(),
         );
         let case_edit = CaseEditService::new(pool.clone(), models.clone(), requirements.clone());
+        let test_data = TestDataService::new(
+            pool.clone(),
+            storage.clone(),
+            edge.clone(),
+            requirements.clone(),
+            models.clone(),
+            skills.clone(),
+            mcps.clone(),
+            test_credentials.clone(),
+            feishu_bots.clone(),
+            events.clone(),
+        );
         let test_runs = TestRunService::new(
             pool.clone(),
             storage.clone(),
             edge.clone(),
             requirements.clone(),
             models.clone(),
+            skills.clone(),
+            mcps.clone(),
             test_credentials.clone(),
+            test_data.clone(),
+            events.clone(),
         );
         let chat = AgentChatService::new(
             pool.clone(),
@@ -207,6 +234,7 @@ impl LocalEngine {
             mcps.clone(),
             models.clone(),
             requirements.clone(),
+            test_data.clone(),
             test_runs.clone(),
             feishu_bots.clone(),
             edge.clone(),
@@ -223,6 +251,7 @@ impl LocalEngine {
             pool,
             edge,
             models,
+            decision,
             skills,
             mcps,
             agents,
@@ -230,6 +259,7 @@ impl LocalEngine {
             requirements,
             case_edit,
             test_credentials,
+            test_data,
             test_runs,
             chat,
             events,

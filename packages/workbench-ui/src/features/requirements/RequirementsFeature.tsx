@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Database,
   Download,
   ExternalLink,
   Eye,
@@ -31,6 +32,8 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wrench,
+  XCircle,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useToast } from "../../components/ToastContext";
@@ -55,6 +58,7 @@ import {
 } from "./CaseDetailDrawers";
 import { CaseEditDrawer } from "./CaseEditDrawer";
 import { CredentialsTab } from "./CredentialsTab";
+import { TestDataPrepTab } from "./TestDataPrepTab";
 
 interface RequirementsFeatureProps {
   requirements: RequirementItem[];
@@ -70,7 +74,7 @@ interface RequirementsFeatureProps {
 }
 
 type TopViewTab = "prds" | "imports" | "cases" | "credentials";
-type DetailTab = "mindmap" | "cases" | "source" | "sync";
+type DetailTab = "mindmap" | "cases" | "data_prep" | "source" | "sync";
 
 const importStateMeta: Record<
   string,
@@ -83,14 +87,68 @@ const importStateMeta: Record<
 };
 
 const importStageLabels: Record<string, string> = {
-  queued: "等待后台执行",
-  reading: "1/4 读取飞书文档/思维笔记",
-  drafting: "2/4 Agent 拆分需求与覆盖溯源",
-  publishing: "3/4 生成飞书白板思维导图",
-  saving: "4/4 保存工作台草稿",
-  done: "已保存工作台草稿",
+  queued: "已入队等待执行",
+  reading: "读取飞书文档 / 思维笔记",
+  mcp_enrich: "调用挂载 MCP 检索业务规则",
+  planning: "语义分段规划与独立查漏",
+  drafting: "初始化拆分 Agent 与能力",
+  generating: "并发分批生成测试用例",
+  saving: "写入新版本、导图与用例",
+  publishing: "发布飞书白板思维导图",
+  done: "拆分完成",
   failed: "执行失败",
 };
+
+const splitPipelineSteps = [
+  { key: "mcp_enrich", label: "MCP 检索" },
+  { key: "planning", label: "分段规划查漏" },
+  { key: "generating", label: "分批生成用例" },
+  { key: "saving", label: "落库保存" },
+  { key: "done", label: "完成" },
+] as const;
+
+function splitStageStepIndex(stage: string): number {
+  switch (stage) {
+    case "queued":
+    case "reading":
+    case "drafting":
+      return 0;
+    case "mcp_enrich":
+      return 1;
+    case "planning":
+      return 2;
+    case "generating":
+      return 3;
+    case "saving":
+    case "publishing":
+      return 4;
+    case "done":
+      return 5;
+    default:
+      return 0;
+  }
+}
+
+function jobSourceMeta(sourceType: string): {
+  label: string;
+  tone: "blue" | "emerald" | "neutral";
+} {
+  if (sourceType === "resplit") return { label: "重新拆分", tone: "blue" };
+  if (sourceType === "feishu_docx" || sourceType === "feishu_mindnote") {
+    return { label: "飞书导入", tone: "emerald" };
+  }
+  return { label: "需求拆分", tone: "neutral" };
+}
+
+function formatElapsedSec(createdAt: string, nowMs: number): string {
+  const start = Date.parse(createdAt);
+  if (!Number.isFinite(start)) return "";
+  const sec = Math.max(0, Math.floor((nowMs - start) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}分${s}秒`;
+}
 
 const syncStateMeta: Record<
   string,
@@ -252,6 +310,7 @@ export function RequirementsFeature({
   const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
   const [collapsedModules, setCollapsedModules] = useState<Record<string, boolean>>({});
   const [coverageOpen, setCoverageOpen] = useState(true);
+  const [splitAuditOpen, setSplitAuditOpen] = useState(false);
 
   // 独立跨端用例库筛选与分页
   const [libScope, setLibScope] = useState<"all" | "standalone">("all");
@@ -276,11 +335,16 @@ export function RequirementsFeature({
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["web"]);
   const [defaultTargetUrl, setDefaultTargetUrl] = useState("");
 
-  // 重新拆分控制条
+  // 重新拆分控制条与异步进度追踪
   const [resplitAgentId, setResplitAgentId] = useState("");
   const [resplitPlatforms, setResplitPlatforms] = useState<string[]>(["web"]);
   const [resplitPublishMindmap, setResplitPublishMindmap] = useState(false);
   const [resplitting, setResplitting] = useState(false);
+  const [recentTrackedJobIds, setRecentTrackedJobIds] = useState<string[]>([]);
+  const [dismissedJobIds, setDismissedJobIds] = useState<string[]>([]);
+  const [clockMs, setClockMs] = useState(() => Date.now());
+  const activeJobIdsRef = useRef<Set<string>>(new Set());
+  const notifiedJobIdsRef = useRef<Set<string>>(new Set());
 
   // 基线确认与飞书多维表格同步面板
   const [baselineOpen, setBaselineOpen] = useState(false);
@@ -310,6 +374,7 @@ export function RequirementsFeature({
   const [batchModal, setBatchModal] = useState<{
     requirementId: string | null;
     cases: TestCaseItem[];
+    initialDataPlanId?: string | null;
   } | null>(null);
 
   useEffect(() => {
@@ -331,6 +396,53 @@ export function RequirementsFeature({
     if (!baselineBotId && feishuBots[0]) setBaselineBotId(feishuBots[0].id);
   }, [feishuBots, selectedBotId, baselineBotId]);
 
+  const syncImportJobs = useCallback(async () => {
+    try {
+      const jobs = await adapter.requirements.listImportJobs();
+      setImportJobs(jobs);
+
+      const newlyActive: string[] = [];
+      let completedAny = false;
+      for (const job of jobs) {
+        if (isImportActive(job)) {
+          if (!activeJobIdsRef.current.has(job.id)) {
+            activeJobIdsRef.current.add(job.id);
+            newlyActive.push(job.id);
+          }
+        } else if (
+          activeJobIdsRef.current.has(job.id) &&
+          !notifiedJobIdsRef.current.has(job.id)
+        ) {
+          activeJobIdsRef.current.delete(job.id);
+          notifiedJobIdsRef.current.add(job.id);
+          completedAny = true;
+          if (job.state === "succeeded") {
+            const msg =
+              job.progress_message ||
+              `需求「${job.source_ref}」${job.source_type === "resplit" ? "重新拆分" : "导入拆分"}完成`;
+            setFeedback({ kind: "ok", text: msg });
+            pushToast("success", msg);
+          } else if (job.state === "failed") {
+            const msg = `需求「${job.source_ref}」拆分失败：${
+              job.error_message ?? job.progress_message ?? "未知错误"
+            }`;
+            setFeedback({ kind: "err", text: msg });
+            pushToast("error", msg);
+          }
+        }
+      }
+
+      if (newlyActive.length > 0) {
+        setRecentTrackedJobIds((prev) => Array.from(new Set([...newlyActive, ...prev])).slice(0, 20));
+      }
+      if (completedAny) {
+        void onRefreshGlobal();
+      }
+    } catch {
+      // ignore non-fatal jobs refresh failure
+    }
+  }, [adapter, onRefreshGlobal, pushToast]);
+
   const loadAuxData = useCallback(async () => {
     try {
       const [jobs, cases, creds, bls, ops] = await Promise.all([
@@ -341,6 +453,13 @@ export function RequirementsFeature({
         adapter.requirements.listSyncOperations(null).catch(() => [] as SyncOperationItem[]),
       ]);
       setImportJobs(jobs);
+      const runningIds = jobs.filter(isImportActive).map((j) => j.id);
+      for (const id of runningIds) {
+        activeJobIdsRef.current.add(id);
+      }
+      if (runningIds.length > 0) {
+        setRecentTrackedJobIds((prev) => Array.from(new Set([...runningIds, ...prev])).slice(0, 20));
+      }
       setAllCases(cases);
       setCredentials(creds);
       setBaselines(bls);
@@ -354,7 +473,31 @@ export function RequirementsFeature({
     void loadAuxData();
   }, [loadAuxData, requirements]);
 
-  // 有排队/运行中的飞书导入任务时每 2 秒自动轮询进度
+  // 实时订阅后端拆分/导入任务进度事件（避免仅依赖轮询）
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    void adapter.events
+      .subscribe((evt) => {
+        if (!alive) return;
+        if (
+          evt.type === "data_changed" &&
+          (evt.domain === "requirement_jobs" || evt.domain === "requirements")
+        ) {
+          void syncImportJobs();
+        }
+      })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [adapter, syncImportJobs]);
+
+  // 有排队/运行中的拆分或导入任务时每 1.5 秒兜底刷新进度，并驱动已耗时计时器
   const activeImportCount = useMemo(
     () => importJobs.filter(isImportActive).length,
     [importJobs],
@@ -362,39 +505,63 @@ export function RequirementsFeature({
 
   useEffect(() => {
     if (activeImportCount === 0) return;
-    let alive = true;
-    const timer = setInterval(() => {
-      void adapter.requirements
-        .listImportJobs()
-        .then((jobs) => {
-          if (!alive) return;
-          const prevActive = importJobs.filter(isImportActive).length;
-          const nowActive = jobs.filter(isImportActive).length;
-          setImportJobs(jobs);
-          if (nowActive < prevActive) {
-            void onRefreshGlobal();
-          }
-        })
-        .catch(() => {});
-    }, 2000);
+    const pollTimer = setInterval(() => {
+      void syncImportJobs();
+    }, 1500);
+    const clockTimer = setInterval(() => {
+      setClockMs(Date.now());
+    }, 1000);
     return () => {
-      alive = false;
-      clearInterval(timer);
+      clearInterval(pollTimer);
+      clearInterval(clockTimer);
     };
-  }, [activeImportCount, adapter, importJobs, onRefreshGlobal]);
+  }, [activeImportCount, syncImportJobs]);
 
   const activeReq = useMemo(
     () => requirements.find((r) => r.id === activeReqId) ?? null,
     [requirements, activeReqId],
   );
 
-  // 同步当前需求的重新拆分默认平台
+  const activeJobByReqId = useMemo(() => {
+    const map = new Map<string, RequirementImportJob>();
+    for (const job of importJobs) {
+      if (job.requirement_id && isImportActive(job) && !map.has(job.requirement_id)) {
+        map.set(job.requirement_id, job);
+      }
+    }
+    return map;
+  }, [importJobs]);
+
+  const activeReqJob = useMemo(() => {
+    if (!activeReq) return null;
+    const running = activeJobByReqId.get(activeReq.id);
+    if (running) return running;
+    const latest = importJobs.find((j) => j.requirement_id === activeReq.id);
+    if (!latest || dismissedJobIds.includes(latest.id)) return null;
+    if (recentTrackedJobIds.includes(latest.id)) return latest;
+    const updatedMs = Date.parse(latest.updated_at);
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs < 5 * 60 * 1000) {
+      return latest;
+    }
+    return null;
+  }, [activeReq, activeJobByReqId, importJobs, dismissedJobIds, recentTrackedJobIds]);
+
+  const isActiveReqResplitting = Boolean(activeReqJob && isImportActive(activeReqJob));
+
+  // 同步当前需求的重新拆分默认平台，并在重新拆分落库后自动清理已失效的勾选 ID
   useEffect(() => {
     if (!activeReq) return;
+    const activeCases = activeReq.cases.filter((c) => !c.archived);
     const uniq = Array.from(
-      new Set(activeReq.cases.filter((c) => !c.archived).map((c) => c.platform).filter(Boolean)),
+      new Set(activeCases.map((c) => c.platform).filter(Boolean)),
     );
     setResplitPlatforms(uniq.length > 0 ? uniq : ["web"]);
+    const validIds = new Set(activeCases.map((c) => c.id));
+    setSelectedCaseIds((prev) => {
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      return activeCases.map((c) => c.id);
+    });
   }, [activeReq]);
 
   const reqTitleById = useMemo(() => {
@@ -611,22 +778,23 @@ export function RequirementsFeature({
     setResplitting(true);
     setFeedback(null);
     try {
-      const updated = await adapter.requirements.resplit({
+      const job = await adapter.requirements.queueResplitJob({
         requirement_id: activeReq.id,
         agent_id: resplitAgentId || null,
         platforms: resplitPlatforms,
         publish_feishu_mindmap: resplitPublishMindmap,
         feishu_bot_id: selectedBotId || null,
       });
-      const msg = `已使用「${updated.split_agent_name ?? "需求拆分 Agent"}」重新拆分（${updated.source_revision}），产出 ${updated.cases.length} 条用例${
-        updated.mindmap_feishu_url ? "，并已发布飞书白板思维导图" : ""
-      }。`;
+      activeJobIdsRef.current.add(job.id);
+      setClockMs(Date.now());
+      setDismissedJobIds((prev) => prev.filter((id) => id !== job.id));
+      setRecentTrackedJobIds((prev) => Array.from(new Set([job.id, ...prev])).slice(0, 20));
+      setImportJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      const msg = `已提交后台重新拆分任务（目标版本 ${job.revision}），下方实时展示分段规划与用例生成进度。`;
       setFeedback({ kind: "ok", text: msg });
-      pushToast("success", msg);
-      setSelectedCaseIds(updated.cases.filter((c) => !c.archived).map((c) => c.id));
-      await refreshEverything();
+      pushToast("info", msg);
     } catch (err) {
-      const msg = formatError(err, "重新拆分需求失败");
+      const msg = formatError(err, "提交重新拆分任务失败");
       setFeedback({ kind: "err", text: msg });
       pushToast("error", msg);
     } finally {
@@ -1257,18 +1425,184 @@ export function RequirementsFeature({
               </label>
               <button
                 type="button"
-                disabled={resplitting}
+                disabled={resplitting || isActiveReqResplitting}
                 onClick={() => void handleResplit()}
                 className="ml-auto inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
-                {resplitting ? (
+                {resplitting || isActiveReqResplitting ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <Sparkles className="w-3.5 h-3.5" />
                 )}
-                {resplitting ? "重新拆分中..." : "执行重新拆分"}
+                {resplitting
+                  ? "提交任务中..."
+                  : isActiveReqResplitting && activeReqJob
+                    ? `后台拆分中 ${activeReqJob.progress_percent}%`
+                    : "执行重新拆分"}
               </button>
             </div>
+
+            {/* 后台重新拆分实时进度面板 */}
+            {activeReqJob && (
+              <div
+                className={`rounded-xl border p-4 space-y-3 transition ${
+                  activeReqJob.state === "failed"
+                    ? "border-rose-200 bg-rose-50/70"
+                    : activeReqJob.state === "succeeded"
+                      ? "border-emerald-200 bg-emerald-50/70"
+                      : "border-blue-200 bg-blue-50/60"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {isImportActive(activeReqJob) ? (
+                      <Loader2 className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                    ) : activeReqJob.state === "succeeded" ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    )}
+                    <span className="font-semibold text-slate-900">
+                      {isImportActive(activeReqJob)
+                        ? `正在后台重新拆分（目标版本 ${activeReqJob.revision}）`
+                        : activeReqJob.state === "succeeded"
+                          ? `后台重新拆分已完成（${activeReqJob.revision}）`
+                          : `后台重新拆分失败（${activeReqJob.revision}）`}
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${badgeClass(
+                        activeReqJob.state === "failed"
+                          ? "rose"
+                          : activeReqJob.state === "succeeded"
+                            ? "emerald"
+                            : "blue",
+                      )}`}
+                    >
+                      {importStageLabels[activeReqJob.stage] ?? activeReqJob.stage}
+                    </span>
+                    {activeReqJob.progress_total > 0 && (
+                      <span className="rounded bg-white/80 border border-slate-200 px-1.5 py-0.5 text-[11px] font-mono text-slate-700">
+                        {activeReqJob.progress_current} / {activeReqJob.progress_total}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2.5 text-xs">
+                    {isImportActive(activeReqJob) && (
+                      <span className="inline-flex items-center gap-1 text-slate-500 font-mono text-[11px]">
+                        <Clock className="w-3 h-3" />
+                        已耗时 {formatElapsedSec(activeReqJob.created_at, clockMs)}
+                      </span>
+                    )}
+                    <span
+                      className={`font-mono font-bold ${
+                        activeReqJob.state === "failed"
+                          ? "text-rose-700"
+                          : activeReqJob.state === "succeeded"
+                            ? "text-emerald-700"
+                            : "text-blue-700"
+                      }`}
+                    >
+                      {activeReqJob.progress_percent}%
+                    </span>
+                    {!isImportActive(activeReqJob) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDismissedJobIds((prev) =>
+                            prev.includes(activeReqJob.id) ? prev : [...prev, activeReqJob.id],
+                          )
+                        }
+                        className="text-[11px] text-slate-500 hover:text-slate-800"
+                      >
+                        收起
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 进度条 */}
+                <div className="w-full h-2 rounded-full bg-white/80 border border-slate-200/70 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      activeReqJob.state === "failed"
+                        ? "bg-rose-500"
+                        : activeReqJob.state === "succeeded"
+                          ? "bg-emerald-500"
+                          : "bg-blue-600"
+                    }`}
+                    style={{
+                      width: `${Math.max(
+                        activeReqJob.progress_percent,
+                        isImportActive(activeReqJob) ? 4 : 0,
+                      )}%`,
+                    }}
+                  />
+                </div>
+
+                {/* 实时细粒度进展说明 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span
+                    className={
+                      activeReqJob.state === "failed"
+                        ? "text-rose-700"
+                        : activeReqJob.state === "succeeded"
+                          ? "text-emerald-800"
+                          : "text-slate-700"
+                    }
+                  >
+                    {activeReqJob.progress_message ||
+                      importStageLabels[activeReqJob.stage] ||
+                      "任务执行中..."}
+                  </span>
+                  {activeReqJob.state === "failed" && (
+                    <button
+                      type="button"
+                      disabled={resplitting}
+                      onClick={() => void handleResplit()}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      重新发起拆分
+                    </button>
+                  )}
+                </div>
+
+                {/* 5 阶段流水线指示器 */}
+                <div className="grid grid-cols-5 gap-1.5 pt-0.5">
+                  {splitPipelineSteps.map((step, idx) => {
+                    const currentIdx = splitStageStepIndex(activeReqJob.stage);
+                    const stepNum = idx + 1;
+                    const done =
+                      activeReqJob.state === "succeeded" || currentIdx > stepNum;
+                    const active =
+                      isImportActive(activeReqJob) &&
+                      (currentIdx === stepNum || (currentIdx === 0 && stepNum === 1));
+                    return (
+                      <div
+                        key={step.key}
+                        className={`rounded-md px-2 py-1 text-[11px] text-center border transition ${
+                          done
+                            ? "border-emerald-200 bg-emerald-100/70 text-emerald-800 font-medium"
+                            : active
+                              ? "border-blue-300 bg-white text-blue-700 font-semibold shadow-2xs"
+                              : "border-slate-200/70 bg-white/50 text-slate-400"
+                        }`}
+                      >
+                        {step.label}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {activeReqJob.error_message &&
+                  activeReqJob.error_message !== activeReqJob.progress_message && (
+                    <div className="rounded-lg border border-rose-200 bg-white/80 px-3 py-2 text-xs text-rose-700 break-all">
+                      错误详情：{activeReqJob.error_message}
+                    </div>
+                  )}
+              </div>
+            )}
 
             {/* 内嵌基线确认 & 飞书多维表格同步表单 */}
             {baselineOpen && (
@@ -1357,13 +1691,14 @@ export function RequirementsFeature({
             )}
           </div>
 
-          {/* 4 个详情子页签 */}
+          {/* 5 个详情子页签（需求导图 -> 用例列表 -> 造测试数据与账本 -> 原文 -> 基线） */}
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
             <div className="px-5 pt-2 border-b border-slate-200 flex flex-wrap items-center gap-2">
               {(
                 [
                   ["mindmap", "思维导图与覆盖溯源", GitBranch],
                   ["cases", `测试用例列表 (${activeReq.cases.length})`, ListChecks],
+                  ["data_prep", "造测试数据与飞书账本", Database],
                   ["source", "需求原文预览", FileText],
                   ["sync", `基线与同步账本 (${activeBaselines.length}/${activeSyncOps.length})`, ShieldCheck],
                 ] as const
@@ -1447,6 +1782,66 @@ export function RequirementsFeature({
                       </button>
                     </div>
                   </div>
+
+                  {/* 阶段一 MCP & SKILL 调用审计面板 */}
+                  {activeReq.split_mcp_audits && activeReq.split_mcp_audits.length > 0 && (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setSplitAuditOpen((v) => !v)}
+                        className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-indigo-950"
+                      >
+                        <div className="flex items-center gap-2">
+                          {splitAuditOpen ? (
+                            <ChevronDown className="w-4 h-4" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4" />
+                          )}
+                          <Wrench className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>
+                            阶段一需求拆解 MCP & SKILL 审计轨迹（共 {activeReq.split_mcp_audits.length} 条记录）
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-normal text-indigo-700">
+                          {splitAuditOpen ? "收起明细" : "展开查看本次拆解真实调用的 MCP 工具与加载的 SKILL"}
+                        </span>
+                      </button>
+                      {splitAuditOpen && (
+                        <div className="border-t border-indigo-100 divide-y divide-indigo-100 max-h-60 overflow-y-auto bg-white/90">
+                          {activeReq.split_mcp_audits.map((aud, idx) => (
+                            <div
+                              key={`${aud.tool_name}-${idx}`}
+                              className="px-4 py-2 text-xs flex items-start gap-2"
+                            >
+                              {aud.ok ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                              ) : (
+                                <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                              )}
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono font-semibold text-slate-800">
+                                    {aud.tool_name}
+                                  </span>
+                                  {aud.server_name && (
+                                    <span className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.2 text-[10px] text-indigo-700">
+                                      MCP: {aud.server_name}
+                                    </span>
+                                  )}
+                                  {aud.duration_ms > 0 && (
+                                    <span className="text-[11px] text-slate-400">
+                                      {aud.duration_ms}ms
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-slate-600 break-all">{aud.summary}</div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* 交互式折叠树 */}
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
@@ -1903,6 +2298,28 @@ export function RequirementsFeature({
                 </div>
               )}
 
+              {/* Sub-tab 2.5: 阶段二 跨系统测试数据构造与飞书账本 */}
+              {detailTab === "data_prep" && (
+                <TestDataPrepTab
+                  requirement={activeReq}
+                  agents={agents}
+                  feishuBots={feishuBots}
+                  credentials={credentials}
+                  onRefreshCredentials={loadAuxData}
+                  onLaunchAutoTestWithPlan={(planId) => {
+                    const targetCases =
+                      selectedCaseIds.length > 0
+                        ? activeReq.cases.filter((c) => selectedCaseIds.includes(c.id))
+                        : activeReq.cases.filter((c) => !c.archived);
+                    setBatchModal({
+                      requirementId: activeReq.id,
+                      cases: targetCases,
+                      initialDataPlanId: planId,
+                    });
+                  }}
+                />
+              )}
+
               {/* Sub-tab 3: 需求原文预览（含 AC 高亮与覆盖行标） */}
               {detailTab === "source" && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
@@ -2125,7 +2542,7 @@ export function RequirementsFeature({
                 ["prds", `需求列表 (${requirements.length})`, FileText],
                 [
                   "imports",
-                  `导入任务 (${importJobs.length})${activeImportCount > 0 ? ` · ${activeImportCount} 进行中` : ""}`,
+                  `拆分与导入任务 (${importJobs.length})${activeImportCount > 0 ? ` · ${activeImportCount} 进行中` : ""}`,
                   Clock,
                 ],
                 ["cases", `跨端自动化用例库 (${allCases.length})`, ListChecks],
@@ -2216,6 +2633,7 @@ export function RequirementsFeature({
                     const platforms = Array.from(new Set(activeCases.map((c) => c.platform)));
                     const moduleCount = req.mindmap?.modules.length ?? 0;
                     const coverageCount = req.mindmap?.source_coverage?.points.length ?? 0;
+                    const cardRunningJob = activeJobByReqId.get(req.id);
                     return (
                       <div
                         key={req.id}
@@ -2223,6 +2641,30 @@ export function RequirementsFeature({
                         className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer hover:border-blue-300 hover:shadow-xs transition flex flex-col justify-between"
                       >
                         <div className="space-y-2">
+                          {cardRunningJob && (
+                            <div className="rounded-lg border border-blue-200 bg-blue-50/80 px-2.5 py-2 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="inline-flex items-center gap-1 font-medium text-blue-800 truncate">
+                                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                                  {importStageLabels[cardRunningJob.stage] ?? cardRunningJob.stage}
+                                </span>
+                                <span className="font-mono font-semibold text-blue-700 shrink-0">
+                                  {cardRunningJob.progress_percent}%
+                                </span>
+                              </div>
+                              <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                                  style={{ width: `${Math.max(cardRunningJob.progress_percent, 4)}%` }}
+                                />
+                              </div>
+                              {cardRunningJob.progress_message && (
+                                <div className="text-[11px] text-blue-700/90 truncate">
+                                  {cardRunningJob.progress_message}
+                                </div>
+                              )}
+                            </div>
+                          )}
                           <div className="flex items-start justify-between gap-2">
                             <div className="space-y-1">
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -2330,23 +2772,25 @@ export function RequirementsFeature({
             </div>
           )}
 
-          {/* Tab 2: 飞书异步导入任务队列 */}
+          {/* Tab 2: 后台拆分与飞书导入任务队列 */}
           {topTab === "imports" && (
             <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
                 <span className="text-sm font-semibold text-slate-900">
-                  飞书文档 / 思维笔记后台导入任务
+                  需求重新拆分与飞书文档异步导入任务
                 </span>
                 <span className="text-xs text-slate-400">
                   {activeImportCount > 0
-                    ? `有 ${activeImportCount} 项进行中（每 2 秒自动刷新）`
+                    ? `有 ${activeImportCount} 项进行中（实时推送 + 1.5 秒自动同步）`
                     : `共 ${importJobs.length} 条记录`}
                 </span>
               </div>
               {importJobs.length === 0 ? (
                 <div className="p-10 text-center text-xs text-slate-400 space-y-2">
                   <Clock className="w-7 h-7 text-slate-300 mx-auto" />
-                  <div>暂无后台导入任务。点击「拆分 / 导入需求」切换到飞书文档模式即可提交异步导入任务。</div>
+                  <div>
+                    暂无后台拆分或导入任务。可在需求详情页点击「执行重新拆分」，或点击「拆分 / 导入需求」提交飞书异步导入任务。
+                  </div>
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100">
@@ -2355,20 +2799,25 @@ export function RequirementsFeature({
                       label: job.state,
                       tone: "neutral" as const,
                     };
+                    const kindMeta = jobSourceMeta(job.source_type);
+                    const active = isImportActive(job);
                     return (
                       <div
                         key={job.id}
                         className="p-4 flex flex-wrap items-center justify-between gap-3"
                       >
-                        <div className="space-y-1 min-w-0 flex-1">
+                        <div className="space-y-1.5 min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
                               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${badgeClass(sm.tone)}`}
                             >
-                              {isImportActive(job) && (
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                              )}
+                              {active && <Loader2 className="w-3 h-3 animate-spin" />}
                               {sm.label}
+                            </span>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${badgeClass(kindMeta.tone)}`}
+                            >
+                              {kindMeta.label}
                             </span>
                             <span className="text-xs font-medium text-slate-800">
                               {importStageLabels[job.stage] ?? job.stage}
@@ -2376,6 +2825,14 @@ export function RequirementsFeature({
                             <span className="text-[11px] font-mono text-slate-400">
                               {job.revision}
                             </span>
+                            <span className="text-[11px] font-mono font-semibold text-blue-700">
+                              {job.progress_percent}%
+                            </span>
+                            {job.progress_total > 0 && (
+                              <span className="text-[11px] font-mono text-slate-500">
+                                ({job.progress_current}/{job.progress_total})
+                              </span>
+                            )}
                             {job.platforms.map((p) => (
                               <span
                                 key={p}
@@ -2385,26 +2842,46 @@ export function RequirementsFeature({
                               </span>
                             ))}
                           </div>
-                          <div className="text-xs font-mono text-slate-600 truncate">
+                          <div className="text-xs font-medium text-slate-700 truncate">
                             {job.source_ref}
                           </div>
-                          {job.error_message && (
+                          {/* 进度条 */}
+                          <div className="w-full max-w-xl h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${
+                                job.state === "failed"
+                                  ? "bg-rose-500"
+                                  : job.state === "succeeded"
+                                    ? "bg-emerald-500"
+                                    : "bg-blue-600"
+                              }`}
+                              style={{
+                                width: `${Math.max(job.progress_percent, active ? 4 : 0)}%`,
+                              }}
+                            />
+                          </div>
+                          {job.progress_message && (
+                            <div className="text-xs text-slate-600">{job.progress_message}</div>
+                          )}
+                          {job.error_message && job.error_message !== job.progress_message && (
                             <div className="text-xs text-rose-600">{job.error_message}</div>
                           )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-[11px] text-slate-400">
-                            {formatDateTime(job.updated_at)}
+                            {active
+                              ? `已耗时 ${formatElapsedSec(job.created_at, clockMs)}`
+                              : formatDateTime(job.updated_at)}
                           </span>
-                          {job.requirement_id && job.state === "succeeded" ? (
+                          {job.requirement_id ? (
                             <button
                               type="button"
                               onClick={() => void handleOpenImportJobResult(job.requirement_id!)}
                               className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                             >
-                              打开需求与用例
+                              {active ? "查看实时进度" : "打开需求与用例"}
                             </button>
-                          ) : job.state === "failed" ? (
+                          ) : job.state === "failed" && job.source_type !== "resplit" ? (
                             <button
                               type="button"
                               onClick={() => {
@@ -2796,20 +3273,20 @@ export function RequirementsFeature({
       {batchModal && (
         <AgentBatchRunModal
           requirementId={batchModal.requirementId}
+          requirementTitle={
+            batchModal.requirementId ? reqTitleById.get(batchModal.requirementId) ?? null : null
+          }
+          initialDataPlanId={batchModal.initialDataPlanId ?? null}
           cases={batchModal.cases}
           agents={agents}
           onClose={() => setBatchModal(null)}
-          onDispatched={(res) => {
+          onBatchStarted={(batch) => {
             pushToast(
-              res.errors.length === 0 ? "success" : "info",
-              `批量测试完成：产出 ${res.runs.length} 份报告${
-                res.errors.length > 0 ? `，${res.errors.length} 项异常` : ""
-              }`,
+              batch.errors.length === 0 ? "success" : "info",
+              `已启动后台批量自动化测试「${batch.name}」（共 ${batch.total_items} 项），可实时查看进度与截图`,
             );
-            if (res.runs[0] && onOpenTestRun) {
-              setBatchModal(null);
-              onOpenTestRun(res.runs[0].run.id);
-            }
+            setBatchModal(null);
+            onOpenTestRun?.("");
           }}
         />
       )}

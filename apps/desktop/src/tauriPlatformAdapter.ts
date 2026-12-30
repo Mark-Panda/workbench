@@ -19,6 +19,7 @@ import type {
   FeishuBotItem,
   FeishuBotProbeResult,
   HostProvisionReport,
+  ImportFeishuAccountsResult,
   ImportSkillArchiveResult,
   LlmModelItem,
   LocalDeviceActionResult,
@@ -31,6 +32,7 @@ import type {
   ModelProbeResult,
   PlatformAdapter,
   ProposalApplyResult,
+  PublishDataPlanFeishuResult,
   RequirementBaselineItem,
   RequirementImportJob,
   RequirementItem,
@@ -38,9 +40,13 @@ import type {
   SkillItem,
   StoragePathsInfo,
   SyncOperationItem,
+  TestBatchSummary,
   TestCaseItem,
   TestCaseRevisionItem,
   TestCredentialItem,
+  TestDataItem,
+  TestDataPlan,
+  TestDataPlanDetail,
   TestRunDetail,
   TestRunSummary,
   WasmAssertionResult,
@@ -198,6 +204,8 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
       splitFeishuDoc: (payload) =>
         invoke<RequirementItem>("requirements_split_feishu_doc", { payload }),
       resplit: (payload) => invoke<RequirementItem>("requirements_resplit", { payload }),
+      queueResplitJob: (payload) =>
+        invoke<RequirementImportJob>("requirements_queue_resplit_job", { payload }),
       publishFeishuMindmap: (requirementId, feishuBotId) =>
         invoke<RequirementItem>("requirements_publish_feishu_mindmap", {
           requirementId,
@@ -262,6 +270,29 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
       delete: (id) => invoke<void>("test_credentials_delete", { id }),
     },
 
+    testData: {
+      listPlans: (requirementId) =>
+        invoke<TestDataPlan[]>("test_data_list_plans", {
+          requirementId: requirementId ?? null,
+        }),
+      getPlan: (planId) => invoke<TestDataPlanDetail>("test_data_get_plan", { planId }),
+      deletePlan: (planId) => invoke<void>("test_data_delete_plan", { planId }),
+      importFeishuAccounts: (payload) =>
+        invoke<ImportFeishuAccountsResult>("test_data_import_feishu_accounts", { payload }),
+      generatePlan: (payload) =>
+        invoke<TestDataPlanDetail>("test_data_generate_plan", { payload }),
+      upsertItem: (planId, payload) =>
+        invoke<TestDataItem>("test_data_upsert_item", { planId, payload }),
+      updateAccounts: (planId, bindings) =>
+        invoke<TestDataPlanDetail>("test_data_update_accounts", { planId, bindings }),
+      deleteItem: (planId, itemId) =>
+        invoke<void>("test_data_delete_item", { planId, itemId }),
+      executePlan: (payload) =>
+        invoke<TestDataPlanDetail>("test_data_execute_plan", { payload }),
+      publishFeishu: (payload) =>
+        invoke<PublishDataPlanFeishuResult>("test_data_publish_feishu", { payload }),
+    },
+
     testRuns: {
       list: (limit) => invoke<TestRunSummary[]>("test_runs_list", { limit: limit ?? 50 }),
       detail: (runId) => invoke<TestRunDetail>("test_runs_detail", { runId }),
@@ -269,6 +300,11 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
       executeDevice: (payload) => invoke<TestRunDetail>("test_runs_execute_device", { payload }),
       executeBatch: (payload) =>
         invoke<BatchExecuteResult>("test_runs_execute_batch", { payload }),
+      startBatch: (payload) => invoke<TestBatchSummary>("test_runs_start_batch", { payload }),
+      listBatches: (limit) =>
+        invoke<TestBatchSummary[]>("test_runs_list_batches", { limit: limit ?? 30 }),
+      getBatch: (batchId) => invoke<TestBatchSummary>("test_runs_get_batch", { batchId }),
+      cancelBatch: (batchId) => invoke<boolean>("test_runs_cancel_batch", { batchId }),
       cancel: (runId) => invoke<boolean>("test_runs_cancel", { runId }),
       diagnoseFailure: (runId) =>
         invoke<DeviceFailureDiagnosis>("test_runs_diagnose_failure", { runId }),

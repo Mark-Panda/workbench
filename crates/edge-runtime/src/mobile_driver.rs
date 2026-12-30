@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -9,7 +12,8 @@ use shared_protocol::{DevicePrivacyHygienePolicy, EdgeToCloudPacket, ViewportCon
 use tracing::{debug, warn};
 
 use crate::discovery::{
-    find_adb_binary, find_hdc_binary, parse_adb_devices_output, parse_hdc_targets_verbose_output,
+    find_adb_binary, find_hdc_binary, find_scrcpy_server_jar, parse_adb_devices_output,
+    parse_hdc_targets_verbose_output,
 };
 use crate::executor::{DeterministicEdgeExecutor, EdgeDeviceExecutor};
 
@@ -25,6 +29,17 @@ pub enum PhysicalTarget {
 struct DeviceRouteMeta {
     platform: Option<String>,
     edge_ref: Option<String>,
+}
+
+/// 每个 Android 设备序列号的轻量串行锁：避免 macOS ADB 37.x (`libadbusbconnection`)
+/// 并发执行 `exec-out screencap -p` / `uiautomator dump` / `input` 引发 USB bulk-in `data overrun` 断连。
+pub fn adb_serial_lock(serial: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(serial.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 /// 真实物理移动设备 + 宿主机 PC 硬件驱动（Android ADB + HarmonyOS HDC + macOS/Windows 宿主机），
@@ -284,18 +299,25 @@ impl HardwareDeviceExecutor {
     }
 
     pub fn query_adb_screen_size(&self, adb_bin: &PathBuf, serial: &str) -> (u32, u32) {
-        if let Ok(cache) = self.screen_sizes.lock() {
-            if let Some(&sz) = cache.get(serial) {
-                return sz;
-            }
-        }
-        // 优先读取 dumpsys window displays 中的 cur=WxH（随横竖屏实时变化），其次回退 wm size
+        let serial_lock = adb_serial_lock(serial);
+        let _guard = serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.query_adb_screen_size_unlocked(adb_bin, serial)
+    }
+
+    fn query_adb_screen_size_unlocked(&self, adb_bin: &PathBuf, serial: &str) -> (u32, u32) {
+        // 每次仅发轻量级 ~60 字节命令读取物理分辨率与当前旋转朝向（避免 300KB dumpsys window displays
+        // 与 scrcpy 并发传输触发 USB bulk-in 过载，且实时适配横竖屏切换）
         let parsed = Command::new(adb_bin)
-            .args(["-s", serial, "shell", "dumpsys", "window", "displays"])
+            .args([
+                "-s",
+                serial,
+                "shell",
+                "wm size; dumpsys input | grep SurfaceOrientation",
+            ])
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .and_then(|o| parse_display_cur_size(&String::from_utf8_lossy(&o.stdout)))
+            .and_then(|o| parse_wm_size_with_orientation(&String::from_utf8_lossy(&o.stdout)))
             .or_else(|| {
                 Command::new(adb_bin)
                     .args(["-s", serial, "shell", "wm", "size"])
@@ -303,6 +325,12 @@ impl HardwareDeviceExecutor {
                     .ok()
                     .filter(|o| o.status.success())
                     .and_then(|o| parse_wm_size(&String::from_utf8_lossy(&o.stdout)))
+            })
+            .or_else(|| {
+                self.screen_sizes
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(serial).copied())
             })
             .unwrap_or((1080, 2400));
         if let Ok(mut cache) = self.screen_sizes.lock() {
@@ -333,7 +361,9 @@ impl HardwareDeviceExecutor {
         serial: &str,
         command: &ViewportControlAction,
     ) -> (bool, String, bool) {
-        let (w, h) = self.query_adb_screen_size(adb_bin, serial);
+        let serial_lock = adb_serial_lock(serial);
+        let _guard = serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = self.query_adb_screen_size_unlocked(adb_bin, serial);
         match command {
             ViewportControlAction::ManualPointer {
                 kind,
@@ -371,7 +401,15 @@ impl HardwareDeviceExecutor {
                             format!("[ADB 真机] 已滑动 ({x1},{y1}) -> ({x2},{y2}) {dur}ms"),
                             false,
                         ),
-                        _ => (false, "[ADB 真机] 滑动执行失败".to_string(), false),
+                        Ok(o) => (
+                            false,
+                            format!(
+                                "[ADB 真机] 滑动执行失败：{}",
+                                format_adb_err(&o.stdout, &o.stderr)
+                            ),
+                            false,
+                        ),
+                        Err(e) => (false, format!("[ADB 真机] 滑动执行失败：{e}"), false),
                     }
                 } else {
                     let res = Command::new(adb_bin)
@@ -391,7 +429,15 @@ impl HardwareDeviceExecutor {
                             format!("[ADB 真机] 已点击真实像素 ({x1}, {y1})"),
                             false,
                         ),
-                        _ => (false, "[ADB 真机] 点击指令执行失败".to_string(), false),
+                        Ok(o) => (
+                            false,
+                            format!(
+                                "[ADB 真机] 点击指令执行失败：{}",
+                                format_adb_err(&o.stdout, &o.stderr)
+                            ),
+                            false,
+                        ),
+                        Err(e) => (false, format!("[ADB 真机] 点击指令执行失败：{e}"), false),
                     }
                 }
             }
@@ -400,43 +446,118 @@ impl HardwareDeviceExecutor {
                 submit,
                 clear_first,
             } => {
-                if *clear_first {
-                    // 单次 adb shell 批量执行：移至末尾 + Ctrl+A 全选 + 24 次退格兜底（兼容鸿蒙/国产输入法忽略 Ctrl+A 的场景），
-                    // 随后留出 150ms 给输入法清空组合态，避免吞首字母或残留旧词。
-                    let _ = Command::new(adb_bin)
-                        .args([
-                            "-s",
-                            serial,
-                            "shell",
-                            "input keyevent 123; input keycombination 113 29 2>/dev/null; input keyevent 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67",
-                        ])
-                        .output();
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+                // 优先通过 scrcpy-server 纯控制通道执行：
+                // 1) clear_first：经控制 socket 发送 MOVE_END + 64×DEL + 16×FWD_DEL（<20ms，彻底解决 Android 10 不支持 keycombination 及 ColorOS/搜狗忽略 Ctrl+A 问题）；
+                // 2) 文本输入：经 SET_CLIPBOARD(paste=true) 直接粘贴任意中英文/大小写混合密码，100% 绕过搜狗/百度/讯飞中文输入法联想拦截，粘贴后立即清空设备剪贴板保护隐私；
+                // 3) 非 submit 时自动检测 mInputShown=true 并安全收起软键盘，避免 ADJUST_PAN 与键盘遮挡后续输入框或登录按钮。
+                let mut used_scrcpy = false;
+                let mut ok = false;
+                let mut err_detail = String::new();
+
+                if let Some((jar_path, server_ver)) = find_scrcpy_server_jar() {
+                    match scrcpy_control_input_text(
+                        adb_bin,
+                        serial,
+                        &jar_path,
+                        &server_ver,
+                        text,
+                        *clear_first,
+                        *submit,
+                    ) {
+                        Ok(()) => {
+                            used_scrcpy = true;
+                            ok = true;
+                        }
+                        Err(err) => {
+                            warn!(
+                                serial = %serial,
+                                error = %err,
+                                "scrcpy control channel input failed; falling back to adb shell input"
+                            );
+                            err_detail = err;
+                        }
+                    }
                 }
-                let escaped = escape_adb_input_text(text);
-                let res = Command::new(adb_bin)
-                    .args(["-s", serial, "shell", "input", "text", &escaped])
-                    .output();
-                if *submit {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = Command::new(adb_bin)
-                        .args(["-s", serial, "shell", "input", "keyevent", "66"])
+
+                if !used_scrcpy {
+                    if *clear_first {
+                        // 兜底方案（无 scrcpy 时）：兼容 Android 10~15，避免依赖 Android 12 才引入的 keycombination
+                        let _ = Command::new(adb_bin)
+                            .args([
+                                "-s",
+                                serial,
+                                "shell",
+                                "input keyevent 123; input keyevent 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67; input keyevent 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67 67",
+                            ])
+                            .output();
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let escaped = escape_adb_input_text(text);
+                    let res = Command::new(adb_bin)
+                        .args(["-s", serial, "shell", "input", "text", &escaped])
                         .output();
+                    if *submit {
+                        std::thread::sleep(Duration::from_millis(120));
+                        let _ = Command::new(adb_bin)
+                            .args(["-s", serial, "shell", "input", "keyevent", "66"])
+                            .output();
+                    }
+                    match res {
+                        Ok(o) if o.status.success() => ok = true,
+                        Ok(o) => err_detail = format_adb_err(&o.stdout, &o.stderr),
+                        Err(e) => err_detail = e.to_string(),
+                    }
                 }
-                match res {
-                    Ok(o) if o.status.success() => (
+
+                let kb_dismissed = if ok && !*submit {
+                    dismiss_adb_soft_keyboard_if_shown(adb_bin, serial)
+                } else {
+                    false
+                };
+
+                if ok {
+                    let mode_tag = if used_scrcpy {
+                        "剪贴板直贴·绕过输入法"
+                    } else {
+                        "ADB 输入"
+                    };
+                    let kb_note = if kb_dismissed { "，已自动收起软键盘" } else { "" };
+                    (
                         true,
                         if *clear_first {
-                            format!("[ADB 真机] 已清空旧词并输入 {} 字符", text.chars().count())
+                            format!(
+                                "[ADB 真机 · {mode_tag}] 已清空旧内容并输入 {} 字符{kb_note}",
+                                text.chars().count()
+                            )
                         } else {
-                            format!("[ADB 真机] 已输入 {} 字符", text.chars().count())
+                            format!(
+                                "[ADB 真机 · {mode_tag}] 已输入 {} 字符{kb_note}",
+                                text.chars().count()
+                            )
                         },
                         false,
-                    ),
-                    _ => (false, "[ADB 真机] 文本输入失败".to_string(), false),
+                    )
+                } else {
+                    (
+                        false,
+                        format!("[ADB 真机] 文本输入失败：{err_detail}"),
+                        false,
+                    )
                 }
             }
             ViewportControlAction::ManualKey { key } => {
+                if key.trim().eq_ignore_ascii_case("hide_keyboard") {
+                    let dismissed = dismiss_adb_soft_keyboard_if_shown(adb_bin, serial);
+                    return (
+                        true,
+                        if dismissed {
+                            "[ADB 真机] 已安全收起当前软键盘".to_string()
+                        } else {
+                            "[ADB 真机] 当前软键盘未展开，无需收起".to_string()
+                        },
+                        false,
+                    );
+                }
                 let code = match key.trim().to_ascii_lowercase().as_str() {
                     "back" => Some("4"),
                     "home" => Some("3"),
@@ -523,12 +644,13 @@ impl HardwareDeviceExecutor {
                         false,
                     );
                 }
-                let res = if let Some(ab) = ability_name
+                let resolved_component = ability_name
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && is_valid_bundle_ident(s))
-                {
-                    let component = format!("{pkg}/{ab}");
+                    .map(|ab| format!("{pkg}/{ab}"))
+                    .or_else(|| resolve_adb_launcher_component(adb_bin, serial, pkg));
+                let res = if let Some(component) = resolved_component {
                     Command::new(adb_bin)
                         .args(["-s", serial, "shell", "am", "start", "-n", &component])
                         .output()
@@ -549,9 +671,33 @@ impl HardwareDeviceExecutor {
                 };
                 match res {
                     Ok(o) if o.status.success() => {
-                        (true, format!("[ADB 真机] 已启动应用 {pkg}"), false)
+                        let out_txt = String::from_utf8_lossy(&o.stdout);
+                        let err_txt = String::from_utf8_lossy(&o.stderr);
+                        if out_txt.contains("No activities found")
+                            || out_txt.contains("Error:")
+                            || err_txt.contains("Error:")
+                        {
+                            (
+                                false,
+                                format!(
+                                    "[ADB 真机] 启动应用 {pkg} 失败：{}",
+                                    format_adb_err(&o.stdout, &o.stderr)
+                                ),
+                                false,
+                            )
+                        } else {
+                            (true, format!("[ADB 真机] 已启动应用 {pkg}"), false)
+                        }
                     }
-                    _ => (false, format!("[ADB 真机] 启动应用 {pkg} 失败"), false),
+                    Ok(o) => (
+                        false,
+                        format!(
+                            "[ADB 真机] 启动应用 {pkg} 失败：{}",
+                            format_adb_err(&o.stdout, &o.stderr)
+                        ),
+                        false,
+                    ),
+                    Err(e) => (false, format!("[ADB 真机] 启动应用 {pkg} 失败：{e}"), false),
                 }
             }
             ViewportControlAction::ResumeAi { .. } => {
@@ -791,7 +937,38 @@ impl EdgeDeviceExecutor for HardwareDeviceExecutor {
             }
             Some(PhysicalTarget::Adb { serial }) => {
                 if let Some(adb_bin) = find_adb_binary() {
-                    return self.execute_adb_control(&adb_bin, &serial, command);
+                    let first = self.execute_adb_control(&adb_bin, &serial, command);
+                    if !first.0 && is_adb_disconnect_error(&first.1) {
+                        warn!(
+                            device_id = %device_id,
+                            serial = %serial,
+                            error = %first.1,
+                            "ADB device disconnected during action; attempting automatic recovery"
+                        );
+                        if let Some(recovered_serial) =
+                            try_recover_adb_connection(&adb_bin, &serial)
+                        {
+                            if recovered_serial != serial {
+                                self.bind_device(
+                                    device_id,
+                                    PhysicalTarget::Adb {
+                                        serial: recovered_serial.clone(),
+                                    },
+                                );
+                            }
+                            let retry =
+                                self.execute_adb_control(&adb_bin, &recovered_serial, command);
+                            if retry.0 {
+                                return (
+                                    true,
+                                    format!("{}（ADB 断连已自动恢复）", retry.1),
+                                    retry.2,
+                                );
+                            }
+                            return retry;
+                        }
+                    }
+                    return first;
                 }
                 self.fallback.execute_control(device_id, command)
             }
@@ -1107,6 +1284,25 @@ pub fn parse_wm_size(raw: &str) -> Option<(u32, u32)> {
     best
 }
 
+/// 解析 `wm size; dumpsys input | grep SurfaceOrientation`（仅 ~60 字节），自动按横竖屏朝向交换宽高。
+pub fn parse_wm_size_with_orientation(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = parse_wm_size(raw)?;
+    let orientation = raw
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("SurfaceOrientation:")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+        .unwrap_or(0);
+    if orientation == 1 || orientation == 3 {
+        Some((h, w))
+    } else {
+        Some((w, h))
+    }
+}
+
 pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -1147,6 +1343,56 @@ fn escape_adb_input_text(raw: &str) -> String {
 
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn format_adb_err(stdout: &[u8], stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr).trim().to_string();
+    let out = String::from_utf8_lossy(stdout).trim().to_string();
+    let raw = if !err.is_empty() { err } else { out };
+    let snippet: String = raw.chars().take(180).collect();
+    if snippet.is_empty() {
+        "未知 ADB 错误".to_string()
+    } else if snippet.contains("INJECT_EVENTS") || snippet.contains("SecurityException") {
+        format!("{snippet}（请在手机开发者选项开启「禁止权限监控」/「USB 调试（安全设置）」）")
+    } else {
+        snippet
+    }
+}
+
+/// 从 `adb shell cmd package resolve-activity --brief <pkg>` 解析 Android 应用主启动组件（如 `com.yangcong345.zhike/.splash.SplashActivity`）。
+fn resolve_adb_launcher_component(
+    adb_bin: &PathBuf,
+    serial: &str,
+    pkg: &str,
+) -> Option<String> {
+    let out = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            pkg,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_adb_resolved_component(&String::from_utf8_lossy(&out.stdout), pkg)
+}
+
+fn parse_adb_resolved_component(raw: &str, pkg: &str) -> Option<String> {
+    for line in raw.lines().rev().map(str::trim) {
+        if let Some((p, act)) = line.split_once('/') {
+            if p == pkg && !act.is_empty() && is_valid_bundle_ident(act) {
+                return Some(line.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn is_valid_bundle_ident(raw: &str) -> bool {
@@ -1230,6 +1476,411 @@ fn resolve_hdc_main_ability(
     None
 }
 
+/// 按设备序列号复用的 `scrcpy-server` 纯控制通道（`video=false audio=false control=true`），
+/// 用于高速清空输入框与剪贴板直贴（绕过国产中文输入法联想拦截），避免重复拉起服务端进程。
+struct ScrcpyControlSession {
+    adb_bin: PathBuf,
+    serial: String,
+    local_port: u16,
+    child: Child,
+    stream: TcpStream,
+    seq: u64,
+}
+
+impl ScrcpyControlSession {
+    fn connect(
+        adb_bin: &PathBuf,
+        serial: &str,
+        jar_path: &PathBuf,
+        server_ver: &str,
+    ) -> Result<Self, String> {
+        let remote_jar = "/data/local/tmp/wb-scrcpy-server.jar";
+        let jar_exists = Command::new(adb_bin)
+            .args(["-s", serial, "shell", &format!("[ -s {remote_jar} ]")])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !jar_exists {
+            let push = Command::new(adb_bin)
+                .args([
+                    "-s",
+                    serial,
+                    "push",
+                    &jar_path.to_string_lossy(),
+                    remote_jar,
+                ])
+                .output()
+                .map_err(|e| format!("adb push scrcpy-server 失败: {e}"))?;
+            if !push.status.success() {
+                return Err(format!(
+                    "adb push scrcpy-server 失败: {}",
+                    format_adb_err(&push.stdout, &push.stderr)
+                ));
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("分配本地控制端口失败: {e}"))?;
+        let local_port = listener
+            .local_addr()
+            .map_err(|e| format!("读取本地端口失败: {e}"))?
+            .port();
+        drop(listener);
+
+        let scid = format!("{:08x}", (ulid::Ulid::generate().0 as u32) & 0x7fff_ffff);
+        let fwd = Command::new(adb_bin)
+            .args([
+                "-s",
+                serial,
+                "forward",
+                &format!("tcp:{local_port}"),
+                &format!("localabstract:scrcpy_{scid}"),
+            ])
+            .output()
+            .map_err(|e| format!("adb forward 失败: {e}"))?;
+        if !fwd.status.success() {
+            return Err(format!(
+                "adb forward 失败: {}",
+                format_adb_err(&fwd.stdout, &fwd.stderr)
+            ));
+        }
+
+        let shell_cmd = format!(
+            "CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server {server_ver} \
+             scid={scid} tunnel_forward=true video=false audio=false control=true cleanup=false"
+        );
+        let mut child = Command::new(adb_bin)
+            .args(["-s", serial, "shell", &shell_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 scrcpy 控制服务失败: {e}"))?;
+
+        let mut connected: Option<TcpStream> = None;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok(Some(exit)) = child.try_wait() {
+                let _ = Command::new(adb_bin)
+                    .args(["-s", serial, "forward", "--remove", &format!("tcp:{local_port}")])
+                    .output();
+                return Err(format!("scrcpy 控制服务提前退出: {exit}"));
+            }
+            if let Ok(mut s) = TcpStream::connect_timeout(
+                &format!("127.0.0.1:{local_port}").parse().unwrap(),
+                Duration::from_millis(600),
+            ) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
+                let _ = s.set_nodelay(true);
+                let mut dummy = [0u8; 1];
+                if s.read_exact(&mut dummy).is_ok() {
+                    connected = Some(s);
+                    break;
+                }
+            }
+        }
+
+        let Some(stream) = connected else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = Command::new(adb_bin)
+                .args(["-s", serial, "forward", "--remove", &format!("tcp:{local_port}")])
+                .output();
+            return Err("连接 scrcpy 控制 socket 超时".to_string());
+        };
+
+        Ok(Self {
+            adb_bin: adb_bin.clone(),
+            serial: serial.to_string(),
+            local_port,
+            child,
+            stream,
+            seq: 1,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn send_key(&mut self, keycode: u32, metastate: u32) -> Result<(), String> {
+        let down = encode_scrcpy_inject_keycode(0, keycode, 0, metastate);
+        let up = encode_scrcpy_inject_keycode(1, keycode, 0, metastate);
+        self.stream
+            .write_all(&down)
+            .and_then(|_| self.stream.write_all(&up))
+            .map_err(|e| format!("写入 scrcpy 按键事件失败: {e}"))
+    }
+
+    fn clear_focused_field(&mut self) -> Result<(), String> {
+        // 先跳至末尾并连发 36 次 DEL + 8 次 FORWARD_DEL，随后等待 450ms 让 Android InputDispatcher
+        // 完整排空所有删除事件，防止后续 SET_CLIPBOARD(paste=true) 刚贴入就被队列里残留的 DEL 删掉。
+        self.send_key(123, 0)?; // KEYCODE_MOVE_END
+        for _ in 0..36 {
+            self.send_key(67, 0)?; // KEYCODE_DEL
+        }
+        for _ in 0..8 {
+            self.send_key(112, 0)?; // KEYCODE_FORWARD_DEL
+        }
+        let _ = self.stream.flush();
+        std::thread::sleep(Duration::from_millis(450));
+        Ok(())
+    }
+
+    fn paste_text_and_wipe_clipboard(&mut self, text: &str) -> Result<(), String> {
+        self.seq = self.seq.wrapping_add(1);
+        let pkt = encode_scrcpy_set_clipboard(self.seq, true, text);
+        self.stream
+            .write_all(&pkt)
+            .and_then(|_| self.stream.flush())
+            .map_err(|e| format!("写入 scrcpy 剪贴板粘贴指令失败: {e}"))?;
+        // 留足 350ms 让目标 EditText 完整消费 KEYCODE_PASTE 后再清空剪贴板
+        std::thread::sleep(Duration::from_millis(350));
+
+        // 隐私保护：粘贴后立即清空设备剪贴板，避免密码残留
+        self.seq = self.seq.wrapping_add(1);
+        let wipe = encode_scrcpy_set_clipboard(self.seq, false, "");
+        let _ = self.stream.write_all(&wipe);
+        let _ = self.stream.flush();
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(())
+    }
+}
+
+impl Drop for ScrcpyControlSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = Command::new(&self.adb_bin)
+            .args([
+                "-s",
+                &self.serial,
+                "forward",
+                "--remove",
+                &format!("tcp:{}", self.local_port),
+            ])
+            .output();
+    }
+}
+
+fn scrcpy_control_sessions() -> &'static Mutex<HashMap<String, ScrcpyControlSession>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, ScrcpyControlSession>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 主动释放指定 Android 设备的 `scrcpy-server` 纯控制通道（测试结束或 ADB 断连恢复前调用，防止僵尸进程占满 USB 通道）。
+pub fn release_scrcpy_control_session(serial: &str) {
+    if let Ok(mut pool) = scrcpy_control_sessions().lock() {
+        pool.remove(serial);
+    }
+}
+
+/// 判断 ADB/HDC 报错文本是否属于底层硬件连接中断/设备离线类故障。
+pub fn is_adb_disconnect_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("device '") && lower.contains("not found"))
+        || lower.contains("device offline")
+        || lower.contains("no devices/emulators found")
+        || lower.contains("device closed")
+        || lower.contains("protocol fault")
+        || lower.contains("cannot connect to")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset by peer")
+        || lower.contains("connect target failed")
+}
+
+/// 尝试自动恢复断开的 ADB 连接：
+/// 1) 立即清理旧 `scrcpy` 控制会话；
+/// 2) TCP 设备执行 `adb connect`，USB 设备执行 `adb reconnect offline`；
+/// 3) 最多等待 1.5s 检查原序列号是否恢复；若 USB 掉线但同物理机（`ro.serialno` 匹配）的 Wi-Fi ADB 在线，无缝切换至 Wi-Fi 通道。
+pub fn try_recover_adb_connection(adb_bin: &std::path::Path, serial: &str) -> Option<String> {
+    release_scrcpy_control_session(serial);
+
+    if serial.contains(':') {
+        let _ = Command::new(adb_bin).args(["connect", serial]).output();
+    } else {
+        let _ = Command::new(adb_bin).args(["reconnect", "offline"]).output();
+    }
+
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let Ok(out) = Command::new(adb_bin).args(["devices", "-l"]).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
+        if parsed
+            .iter()
+            .any(|(s, st, _)| s == serial && st == "device")
+        {
+            return Some(serial.to_string());
+        }
+        // USB 线短暂断连时，检查同一部物理机是否已开启 Wi-Fi TCP ADB（通过 ro.serialno 严格比对防串机）
+        if !serial.contains(':') {
+            for (cand, st, _) in &parsed {
+                if st == "device" && cand.contains(':') {
+                    if let Ok(prop) = Command::new(adb_bin)
+                        .args(["-s", cand, "shell", "getprop", "ro.serialno"])
+                        .output()
+                    {
+                        if prop.status.success()
+                            && String::from_utf8_lossy(&prop.stdout).trim() == serial
+                        {
+                            warn!(
+                                old_usb_serial = %serial,
+                                wifi_serial = %cand,
+                                "USB ADB dropped; seamlessly failing over to Wi-Fi ADB of the same physical device"
+                            );
+                            return Some(cand.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scrcpy_control_input_text(
+    adb_bin: &PathBuf,
+    serial: &str,
+    jar_path: &PathBuf,
+    server_ver: &str,
+    text: &str,
+    clear_first: bool,
+    submit: bool,
+) -> Result<(), String> {
+    let mut pool = scrcpy_control_sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        let need_new = match pool.get_mut(serial) {
+            Some(sess) => !sess.is_alive(),
+            None => true,
+        };
+        if need_new {
+            pool.remove(serial);
+            let fresh = ScrcpyControlSession::connect(adb_bin, serial, jar_path, server_ver)?;
+            pool.insert(serial.to_string(), fresh);
+        }
+        let sess = pool.get_mut(serial).expect("session just inserted");
+        let run_res = (|| -> Result<(), String> {
+            if clear_first {
+                sess.clear_focused_field()?;
+            }
+            if !text.is_empty() {
+                sess.paste_text_and_wipe_clipboard(text)?;
+            }
+            if submit {
+                std::thread::sleep(Duration::from_millis(100));
+                sess.send_key(66, 0)?; // KEYCODE_ENTER
+                let _ = sess.stream.flush();
+            }
+            Ok(())
+        })();
+        match run_res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                pool.remove(serial);
+                if attempt == 1 {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err("scrcpy 控制通道重试后仍失败".to_string())
+}
+
+/// 编码 scrcpy `SC_CONTROL_MSG_TYPE_INJECT_KEYCODE` (type=0) 控制帧。
+pub fn encode_scrcpy_inject_keycode(
+    action: u8,
+    keycode: u32,
+    repeat: u32,
+    metastate: u32,
+) -> [u8; 14] {
+    let mut buf = [0u8; 14];
+    buf[0] = 0u8; // SC_CONTROL_MSG_TYPE_INJECT_KEYCODE
+    buf[1] = action;
+    buf[2..6].copy_from_slice(&keycode.to_be_bytes());
+    buf[6..10].copy_from_slice(&repeat.to_be_bytes());
+    buf[10..14].copy_from_slice(&metastate.to_be_bytes());
+    buf
+}
+
+/// 编码 scrcpy v2.1+ / v3+ / v5+ `SC_CONTROL_MSG_TYPE_SET_CLIPBOARD` (type=9) 控制帧。
+pub fn encode_scrcpy_set_clipboard(sequence: u64, paste: bool, text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut buf = Vec::with_capacity(14 + bytes.len());
+    buf.push(9u8); // SC_CONTROL_MSG_TYPE_SET_CLIPBOARD
+    buf.extend_from_slice(&sequence.to_be_bytes());
+    buf.push(if paste { 1u8 } else { 0u8 });
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+    buf
+}
+
+/// 解析 `dumpsys input_method` + `dumpsys SurfaceFlinger --list`（或 `dumpsys window`）输出，
+/// 判断是否展开了常规软键盘或国产厂商安全密码键盘（如 OPPO `OppoSecurityInputMethod` / MIUI / Vivo / 华为安全键盘）。
+/// 注意：SurfaceFlinger 中带十六进制 WindowState 前缀的行（如 `216e193 OppoSecurityInputMethod#0`）
+/// 在键盘收起后仍会常驻，只有无十六进制前缀的活跃 BufferLayer（如 `OppoSecurityInputMethod#0`）才表示键盘真实展开。
+pub fn parse_m_input_shown(raw: &str) -> bool {
+    if raw.contains("mInputShown=true") {
+        return true;
+    }
+    const OEM_SECURITY_KB_PATTERNS: &[&str] = &[
+        "SecurityInputMethod",
+        "SecurityKeyboard",
+        "SafeKeyboard",
+        "SecureKeyboard",
+        "SecInputMethod",
+        "ColorSecurityPopup",
+    ];
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let has_leading_hex_container = trimmed.split_once(' ').is_some_and(|(first, _)| {
+            (6..=10).contains(&first.len()) && first.chars().all(|c| c.is_ascii_hexdigit())
+        });
+        let is_active_sf_layer =
+            trimmed.contains('#') && !has_leading_hex_container && !trimmed.contains('=');
+        let is_surface_line = trimmed.contains("mSurface=Surface(") || is_active_sf_layer;
+        is_surface_line && OEM_SECURITY_KB_PATTERNS.iter().any(|kw| trimmed.contains(kw))
+    })
+}
+
+/// 仅当 Android 常规软键盘（`mInputShown=true`）或厂商安全键盘（如 `OppoSecurityInputMethod` 活跃 Surface）
+/// 确实处于展开状态时发送 `KEYCODE_BACK` 收起键盘，既可消除 `FLAG_SECURE` 与横屏 `ADJUST_PAN` 遮挡，又绝不误触发页面返回。
+/// 使用轻量 `dumpsys SurfaceFlinger --list`（~1.5KB）替代数百 KB 的 `dumpsys window windows`，避免 macOS ADB 37.x USB 过载。
+fn dismiss_adb_soft_keyboard_if_shown(adb_bin: &PathBuf, serial: &str) -> bool {
+    let shown = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "dumpsys input_method | grep mInputShown; dumpsys SurfaceFlinger --list | grep -iE '(SecurityInputMethod|SecurityKeyboard|SafeKeyboard|SecureKeyboard|SecInputMethod|ColorSecurityPopup)' || true",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_m_input_shown(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false);
+    if !shown {
+        return false;
+    }
+    let _ = Command::new(adb_bin)
+        .args(["-s", serial, "shell", "input", "keyevent", "4"])
+        .output();
+    std::thread::sleep(Duration::from_millis(360));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,5 +1901,52 @@ mod tests {
 
         let hdc_bat = "capacity: 73 \ntemperature: 320 \n";
         assert_eq!(parse_hdc_battery_info(hdc_bat), (Some(32.0), Some(73)));
+
+        let resolved = "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\ncom.yangcong345.zhike/.splash.SplashActivity\n";
+        assert_eq!(
+            parse_adb_resolved_component(resolved, "com.yangcong345.zhike").as_deref(),
+            Some("com.yangcong345.zhike/.splash.SplashActivity")
+        );
+
+        let wm_land = "Physical size: 1080x2340\n      SurfaceOrientation: 1\n";
+        assert_eq!(parse_wm_size_with_orientation(wm_land), Some((2340, 1080)));
+        let wm_port = "Physical size: 1080x2340\n      SurfaceOrientation: 0\n";
+        assert_eq!(parse_wm_size_with_orientation(wm_port), Some((1080, 2340)));
+
+        let kc = encode_scrcpy_inject_keycode(0, 67, 0, 0);
+        assert_eq!(kc.len(), 14);
+        assert_eq!(kc[0], 0);
+        assert_eq!(kc[1], 0);
+        assert_eq!(u32::from_be_bytes([kc[2], kc[3], kc[4], kc[5]]), 67);
+
+        let clip = encode_scrcpy_set_clipboard(42, true, "MixCase987测试");
+        assert_eq!(clip[0], 9);
+        assert_eq!(u64::from_be_bytes(clip[1..9].try_into().unwrap()), 42);
+        assert_eq!(clip[9], 1);
+        assert_eq!(
+            u32::from_be_bytes(clip[10..14].try_into().unwrap()) as usize,
+            "MixCase987测试".len()
+        );
+        assert_eq!(&clip[14..], "MixCase987测试".as_bytes());
+
+        assert!(parse_m_input_shown("  mShowRequested=true mInputShown=true\n"));
+        assert!(parse_m_input_shown(
+            "  mInputShown=false\n  mSurface=Surface(name=OppoSecurityInputMethod)/@0x37dbf5\n"
+        ));
+        assert!(parse_m_input_shown(
+            "  mInputShown=false\nOppoSecurityInputMethod#0\n"
+        ));
+        assert!(!parse_m_input_shown(
+            "  mInputShown=false\n216e193 OppoSecurityInputMethod#0\n82cf4a0 ColorSecurityPopupWindow#0\n"
+        ));
+        assert!(!parse_m_input_shown(
+            "  mInputShown=false\n  mCurMethodId=com.coloros.SecurityInputMethod/.Service\n"
+        ));
+        assert!(!parse_m_input_shown("  mShowRequested=false mInputShown=false\n"));
+
+        assert!(is_adb_disconnect_error("adb: device '2c34fa2' not found"));
+        assert!(is_adb_disconnect_error("error: device offline"));
+        assert!(is_adb_disconnect_error("protocol fault (couldn't read status)"));
+        assert!(!is_adb_disconnect_error("click succeeded"));
     }
 }

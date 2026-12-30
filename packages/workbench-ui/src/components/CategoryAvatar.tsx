@@ -1,5 +1,6 @@
 import {
   FileText,
+  Database,
   FlaskConical,
   Smartphone,
   Code2,
@@ -16,6 +17,12 @@ const CATEGORY_STYLES: Record<
     text: "text-violet-600",
     ring: "border-violet-200",
     Icon: FileText,
+  },
+  data_prep: {
+    bg: "bg-cyan-50",
+    text: "text-cyan-700",
+    ring: "border-cyan-200",
+    Icon: Database,
   },
   test: {
     bg: "bg-emerald-50",

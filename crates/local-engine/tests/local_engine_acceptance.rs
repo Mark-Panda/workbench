@@ -364,6 +364,7 @@ async fn executes_real_playwright_web_test_and_captures_local_screenshot() {
             target_url: Some(target_url),
             assertion: Some("visible_text:Hello Local Desktop".to_string()),
             agent_id: Some("agt_builtin_test".to_string()),
+            data_plan_id: None,
         })
         .await
         .unwrap();
@@ -794,7 +795,9 @@ async fn splits_multi_platform_requirements_and_supports_report_export_and_diagn
                 test_case_id: None,
                 goal: "采集宿主机当前桌面画面验证 Skydive 链路".to_string(),
                 target_url: None,
+                target_app_bundle: None,
                 agent_id: None,
+                data_plan_id: None,
                 mode: "realtime_stream".to_string(),
                 max_steps: 2,
                 stream_fps: 2,
@@ -1007,7 +1010,9 @@ async fn manages_case_revisions_optimistic_locking_archive_and_preflight() {
                 test_case_id: Some(tc.id.clone()),
                 goal: String::new(),
                 target_url: None,
+                target_app_bundle: None,
                 agent_id: None,
+                data_plan_id: None,
                 mode: "turn_based".to_string(),
                 max_steps: 1,
                 stream_fps: 2,
@@ -1338,4 +1343,658 @@ async fn approves_and_withdraws_requirement_baseline_and_queues_import_job() {
     let jobs = engine.requirements.list_import_jobs().await.unwrap();
     assert_eq!(jobs.len(), 1);
     assert!(matches!(jobs[0].state.as_str(), "failed" | "running" | "queued"));
+}
+
+#[tokio::test]
+async fn runs_non_blocking_parallel_batch_tracks_progress_and_failed_case_ids() {
+    use local_engine::requirements::{TestStepSpec, UpsertTestCaseRequest};
+    use local_engine::test_runs::{format_case_execution_brief, ExecuteBatchTestRequest};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let engine = setup_test_engine().await;
+
+    // 启动本地 HTTP 服务承接 2 条 Web 用例（1 通过 + 1 断言失败）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(15), listener.accept()).await
+            else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = "<!doctype html><html><head><title>Async Batch OK</title></head><body><h1>Batch Pass Target</h1></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let devices = engine.edge.list_local_devices();
+    let host_dev = devices
+        .iter()
+        .find(|d| d.platform.starts_with("desktop_"))
+        .expect("expected host desktop device");
+
+    let web_pass = engine
+        .requirements
+        .create_test_case(UpsertTestCaseRequest {
+            requirement_id: None,
+            acceptance_id: "AC-B1".to_string(),
+            module_path: "MODULE-1/首页加载".to_string(),
+            title: "Web 正常加载校验".to_string(),
+            platform: "web".to_string(),
+            priority: "P0".to_string(),
+            preconditions: "服务已启动".to_string(),
+            target_url: format!("http://{addr}/"),
+            steps: vec![TestStepSpec {
+                action: "访问测试页".to_string(),
+                expected: "展示 Batch Pass Target".to_string(),
+            }],
+            assertion_spec: "visible_text:Batch Pass Target".to_string(),
+            review_status: "approved".to_string(),
+            expected_revision: None,
+            change_reason: None,
+        })
+        .await
+        .unwrap();
+
+    let web_fail = engine
+        .requirements
+        .create_test_case(UpsertTestCaseRequest {
+            requirement_id: None,
+            acceptance_id: "AC-B2".to_string(),
+            module_path: "MODULE-1/异常断言".to_string(),
+            title: "Web 预期失败校验".to_string(),
+            platform: "web".to_string(),
+            priority: "P1".to_string(),
+            preconditions: "已登录学生账号 {{CRED:demo:username}}".to_string(),
+            target_url: format!("http://{addr}/"),
+            steps: vec![TestStepSpec {
+                action: "校验不存在文案".to_string(),
+                expected: "用于验证失败记录捕获".to_string(),
+            }],
+            assertion_spec: "visible_text:TEXT_DEFINITELY_MISSING_XYZ".to_string(),
+            review_status: "approved".to_string(),
+            expected_revision: None,
+            change_reason: None,
+        })
+        .await
+        .unwrap();
+
+    // 验证结构化用例上下文保留了前置条件、模块路径、编号与分步预期
+    let brief = format_case_execution_brief(&web_fail);
+    assert!(brief.contains("[AC-B2]"));
+    assert!(brief.contains("MODULE-1/异常断言"));
+    assert!(brief.contains("{{CRED:demo:username}}"));
+    assert!(brief.contains("用于验证失败记录捕获"));
+
+    let desk_case = engine
+        .requirements
+        .create_test_case(UpsertTestCaseRequest {
+            requirement_id: None,
+            acceptance_id: "AC-B3".to_string(),
+            module_path: "MODULE-2/桌面采集".to_string(),
+            title: "宿主机桌面画面采集".to_string(),
+            platform: host_dev.platform.clone(),
+            priority: "P0".to_string(),
+            preconditions: "宿主机屏幕已就绪".to_string(),
+            target_url: String::new(),
+            steps: vec![],
+            assertion_spec: "画面正常采集".to_string(),
+            review_status: "approved".to_string(),
+            expected_revision: None,
+            change_reason: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. 启动非阻塞跨平台并行批次（Web 通道 + Desktop 通道并行）
+    let started = engine
+        .test_runs
+        .start_batch_tests(ExecuteBatchTestRequest {
+            name: Some("跨端异步批次验收".to_string()),
+            requirement_id: None,
+            test_case_ids: vec![
+                web_pass.id.clone(),
+                web_fail.id.clone(),
+                desk_case.id.clone(),
+            ],
+            platforms: vec!["web".to_string(), host_dev.platform.clone()],
+            device_refs: vec![host_dev.edge_ref.clone()],
+            mode: "realtime_stream".to_string(),
+            agent_id: None,
+            data_plan_id: None,
+            goal: String::new(),
+            target_url: None,
+            target_app_bundle: None,
+            stop_on_failure: false,
+            max_steps: 2,
+            stream_fps: 2,
+            dhash_threshold: 4,
+            hybrid_ui_tree: Some(false),
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.total_items, 3);
+
+    // 轮询直至后台批次结束（最多 20 秒）
+    let mut final_batch = started.clone();
+    for _ in 0..80 {
+        final_batch = engine.test_runs.get_batch(&started.id).await.unwrap();
+        if final_batch.status != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    server.abort();
+
+    assert_eq!(final_batch.status, "partial");
+    assert_eq!(final_batch.completed_items, 3);
+    assert_eq!(final_batch.passed_items, 2);
+    assert_eq!(final_batch.failed_items, 1);
+    assert_eq!(final_batch.failed_case_ids, vec![web_fail.id.clone()]);
+    assert_eq!(final_batch.run_ids.len(), 3);
+
+    // 每条 run 都必须绑定了 batch_id
+    for rid in &final_batch.run_ids {
+        let d = engine.test_runs.get_run_detail(rid).await.unwrap();
+        assert_eq!(d.run.batch_id.as_deref(), Some(final_batch.id.as_str()));
+    }
+
+    // 2. 验证 stop_on_failure 快停模式（2 条无 URL 的 Web 用例 -> 第 1 条失败后第 2 条被跳过）
+    let bad1 = engine
+        .requirements
+        .create_test_case(UpsertTestCaseRequest {
+            requirement_id: None,
+            acceptance_id: "AC-S1".to_string(),
+            module_path: "快停测试".to_string(),
+            title: "无地址用例 1".to_string(),
+            platform: "web".to_string(),
+            priority: "P0".to_string(),
+            preconditions: String::new(),
+            target_url: String::new(),
+            steps: vec![],
+            assertion_spec: "status_ok".to_string(),
+            review_status: "approved".to_string(),
+            expected_revision: None,
+            change_reason: None,
+        })
+        .await
+        .unwrap();
+    let bad2 = engine
+        .requirements
+        .create_test_case(UpsertTestCaseRequest {
+            requirement_id: None,
+            acceptance_id: "AC-S2".to_string(),
+            module_path: "快停测试".to_string(),
+            title: "无地址用例 2".to_string(),
+            platform: "web".to_string(),
+            priority: "P0".to_string(),
+            preconditions: String::new(),
+            target_url: String::new(),
+            steps: vec![],
+            assertion_spec: "status_ok".to_string(),
+            review_status: "approved".to_string(),
+            expected_revision: None,
+            change_reason: None,
+        })
+        .await
+        .unwrap();
+    let stop_batch = engine
+        .test_runs
+        .start_batch_tests(ExecuteBatchTestRequest {
+            name: Some("快停模式验收".to_string()),
+            requirement_id: None,
+            test_case_ids: vec![bad1.id.clone(), bad2.id.clone()],
+            platforms: vec!["web".to_string()],
+            device_refs: vec![],
+            mode: "turn_based".to_string(),
+            agent_id: None,
+            data_plan_id: None,
+            goal: String::new(),
+            target_url: None,
+            target_app_bundle: None,
+            stop_on_failure: true,
+            max_steps: 2,
+            stream_fps: 2,
+            dhash_threshold: 4,
+            hybrid_ui_tree: None,
+        })
+        .await
+        .unwrap();
+    let mut stop_final = stop_batch.clone();
+    for _ in 0..40 {
+        stop_final = engine.test_runs.get_batch(&stop_batch.id).await.unwrap();
+        if stop_final.status != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert_eq!(stop_final.status, "failed");
+    assert_eq!(stop_final.completed_items, 2);
+    assert_eq!(stop_final.failed_items, 1);
+    assert_eq!(stop_final.skipped_items, 1);
+    assert_eq!(stop_final.failed_case_ids, vec![bad1.id]);
+}
+
+#[tokio::test]
+async fn data_prep_builtin_agent_dynamic_mcp_binding_and_stage3_context_stay_secret_safe() {
+    use local_engine::agent_runtime::resolve_agent_capabilities;
+    use local_engine::mcp::UpsertMcpServerRequest;
+    use local_engine::requirements::SplitRequirementRequest;
+    use local_engine::skills::UpsertSkillRequest;
+    use local_engine::test_credentials::CreateTestCredentialRequest;
+    use local_engine::test_data::{
+        GenerateTestDataPlanRequest, TestAccountBindingDto, UpsertTestDataItemRequest,
+    };
+
+    let engine = setup_test_engine().await;
+
+    // 1. 内置 data_prep Agent 与 SKILL 自动种子化，且遵守每类别单生效规则
+    let agents = engine.agents.list_agents().await.unwrap();
+    let data_agent = agents
+        .iter()
+        .find(|a| a.id == "agt_builtin_data_prep")
+        .expect("expected builtin data_prep agent");
+    assert_eq!(data_agent.category, "data_prep");
+    assert!(data_agent.enabled);
+    assert!(data_agent
+        .bound_skill_ids
+        .contains(&"skl_builtin_data_prep".to_string()));
+
+    // 2. 新建自定义 MCP 与声明 required_mcps 的自定义 SKILL，验证动态挂载自动合并
+    let custom_mcp = engine
+        .mcps
+        .create_server(UpsertMcpServerRequest {
+            name: "teaching_prep_mcp".to_string(),
+            transport: "streamable_http".to_string(),
+            endpoint_url: "https://mock.local/mcp".to_string(),
+            credential: None,
+            tool_policies: std::collections::BTreeMap::new(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mcp_servers SET discovered_tools = ? WHERE id = ?")
+        .bind(r#"[{"name":"create_lesson","description":"创建备授课课时","input_schema":{"type":"object"}}]"#)
+        .bind(&custom_mcp.id)
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+
+    let extra_skill = engine
+        .skills
+        .create_skill(UpsertSkillRequest {
+            name: "备授课造数规范".to_string(),
+            category: "data_prep".to_string(),
+            description: "声明依赖 teaching_prep_mcp".to_string(),
+            content_md: "# 备授课造数\n- 先建课时后建练习".to_string(),
+            required_mcps: vec!["teaching_prep_mcp".to_string()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    engine
+        .agents
+        .update_agent(
+            &data_agent.id,
+            UpsertAgentRequest {
+                name: data_agent.name.clone(),
+                category: data_agent.category.clone(),
+                description: data_agent.description.clone(),
+                system_prompt: data_agent.system_prompt.clone(),
+                model_id: data_agent.model_id.clone(),
+                temperature: data_agent.temperature,
+                max_steps: data_agent.max_steps,
+                bound_skill_ids: vec!["skl_builtin_data_prep".to_string(), extra_skill.id.clone()],
+                bound_mcp_ids: vec![], // 故意留空，验证通过 Skill required_mcps 动态拉起
+                feishu_bot_id: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let caps = resolve_agent_capabilities(
+        &engine.pool,
+        &engine.skills,
+        &engine.mcps,
+        None,
+        "data_prep",
+        false,
+    )
+    .await;
+    assert_eq!(caps.skills.len(), 2);
+    assert_eq!(caps.mcps.len(), 1);
+    assert_eq!(caps.mcp_tools.len(), 1);
+    assert!(caps.mcp_tools[0].exposed_name.contains("create_lesson"));
+    let instr = caps.build_instruction_block("阶段二测试数据构造");
+    assert!(instr.contains("备授课造数规范"));
+    assert!(instr.contains("create_lesson"));
+
+    // 3. 创建测试需求 + 加密测试凭据，生成跨系统造数计划并补充实造结果
+    let secret_pwd = "TopSecret_DataPrep_98765!";
+    let cred = engine
+        .test_credentials
+        .create_credential(CreateTestCredentialRequest {
+            label: "测试环境 · 测试学生2".to_string(),
+            target_scope: "测试班级1-86210".to_string(),
+            username: "18720261102".to_string(),
+            password: secret_pwd.to_string(),
+            notes: "测试学生".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let req = engine
+        .requirements
+        .split_and_save_requirement(
+            SplitRequirementRequest {
+                title: "成长页跨系统造数联调需求".to_string(),
+                content_md: "# 1. 学习概览\nAC-01 需展示备授课布置的课时与练习完成数与正确率。".to_string(),
+                source_type: "manual".to_string(),
+                source_uri: None,
+                default_platform: "android".to_string(),
+                platforms: vec!["android".to_string()],
+                default_target_url: String::new(),
+                agent_id: Some("agt_builtin_prd".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        req.split_mcp_audits
+            .iter()
+            .any(|a| a.tool_name == "mounted_skills"),
+        "expected Stage-1 mounted SKILL audit persisted on RequirementDto"
+    );
+    let case_ids: Vec<String> = req.cases.iter().map(|c| c.id.clone()).collect();
+
+    let plan_detail = engine
+        .test_data
+        .generate_plan_for_requirement(GenerateTestDataPlanRequest {
+            requirement_id: req.id.clone(),
+            name: Some("成长页测试环境造数账本".to_string()),
+            environment: "test".to_string(),
+            account_source_doc_url: None,
+            default_password: None,
+            test_case_ids: case_ids.clone(),
+            agent_id: None,
+            extra_instructions: None,
+        })
+        .await
+        .unwrap();
+    assert!(!plan_detail.items.is_empty());
+    assert_eq!(plan_detail.mounted_mcp_tools_count, 1);
+
+    let seeded_item = engine
+        .test_data
+        .upsert_item(
+            &plan_detail.plan.id,
+            UpsertTestDataItemRequest {
+                id: None,
+                seq_order: 9,
+                title: "备授课创建数学课时并完成梯度作答".to_string(),
+                system_name: "备授课系统".to_string(),
+                execution_mode: "mcp_tool".to_string(),
+                required_account_role: "student_c1_active".to_string(),
+                credential_id: Some(cred.id.clone()),
+                linked_case_ids: case_ids.clone(),
+                spec_md: "创建 1 节课时 + 1 份练习".to_string(),
+                expected_artifact: "课时 ID 与练习 ID".to_string(),
+                status: "ready".to_string(),
+                actual_result_md: "已创建课时 LS-20261229-01 与练习 EX-20261229-02，学生 18720261102 完成率 80%".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeded_item.status, "ready");
+
+    let updated_plan = engine
+        .test_data
+        .update_plan_account_bindings(
+            &plan_detail.plan.id,
+            vec![TestAccountBindingDto {
+                role_key: "student_c1_active".to_string(),
+                role_label: "一班主测学生".to_string(),
+                environment: "test".to_string(),
+                credential_id: Some(cred.id.clone()),
+                username_display: "18720261102".to_string(),
+                class_or_scope: "测试班级1-86210".to_string(),
+                source: "vault".to_string(),
+                status: "ready".to_string(),
+                notes: String::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_plan.plan.account_bindings.len(), 1);
+
+    // 4. 阶段三执行上下文注入校验：包含实造实体与加密占位符，绝不泄露明文密码
+    let stage3_ctx = engine
+        .test_data
+        .build_execution_context_for_cases(
+            Some(&plan_detail.plan.id),
+            Some(&req.id),
+            case_ids.first().map(String::as_str),
+        )
+        .await
+        .expect("expected stage 3 execution context");
+    assert!(stage3_ctx.contains("LS-20261229-01"));
+    assert!(stage3_ctx.contains(&format!("{{{{CRED:{}:username}}}}", cred.id)));
+    assert!(stage3_ctx.contains(&format!("{{{{CRED:{}:password}}}}", cred.id)));
+    assert!(
+        !stage3_ctx.contains(secret_pwd),
+        "plaintext password MUST NEVER appear in stage 3 test context"
+    );
+
+    // 5. Web Playwright 通道关联 data_plan_id 校验：记录白盒账本上下文步骤且零明文密码泄露
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = "<!doctype html><html><head><title>DataPrep Web</title></head><body><h1>Lesson LS-20261229-01 Ready</h1></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let web_run = engine
+        .test_runs
+        .execute_web_test(local_engine::test_runs::ExecuteWebTestRequest {
+            name: Some("Web 通道关联造数账本验收".to_string()),
+            requirement_id: Some(req.id.clone()),
+            test_case_ids: vec![],
+            target_url: Some(format!("http://{addr}/")),
+            assertion: Some("visible_text:Lesson LS-20261229-01 Ready".to_string()),
+            agent_id: Some("agt_builtin_test".to_string()),
+            data_plan_id: Some(plan_detail.plan.id.clone()),
+        })
+        .await
+        .unwrap();
+    srv.abort();
+    assert_eq!(web_run.run.status, "passed");
+    let ctx_step = web_run
+        .steps
+        .iter()
+        .find(|s| s.title.contains("造数账本上下文"))
+        .expect("expected white-box data_plan_id context step on Web Playwright run");
+    assert!(ctx_step.detail.contains("LS-20261229-01"));
+    assert!(!ctx_step.detail.contains(secret_pwd));
+}
+
+#[tokio::test]
+async fn queue_resplit_job_runs_asynchronously_with_realtime_progress_and_events() {
+    use local_engine::requirements::{ResplitRequirementRequest, SplitRequirementRequest};
+    use local_engine::EngineEvent;
+
+    let engine = setup_test_engine().await;
+    let mut rx = engine.subscribe_events();
+
+    let created = engine
+        .requirements
+        .split_and_save_requirement(
+            SplitRequirementRequest {
+                title: "异步重新拆分进度验收需求".to_string(),
+                content_md: "# MODULE-1 核心模块\n- AC-01 验证异步重新拆分进度条正常推进\n- AC-02 验证拆分完成后版本号自动递增\n".to_string(),
+                source_type: "manual".to_string(),
+                source_uri: None,
+                default_platform: "android".to_string(),
+                platforms: vec!["android".to_string()],
+                default_target_url: String::new(),
+                agent_id: Some("agt_builtin_prd".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.source_revision, "rev-1");
+
+    // 1. 异步提交重新拆分任务，应立即返回 queued/running 任务记录与初始进度
+    let queued = engine
+        .requirements
+        .queue_resplit_job(ResplitRequirementRequest {
+            requirement_id: created.id.clone(),
+            agent_id: Some("agt_builtin_prd".to_string()),
+            platforms: vec!["android".to_string(), "harmony".to_string()],
+            publish_feishu_mindmap: false,
+            feishu_bot_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued.source_type, "resplit");
+    assert_eq!(queued.requirement_id.as_deref(), Some(created.id.as_str()));
+    assert_eq!(queued.revision, "rev-2");
+    assert!(queued.progress_percent >= 2);
+    assert!(!queued.progress_message.trim().is_empty());
+
+    // 2. 等待后台异步任务完成并检查进度字段与落库结果
+    let mut finished_job = None;
+    for _ in 0..80 {
+        let jobs = engine.requirements.list_import_jobs().await.unwrap();
+        if let Some(j) = jobs.into_iter().find(|j| j.id == queued.id) {
+            if j.state == "succeeded" || j.state == "failed" {
+                finished_job = Some(j);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let finished = finished_job.expect("expected async resplit job to complete");
+    assert_eq!(finished.state, "succeeded", "err: {:?}", finished.error_message);
+    assert_eq!(finished.stage, "done");
+    assert_eq!(finished.progress_percent, 100);
+    assert!(finished.progress_current > 0);
+    assert_eq!(finished.progress_current, finished.progress_total);
+    assert!(finished.progress_message.contains("rev-2"));
+
+    let updated = engine.requirements.get_requirement(&created.id).await.unwrap();
+    assert_eq!(updated.source_revision, "rev-2");
+    assert!(updated.cases.iter().any(|c| c.platform == "harmony"));
+    assert!(updated.cases.iter().any(|c| c.platform == "android"));
+
+    // 3. 确认已广播细粒度进度事件 requirement_jobs 与最终刷新事件 requirements
+    let mut saw_jobs_event = false;
+    let mut saw_req_event = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let EngineEvent::DataChanged { domain } = evt {
+            if domain == "requirement_jobs" {
+                saw_jobs_event = true;
+            } else if domain == "requirements" {
+                saw_req_event = true;
+            }
+        }
+    }
+    assert!(saw_jobs_event, "expected requirement_jobs progress events");
+    assert!(saw_req_event, "expected requirements completion event");
+}
+
+#[tokio::test]
+async fn decision_model_auto_classification_and_system1_system2_isolation() {
+    use local_engine::models::{classify_discovered_model, UpsertLlmModelRequest};
+
+    let engine = setup_test_engine().await;
+
+    // 1. 远端模型自动发现识别 Jev / systemone 为 decision 能力
+    let classified = classify_discovered_model(
+        "jev-1.16.0".to_string(),
+        Some("task plugin".to_string()),
+        vec!["openai".to_string(), "systemone".to_string()],
+        false,
+    );
+    assert_eq!(classified.capabilities, vec!["decision".to_string()]);
+    assert!(classified.capability_reason.contains("决策"));
+
+    // 2. 同时配置一个常规大模型（System 2）和一个决策模型（System 1）
+    let chat_m = engine
+        .models
+        .create_model(UpsertLlmModelRequest {
+            name: "DeepSeek V4.1 Flash".to_string(),
+            provider: "openai_compatible".to_string(),
+            base_url: "https://mock.local/v1".to_string(),
+            model_name: "deepseek-v4.1-flash".to_string(),
+            api_key: Some("sk-chat".to_string()),
+            supports_vision: true,
+            capabilities: vec!["chat".to_string(), "vision".to_string()],
+            embedding_dimensions: None,
+            embedding_space_key: None,
+            is_default: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    // 即使把 Jev 设为 is_default=true，System 2 resolve_model 也绝不能误选纯决策模型
+    let jev_m = engine
+        .models
+        .create_model(UpsertLlmModelRequest {
+            name: "Jev 1.16.0".to_string(),
+            provider: "openai_compatible".to_string(),
+            base_url: "https://mock.local".to_string(),
+            model_name: "jev-1.16.0".to_string(),
+            api_key: Some("sk-jev".to_string()),
+            supports_vision: false,
+            capabilities: vec!["decision".to_string()],
+            embedding_dimensions: None,
+            embedding_space_key: None,
+            is_default: true,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(jev_m.capabilities, vec!["decision".to_string()]);
+
+    let sys2 = engine
+        .models
+        .resolve_model(None)
+        .await
+        .unwrap()
+        .expect("System 2 chat model resolved");
+    assert_eq!(sys2.id, chat_m.id);
+
+    let sys1 = engine
+        .models
+        .resolve_decision_model()
+        .await
+        .unwrap()
+        .expect("System 1 decision model resolved");
+    assert_eq!(sys1.id, jev_m.id);
+    assert_eq!(sys1.model_name, "jev-1.16.0");
 }

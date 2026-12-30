@@ -18,12 +18,18 @@ import {
   ListChecks,
   Zap,
   Camera,
+  ChevronLeft,
   ChevronRight,
   ArrowLeft,
   Clock,
   Cpu,
+  Database,
+  ExternalLink,
   FileJson,
   FileText,
+  Package,
+  RotateCcw,
+  Wrench,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useToast } from "../../components/ToastContext";
@@ -40,12 +46,15 @@ import type {
   DeviceAgentMode,
   LocalDeviceSummary,
   RequirementItem,
+  TestBatchSummary,
   TestCaseItem,
+  TestDataPlan,
   TestRunDetail,
   TestRunSummary,
 } from "../../lib/types";
 import { usePlatformAdapter } from "../../platform/PlatformContext";
 import { AgentBatchRunModal } from "../requirements/AgentBatchRunModal";
+import { ActiveBatchesPanel } from "./ActiveBatchesPanel";
 import { DeviceDiagnosisPanel } from "./DeviceDiagnosisPanel";
 import { WasmAssertionPanel } from "./WasmAssertionPanel";
 
@@ -90,6 +99,7 @@ export function TestRunsFeature({
 
   const [topView, setTopView] = useState<TopViewMode>(initialRunId ? "console" : "hierarchy");
   const [runs, setRuns] = useState<TestRunSummary[]>([]);
+  const [batches, setBatches] = useState<TestBatchSummary[]>([]);
   const [devices, setDevices] = useState<LocalDeviceSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId ?? null);
   const [detail, setDetail] = useState<TestRunDetail | null>(null);
@@ -102,22 +112,40 @@ export function TestRunsFeature({
   const [stepFilter, setStepFilter] = useState<StepFilter>("all");
   const [confirmDeleteRun, setConfirmDeleteRun] = useState<TestRunSummary | null>(null);
 
-  // 三级钻取视图状态（需求 -> 用例 -> 实测报告）
+  // 三级钻取视图状态（需求 -> 用例 -> 实测报告，面向百条级长需求支持模块/优先级/执行状态筛选与分页）
   const [drillReqId, setDrillReqId] = useState<string | null>(null);
   const [drillCaseId, setDrillCaseId] = useState<string | null>(null);
   const [reqSearch, setReqSearch] = useState("");
   const [caseSearch, setCaseSearch] = useState("");
-  const [batchModalCases, setBatchModalCases] = useState<TestCaseItem[] | null>(null);
+  const [drillModuleFilter, setDrillModuleFilter] = useState<string>("all");
+  const [drillPriorityFilter, setDrillPriorityFilter] = useState<string>("all");
+  const [drillExecFilter, setDrillExecFilter] = useState<"all" | "untested" | "passed" | "failed">("all");
+  const [drillCheckedCaseIds, setDrillCheckedCaseIds] = useState<string[]>([]);
+  const [drillCasePage, setDrillCasePage] = useState(1);
+  const drillCasePageSize = 15;
+  const [batchModalState, setBatchModalState] = useState<{
+    requirementId: string | null;
+    requirementTitle: string | null;
+    cases: TestCaseItem[];
+    defaultAppBundle?: string | null;
+  } | null>(null);
 
   // 统一多平台/多设备执行控制台状态
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(["harmony"]);
   const [selectedDeviceRefs, setSelectedDeviceRefs] = useState<string[]>([]);
+  const [consoleAppBundle, setConsoleAppBundle] = useState("");
+  const [consoleInstalledApps, setConsoleInstalledApps] = useState<string[]>([]);
+  const [consoleStopOnFailure, setConsoleStopOnFailure] = useState(false);
   const [perceptionMode, setPerceptionMode] = useState<DeviceAgentMode>("realtime_stream");
   const [streamFps, setStreamFps] = useState(3);
   const [dhashThreshold, setDhashThreshold] = useState(4);
   const [hybridUiTree, setHybridUiTree] = useState(true);
-  const [maxSteps, setMaxSteps] = useState(8);
+  const [maxSteps, setMaxSteps] = useState(16);
   const [selectedReqId, setSelectedReqId] = useState("");
+  const [consoleDataPlans, setConsoleDataPlans] = useState<TestDataPlan[]>([]);
+  const [consoleDataPlanId, setConsoleDataPlanId] = useState("");
+  const [consoleModuleFilter, setConsoleModuleFilter] = useState("all");
+  const [consolePriorityFilter, setConsolePriorityFilter] = useState("all");
   const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
   const [targetUrl, setTargetUrl] = useState("https://example.com");
   const [customGoal, setCustomGoal] = useState("");
@@ -133,27 +161,75 @@ export function TestRunsFeature({
     if (next !== selectedAgentId) setSelectedAgentId(next);
   }, [enabledAgents, selectedAgentId]);
 
+  useEffect(() => {
+    let alive = true;
+    void adapter.testData
+      .listPlans(selectedReqId || null)
+      .then((plans) => {
+        if (!alive) return;
+        setConsoleDataPlans(plans);
+        if (selectedReqId && plans.length > 0) {
+          setConsoleDataPlanId((prev) =>
+            prev && plans.some((p) => p.id === prev) ? prev : plans[0].id,
+          );
+        } else if (!selectedReqId && consoleDataPlanId && !plans.some((p) => p.id === consoleDataPlanId)) {
+          setConsoleDataPlanId("");
+        }
+      })
+      .catch(() => {
+        if (alive) setConsoleDataPlans([]);
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapter, selectedReqId]);
+
   const [running, setRunning] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
-  const allCases = useMemo(() => requirements.flatMap((r) => r.cases), [requirements]);
+  const allCases = useMemo(
+    () => requirements.flatMap((r) => r.cases).filter((c) => !c.archived),
+    [requirements],
+  );
   const casesInSelectedReq = useMemo(
     () =>
-      selectedReqId
+      (selectedReqId
         ? requirements.find((r) => r.id === selectedReqId)?.cases ?? []
-        : allCases,
+        : allCases
+      ).filter((c) => !c.archived),
     [requirements, selectedReqId, allCases],
+  );
+  const consoleModules = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of casesInSelectedReq) {
+      const m = (c.module_path || "未分组模块").split("/")[0]?.trim() || "未分组模块";
+      set.add(m);
+    }
+    return Array.from(set);
+  }, [casesInSelectedReq]);
+  const filteredConsoleCases = useMemo(
+    () =>
+      casesInSelectedReq.filter((c) => {
+        const mod = (c.module_path || "未分组模块").split("/")[0]?.trim() || "未分组模块";
+        if (consoleModuleFilter !== "all" && mod !== consoleModuleFilter) return false;
+        if (consolePriorityFilter !== "all" && c.priority !== consolePriorityFilter) return false;
+        return true;
+      }),
+    [casesInSelectedReq, consoleModuleFilter, consolePriorityFilter],
   );
 
   const loadRunsAndDevices = useCallback(async () => {
     try {
-      const [runList, devList] = await Promise.all([
-        adapter.testRuns.list(100),
+      const [runList, batchList, devList] = await Promise.all([
+        adapter.testRuns.list(300),
+        adapter.testRuns.listBatches(30).catch(() => [] as TestBatchSummary[]),
         adapter.devices.listLocalDevices().catch(() => [] as LocalDeviceSummary[]),
       ]);
       setRuns(runList);
+      setBatches(batchList);
       setDevices(devList);
       if (devList.length > 0 && selectedDeviceRefs.length === 0) {
         const preferred =
@@ -176,6 +252,73 @@ export function TestRunsFeature({
   useEffect(() => {
     void loadRunsAndDevices();
   }, [loadRunsAndDevices]);
+
+  // 订阅实时引擎事件（test_runs 变更立即刷新批次进度、步骤与截图）
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void adapter.events
+      .subscribe((evt) => {
+        if (evt.type === "data_changed" && evt.domain === "test_runs") {
+          void loadRunsAndDevices();
+          if (selectedRunId) {
+            void adapter.testRuns.detail(selectedRunId).then(setDetail).catch(() => {});
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [adapter, loadRunsAndDevices, selectedRunId]);
+
+  // 若存在执行中的批次或单测，每 2.5 秒保底同步进度与实时步骤
+  const hasActiveExecution = useMemo(
+    () =>
+      batches.some((b) => b.status === "running") ||
+      runs.some((r) => r.status === "running"),
+    [batches, runs],
+  );
+  useEffect(() => {
+    if (!hasActiveExecution) return;
+    const timer = setInterval(() => {
+      void loadRunsAndDevices();
+      if (selectedRunId) {
+        void adapter.testRuns.detail(selectedRunId).then(setDetail).catch(() => {});
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [hasActiveExecution, adapter, loadRunsAndDevices, selectedRunId]);
+
+  // 控制台选中移动端设备时自动拉取已安装 App 包名
+  const consoleMobileDev = useMemo(
+    () =>
+      devices.find(
+        (d) =>
+          selectedDeviceRefs.includes(d.edge_ref) &&
+          (d.platform === "harmony" || d.platform === "android"),
+      ) ?? null,
+    [devices, selectedDeviceRefs],
+  );
+  useEffect(() => {
+    if (!consoleMobileDev) {
+      setConsoleInstalledApps([]);
+      return;
+    }
+    let alive = true;
+    void adapter.devices
+      .listDeviceApps(consoleMobileDev.edge_ref, consoleMobileDev.platform)
+      .then((apps) => {
+        if (alive) setConsoleInstalledApps(apps.slice(0, 40));
+      })
+      .catch(() => {
+        if (alive) setConsoleInstalledApps([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [adapter, consoleMobileDev]);
 
   useEffect(() => {
     if (initialRunId) {
@@ -223,15 +366,16 @@ export function TestRunsFeature({
     return { total, passed, failed, skydiveCount, rate };
   }, [runs]);
 
-  // 三级钻取数据聚合：需求 -> 用例 -> 实测报告
+  // 三级钻取数据聚合：需求 -> 用例 -> 实测报告（默认过滤已归档用例）
   const hierarchyNodes = useMemo(() => {
     const reqNodes = requirements.map((req) => {
+      const activeCases = req.cases.filter((c) => !c.archived);
       const reqRuns = runs.filter(
         (r) =>
           r.requirement_id === req.id ||
-          req.cases.some((c) => c.id === r.test_case_id),
+          activeCases.some((c) => c.id === r.test_case_id),
       );
-      const caseEntries = req.cases.map((tc) => {
+      const caseEntries = activeCases.map((tc) => {
         const tcRuns = runs.filter((r) => r.test_case_id === tc.id);
         return {
           testCase: tc,
@@ -247,7 +391,7 @@ export function TestRunsFeature({
         isStandalone: false,
         updatedAt: req.updated_at,
         cases: caseEntries,
-        totalCases: req.cases.length,
+        totalCases: activeCases.length,
         testedCases: caseEntries.filter((c) => c.runs.length > 0).length,
         totalRuns: reqRuns.length,
         passedRuns: reqRuns.filter((r) => r.status === "passed").length,
@@ -327,6 +471,74 @@ export function TestRunsFeature({
     [activeDrillReq, drillCaseId],
   );
 
+  // Level-2 需求下用例的模块分布、过滤与分页（适配 160+ 用例大型需求）
+  const drillModules = useMemo(() => {
+    if (!activeDrillReq) return [] as Array<[string, number]>;
+    const map = new Map<string, number>();
+    for (const e of activeDrillReq.cases) {
+      const m = (e.testCase.module_path || "未分组模块").split("/")[0]?.trim() || "未分组模块";
+      map.set(m, (map.get(m) ?? 0) + 1);
+    }
+    return Array.from(map.entries());
+  }, [activeDrillReq]);
+
+  const filteredDrillCases = useMemo(() => {
+    if (!activeDrillReq) return [];
+    const q = caseSearch.trim().toLowerCase();
+    return activeDrillReq.cases.filter((entry) => {
+      const mod =
+        (entry.testCase.module_path || "未分组模块").split("/")[0]?.trim() || "未分组模块";
+      if (drillModuleFilter !== "all" && mod !== drillModuleFilter) return false;
+      if (drillPriorityFilter !== "all" && entry.testCase.priority !== drillPriorityFilter) {
+        return false;
+      }
+      if (drillExecFilter === "untested" && entry.runs.length > 0) return false;
+      if (drillExecFilter === "passed" && entry.latestRun?.status !== "passed") return false;
+      if (
+        drillExecFilter === "failed" &&
+        !(
+          entry.latestRun &&
+          entry.latestRun.status !== "passed" &&
+          entry.latestRun.status !== "running"
+        )
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.testCase.title.toLowerCase().includes(q) ||
+        entry.testCase.acceptance_id.toLowerCase().includes(q) ||
+        entry.testCase.module_path.toLowerCase().includes(q)
+      );
+    });
+  }, [activeDrillReq, caseSearch, drillModuleFilter, drillPriorityFilter, drillExecFilter]);
+
+  const drillCaseTotalPages = Math.max(
+    1,
+    Math.ceil(filteredDrillCases.length / drillCasePageSize),
+  );
+  const pagedDrillCases = useMemo(() => {
+    const safe = Math.min(drillCasePage, drillCaseTotalPages);
+    return filteredDrillCases.slice((safe - 1) * drillCasePageSize, safe * drillCasePageSize);
+  }, [filteredDrillCases, drillCasePage, drillCaseTotalPages]);
+
+  const drillFailedCases = useMemo(
+    () =>
+      (activeDrillReq?.cases ?? [])
+        .filter(
+          (e) => e.latestRun && e.latestRun.status !== "passed" && e.latestRun.status !== "running",
+        )
+        .map((e) => e.testCase),
+    [activeDrillReq],
+  );
+  const drillUntestedCases = useMemo(
+    () =>
+      (activeDrillReq?.cases ?? [])
+        .filter((e) => e.runs.length === 0)
+        .map((e) => e.testCase),
+    [activeDrillReq],
+  );
+
   const filteredRuns = useMemo(() => {
     const q = runSearch.trim().toLowerCase();
     return runs.filter((r) => {
@@ -372,36 +584,27 @@ export function TestRunsFeature({
     setRunning(true);
     setFeedback(null);
     try {
-      const res = await adapter.testRuns.executeBatch({
+      const batch = await adapter.testRuns.startBatch({
         requirement_id: selectedReqId || null,
         test_case_ids: selectedCaseIds,
         platforms: selectedPlatforms,
         device_refs: selectedDeviceRefs,
         mode: perceptionMode,
         agent_id: selectedAgentId || null,
+        data_plan_id: consoleDataPlanId || null,
         goal: customGoal.trim(),
         target_url: targetUrl.trim() || undefined,
+        target_app_bundle: consoleAppBundle.trim() || null,
+        stop_on_failure: consoleStopOnFailure,
         max_steps: maxSteps,
         stream_fps: streamFps,
         dhash_threshold: dhashThreshold,
         hybrid_ui_tree: hybridUiTree,
       });
 
-      if (res.runs[0]) {
-        setDetail(res.runs[0]);
-        setSelectedRunId(res.runs[0].run.id);
-      }
-      const okCount = res.runs.filter((d) => d.run.status === "passed").length;
-      const errSummary =
-        res.errors.length > 0
-          ? `；${res.errors.length} 项异常：${res.errors.map((x) => `${x.target}(${x.reason})`).join("、")}`
-          : "";
-      const msg = `批量执行完成：共 ${res.runs.length} 次运行（通过 ${okCount} 次）${errSummary}`;
-      setFeedback({
-        kind: res.errors.length === 0 && okCount === res.runs.length ? "ok" : "err",
-        text: msg,
-      });
-      pushToast(okCount > 0 && res.errors.length === 0 ? "success" : "info", msg);
+      const msg = `已启动后台批量自动化测试「${batch.name}」（冻结 ${batch.total_items} 项，跨设备并行执行），可在上方实时跟踪进度与截图。`;
+      setFeedback({ kind: "ok", text: msg });
+      pushToast("success", msg);
       await loadRunsAndDevices();
     } catch (err) {
       const msg = formatError(err, "启动多平台自动化测试失败");
@@ -410,6 +613,35 @@ export function TestRunsFeature({
     } finally {
       setRunning(false);
     }
+  }
+
+  async function handleCancelBatch(batchId: string) {
+    try {
+      await adapter.testRuns.cancelBatch(batchId);
+      pushToast("info", "已中止批量测试队列并跳过剩余未执行用例");
+      await loadRunsAndDevices();
+    } catch (err) {
+      pushToast("error", formatError(err, "中止批次失败"));
+    }
+  }
+
+  function handleRerunFailedBatch(batch: TestBatchSummary) {
+    const failedSet = new Set(batch.failed_case_ids);
+    const failedCases = allCases.filter((c) => failedSet.has(c.id));
+    if (failedCases.length === 0) {
+      pushToast("info", "未能找到对应失败用例（可能已删除或归档）。");
+      return;
+    }
+    const reqTitle =
+      batch.requirement_id
+        ? requirements.find((r) => r.id === batch.requirement_id)?.title ?? null
+        : null;
+    setBatchModalState({
+      requirementId: batch.requirement_id,
+      requirementTitle: reqTitle ? `${reqTitle}（失败重跑）` : "失败用例重跑",
+      cases: failedCases,
+      defaultAppBundle: batch.target_app_bundle,
+    });
   }
 
   async function handleCancelRun(runId: string) {
@@ -779,6 +1011,18 @@ export function TestRunsFeature({
         </div>
       </div>
 
+      {/* 实时批量自动化任务队列监控面板 */}
+      <ActiveBatchesPanel
+        batches={batches}
+        onCancelBatch={handleCancelBatch}
+        onRerunFailed={handleRerunFailedBatch}
+        onSelectRun={(runId) => {
+          setSelectedRunId(runId);
+          setTopView("console");
+          void loadDetail(runId);
+        }}
+      />
+
       {/* ================================================================= */}
       {/* 视图 A：需求 → 用例 → 实测报告 三级钻取视图                         */}
       {/* ================================================================= */}
@@ -857,6 +1101,11 @@ export function TestRunsFeature({
                       onClick={() => {
                         setDrillReqId(node.id);
                         setDrillCaseId(null);
+                        setDrillModuleFilter("all");
+                        setDrillPriorityFilter("all");
+                        setDrillExecFilter("all");
+                        setDrillCheckedCaseIds([]);
+                        setDrillCasePage(1);
                       }}
                       className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 cursor-pointer hover:border-blue-300 hover:shadow-xs transition"
                     >
@@ -890,94 +1139,280 @@ export function TestRunsFeature({
             </div>
           )}
 
-          {/* Level 2: 选中需求下的测试用例列表 */}
+          {/* Level 2: 选中需求下的测试用例列表（支持模块/优先级/执行态筛选、勾选与分页） */}
           {activeDrillReq && !activeDrillCase && (
             <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <ListChecks className="w-4 h-4 text-blue-600" />
-                  <span className="text-sm font-semibold text-slate-900">
-                    {activeDrillReq.title} · 用例与实测覆盖（{activeDrillReq.cases.length} 条）
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
-                    <input
-                      value={caseSearch}
-                      onChange={(e) => setCaseSearch(e.target.value)}
-                      placeholder="筛选用例..."
-                      className="rounded-lg border border-slate-200 bg-slate-50 pl-7 pr-2.5 py-1 text-xs"
-                    />
+              <div className="px-5 py-3.5 border-b border-slate-100 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <ListChecks className="w-4 h-4 text-blue-600" />
+                    <span className="text-sm font-semibold text-slate-900">
+                      {activeDrillReq.title} · 用例与实测覆盖（{filteredDrillCases.length}/{activeDrillReq.cases.length} 条）
+                    </span>
                   </div>
                   {!activeDrillReq.isStandalone && activeDrillReq.cases.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {drillFailedCases.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchModalState({
+                              requirementId: activeDrillReq.id,
+                              requirementTitle: `${activeDrillReq.title}（失败重跑）`,
+                              cases: drillFailedCases,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          仅重跑失败 ({drillFailedCases.length})
+                        </button>
+                      )}
+                      {drillUntestedCases.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchModalState({
+                              requirementId: activeDrillReq.id,
+                              requirementTitle: `${activeDrillReq.title}（未测用例）`,
+                              cases: drillUntestedCases,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          仅执行未测 ({drillUntestedCases.length})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetCases =
+                            drillCheckedCaseIds.length > 0
+                              ? activeDrillReq.cases
+                                  .filter((e) => drillCheckedCaseIds.includes(e.testCase.id))
+                                  .map((e) => e.testCase)
+                              : filteredDrillCases.map((e) => e.testCase);
+                          if (targetCases.length === 0) return;
+                          setBatchModalState({
+                            requirementId: activeDrillReq.id,
+                            requirementTitle: activeDrillReq.title,
+                            cases: targetCases,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {drillCheckedCaseIds.length > 0
+                          ? `执行已勾选 (${drillCheckedCaseIds.length})`
+                          : drillModuleFilter !== "all" || drillPriorityFilter !== "all" || drillExecFilter !== "all"
+                            ? `执行当前筛选 (${filteredDrillCases.length})`
+                            : `批量执行全部 (${activeDrillReq.cases.length})`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* 模块筛选胶囊 */}
+                {drillModules.length > 1 && (
+                  <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
-                      onClick={() =>
-                        setBatchModalCases(activeDrillReq.cases.map((c) => c.testCase))
-                      }
-                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                      onClick={() => {
+                        setDrillModuleFilter("all");
+                        setDrillCasePage(1);
+                      }}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                        drillModuleFilter === "all"
+                          ? "bg-slate-900 text-white"
+                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                      }`}
                     >
-                      <Play className="w-3.5 h-3.5" />
-                      批量执行全部用例
+                      全部模块 ({activeDrillReq.cases.length})
+                    </button>
+                    {drillModules.map(([modName, cnt]) => (
+                      <button
+                        key={modName}
+                        type="button"
+                        onClick={() => {
+                          setDrillModuleFilter(modName);
+                          setDrillCasePage(1);
+                        }}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                          drillModuleFilter === modName
+                            ? "bg-blue-600 text-white"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
+                      >
+                        {modName} ({cnt})
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* 搜索 + 优先级 + 执行状态 + 全选本页 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                      <input
+                        value={caseSearch}
+                        onChange={(e) => {
+                          setCaseSearch(e.target.value);
+                          setDrillCasePage(1);
+                        }}
+                        placeholder="搜索用例标题 / AC / 模块..."
+                        className="rounded-lg border border-slate-200 bg-slate-50 pl-7 pr-2.5 py-1 text-xs w-52"
+                      />
+                    </div>
+                    <select
+                      value={drillPriorityFilter}
+                      onChange={(e) => {
+                        setDrillPriorityFilter(e.target.value);
+                        setDrillCasePage(1);
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs"
+                    >
+                      <option value="all">全部优先级</option>
+                      <option value="P0">仅 P0</option>
+                      <option value="P1">仅 P1</option>
+                      <option value="P2">仅 P2</option>
+                    </select>
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+                      {(
+                        [
+                          ["all", "全部"],
+                          ["untested", "未测"],
+                          ["passed", "通过"],
+                          ["failed", "失败"],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => {
+                            setDrillExecFilter(k);
+                            setDrillCasePage(1);
+                          }}
+                          className={`rounded-md px-2 py-0.5 ${
+                            drillExecFilter === k
+                              ? "bg-white text-slate-900 font-medium shadow-2xs"
+                              : "text-slate-500"
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {!activeDrillReq.isStandalone && filteredDrillCases.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const filteredIds = filteredDrillCases.map((e) => e.testCase.id);
+                        const allSelected =
+                          filteredIds.length > 0 &&
+                          filteredIds.every((id) => drillCheckedCaseIds.includes(id));
+                        setDrillCheckedCaseIds(allSelected ? [] : filteredIds);
+                      }}
+                      className="text-xs text-blue-600 hover:underline"
+                    >
+                      {drillCheckedCaseIds.length > 0
+                        ? `清空勾选 (${drillCheckedCaseIds.length})`
+                        : `全选当前筛选 (${filteredDrillCases.length})`}
                     </button>
                   )}
                 </div>
               </div>
-              <div className="divide-y divide-slate-100">
-                {activeDrillReq.cases
-                  .filter(
-                    (c) =>
-                      !caseSearch.trim() ||
-                      c.testCase.title.toLowerCase().includes(caseSearch.trim().toLowerCase()) ||
-                      c.testCase.acceptance_id
-                        .toLowerCase()
-                        .includes(caseSearch.trim().toLowerCase()),
-                  )
-                  .map((entry) => {
+
+              {pagedDrillCases.length === 0 ? (
+                <div className="p-10 text-center text-xs text-slate-400">
+                  当前筛选条件下没有匹配的测试用例。
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {pagedDrillCases.map((entry) => {
                     const latest = entry.latestRun;
                     const latestSt = latest ? formatRunStatus(latest.status) : null;
+                    const checked = drillCheckedCaseIds.includes(entry.testCase.id);
                     return (
                       <div
                         key={entry.testCase.id}
-                        className="p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/70"
+                        className={`p-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/70 ${
+                          checked ? "bg-blue-50/30" : ""
+                        }`}
                       >
-                        <div
-                          className="min-w-0 flex-1 cursor-pointer"
-                          onClick={() => {
-                            setDrillCaseId(entry.testCase.id);
-                            if (latest) setSelectedRunId(latest.id);
-                          }}
-                        >
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className={`rounded border px-1.5 py-0.5 text-[11px] font-mono ${badgeClass("blue")}`}>
-                              {entry.testCase.acceptance_id}
-                            </span>
-                            <span className="text-sm font-semibold text-slate-900">
-                              {entry.testCase.title}
-                            </span>
-                            <span className={`rounded border px-1.5 py-0.5 text-[10px] ${badgeClass("neutral")}`}>
-                              {platformLabels[entry.testCase.platform] ?? entry.testCase.platform}
-                            </span>
-                            {latestSt ? (
-                              <span className={`rounded-full border px-2 py-0.5 text-[11px] ${badgeClass(latestSt.tone)}`}>
-                                最近：{latestSt.label}
-                              </span>
-                            ) : (
-                              <span className="text-[11px] text-slate-400">尚未执行</span>
-                            )}
-                          </div>
-                          {latest && (
-                            <div className="mt-1 text-xs text-slate-500 line-clamp-1">
-                              {formatExecutionMode(latest.mode).shortLabel} · {latest.device_name ?? latest.platform} · {latest.verdict}
-                            </div>
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          {!activeDrillReq.isStandalone && (
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setDrillCheckedCaseIds((prev) =>
+                                  prev.includes(entry.testCase.id)
+                                    ? prev.filter((x) => x !== entry.testCase.id)
+                                    : [...prev, entry.testCase.id],
+                                )
+                              }
+                              className="mt-1"
+                              aria-label={`勾选 ${entry.testCase.title}`}
+                            />
                           )}
+                          <div
+                            className="min-w-0 flex-1 cursor-pointer"
+                            onClick={() => {
+                              setDrillCaseId(entry.testCase.id);
+                              if (latest) setSelectedRunId(latest.id);
+                            }}
+                          >
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className={`rounded border px-1.5 py-0.5 text-[11px] font-mono ${badgeClass("blue")}`}>
+                                {entry.testCase.acceptance_id}
+                              </span>
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] ${badgeClass(
+                                  entry.testCase.priority === "P0" ? "rose" : "neutral",
+                                )}`}
+                              >
+                                {entry.testCase.priority}
+                              </span>
+                              <span className="text-sm font-semibold text-slate-900">
+                                {entry.testCase.title}
+                              </span>
+                              <span className={`rounded border px-1.5 py-0.5 text-[10px] ${badgeClass("neutral")}`}>
+                                {platformLabels[entry.testCase.platform] ?? entry.testCase.platform}
+                              </span>
+                              {latestSt ? (
+                                <span className={`rounded-full border px-2 py-0.5 text-[11px] ${badgeClass(latestSt.tone)}`}>
+                                  最近：{latestSt.label}
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">尚未执行</span>
+                              )}
+                            </div>
+                            <div className="mt-1 text-xs text-slate-500 flex flex-wrap gap-2">
+                              {entry.testCase.module_path && (
+                                <span className="text-slate-600">{entry.testCase.module_path}</span>
+                              )}
+                              {latest && (
+                                <span className="truncate max-w-lg">
+                                  · {formatExecutionMode(latest.mode).shortLabel} · {latest.device_name ?? latest.platform} · {latest.verdict}
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           {!activeDrillReq.isStandalone && (
                             <button
                               type="button"
-                              onClick={() => setBatchModalCases([entry.testCase])}
+                              onClick={() =>
+                                setBatchModalState({
+                                  requirementId: activeDrillReq.id,
+                                  requirementTitle: activeDrillReq.title,
+                                  cases: [entry.testCase],
+                                })
+                              }
                               className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
                             >
                               <Play className="w-3 h-3" />
@@ -999,7 +1434,34 @@ export function TestRunsFeature({
                       </div>
                     );
                   })}
-              </div>
+                </div>
+              )}
+
+              {drillCaseTotalPages > 1 && (
+                <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                  <span>
+                    第 {Math.min(drillCasePage, drillCaseTotalPages)} / {drillCaseTotalPages} 页（共 {filteredDrillCases.length} 条）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={drillCasePage <= 1}
+                      onClick={() => setDrillCasePage((p) => Math.max(1, p - 1))}
+                      className="rounded-lg border border-slate-200 p-1.5 hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={drillCasePage >= drillCaseTotalPages}
+                      onClick={() => setDrillCasePage((p) => Math.min(drillCaseTotalPages, p + 1))}
+                      className="rounded-lg border border-slate-200 p-1.5 hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1014,7 +1476,13 @@ export function TestRunsFeature({
                   {!activeDrillReq.isStandalone && (
                     <button
                       type="button"
-                      onClick={() => setBatchModalCases([activeDrillCase.testCase])}
+                      onClick={() =>
+                        setBatchModalState({
+                          requirementId: activeDrillReq.id,
+                          requirementTitle: activeDrillReq.title,
+                          cases: [activeDrillCase.testCase],
+                        })
+                      }
                       className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
                     >
                       <Play className="w-3 h-3" />
@@ -1171,7 +1639,7 @@ export function TestRunsFeature({
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={30}
                     value={maxSteps}
                     onChange={(e) => setMaxSteps(Number(e.target.value))}
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
@@ -1223,6 +1691,41 @@ export function TestRunsFeature({
               </div>
             )}
 
+            {/* 移动端目标 App 包名预拉起（可选） */}
+            {(consoleMobileDev ||
+              selectedPlatforms.some((p) => p === "harmony" || p === "android")) && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 space-y-2 text-xs">
+                <div className="font-semibold text-emerald-950 flex items-center gap-1.5">
+                  <Package className="w-3.5 h-3.5 text-emerald-600" />
+                  移动端预拉起目标 App 包名（步骤 0 确定性启动，可选）
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    value={consoleAppBundle}
+                    onChange={(e) => setConsoleAppBundle(e.target.value)}
+                    placeholder="例如：com.yangcong345.math"
+                    className="rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-mono"
+                  />
+                  {consoleInstalledApps.length > 0 && (
+                    <select
+                      value={consoleInstalledApps.includes(consoleAppBundle) ? consoleAppBundle : ""}
+                      onChange={(e) => {
+                        if (e.target.value) setConsoleAppBundle(e.target.value);
+                      }}
+                      className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs font-mono"
+                    >
+                      <option value="">从设备已安装应用中选择（{consoleInstalledApps.length} 项）...</option>
+                      {consoleInstalledApps.map((pkg) => (
+                        <option key={pkg} value={pkg}>
+                          {pkg}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* 4. 关联需求 / 多选用例 / 目标描述 / Agent */}
             <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
               <label className="block space-y-1">
@@ -1231,6 +1734,8 @@ export function TestRunsFeature({
                   value={selectedReqId}
                   onChange={(e) => {
                     setSelectedReqId(e.target.value);
+                    setConsoleModuleFilter("all");
+                    setConsolePriorityFilter("all");
                     setSelectedCaseIds([]);
                   }}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs bg-white"
@@ -1238,26 +1743,37 @@ export function TestRunsFeature({
                   <option value="">全部需求用例</option>
                   {requirements.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.title} ({r.cases.length} 条)
+                      {r.title} ({r.cases.filter((c) => !c.archived).length} 条)
                     </option>
                   ))}
                 </select>
               </label>
 
               <label className="block space-y-1">
-                <span className="font-medium text-slate-700">执行 Agent（ADK-Rust）</span>
+                <span className="font-medium text-slate-700">执行 Agent（自动挂载 SKILL & MCP）</span>
                 <select
                   value={selectedAgentId}
                   onChange={(e) => setSelectedAgentId(e.target.value)}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs bg-white"
                 >
-                  <option value="">默认模型</option>
+                  <option value="">默认生效自动化测试 Agent</option>
                   {enabledAgents.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name}
+                      {a.name}（{a.bound_skill_ids.length} SKILL / {a.bound_mcp_ids.length} MCP）
                     </option>
                   ))}
                 </select>
+                {(() => {
+                  const ag =
+                    enabledAgents.find((a) => a.id === selectedAgentId) ??
+                    enabledAgents.find((a) => a.category === "test");
+                  return ag ? (
+                    <span className="text-[11px] text-emerald-700 inline-flex items-center gap-1 pt-0.5">
+                      <Wrench className="w-3 h-3" />
+                      挂载 {ag.bound_skill_ids.length} SKILL / {ag.bound_mcp_ids.length} MCP 服务
+                    </span>
+                  ) : null;
+                })()}
               </label>
 
               <label className="block space-y-1">
@@ -1276,7 +1792,7 @@ export function TestRunsFeature({
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={30}
                     value={maxSteps}
                     onChange={(e) => setMaxSteps(Number(e.target.value))}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
@@ -1285,29 +1801,89 @@ export function TestRunsFeature({
               )}
             </div>
 
-            {/* 多选用例胶囊列表 */}
+            {/* 关联阶段二测试数据造数账本（自动注入实造实体与多账号占位符，同设备按账号角色自动分组减少切号） */}
+            <div className="rounded-lg border border-cyan-200 bg-cyan-50/40 p-3 space-y-1.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-cyan-950 flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5 text-cyan-700" />
+                  关联阶段二测试数据造数账本（可选 · 自动注入多账号加密占位符并按账号角色分组编排）
+                </span>
+                {(() => {
+                  const chosen = consoleDataPlans.find((p) => p.id === consoleDataPlanId);
+                  return chosen?.feishu_doc_url ? (
+                    <button
+                      type="button"
+                      onClick={() => void adapter.system.openExternalUrl(chosen.feishu_doc_url!)}
+                      className="inline-flex items-center gap-1 text-[11px] text-cyan-700 hover:underline"
+                    >
+                      打开飞书账本
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  ) : null;
+                })()}
+              </div>
+              <select
+                value={consoleDataPlanId}
+                onChange={(e) => setConsoleDataPlanId(e.target.value)}
+                className="w-full rounded-lg border border-cyan-200 bg-white px-3 py-1.5 text-xs"
+              >
+                <option value="">不关联造数账本（仅按用例自身描述执行）</option>
+                {consoleDataPlans.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}（{p.environment} · 就绪 {p.ready_items}/{p.total_items} ·{" "}
+                    {p.account_bindings.length} 角色）
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* 多选用例胶囊列表（支持按模块与优先级快速筛选） */}
             {casesInSelectedReq.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-slate-700">
-                    选择待执行测试用例（可多选，已选 {selectedCaseIds.length} 条；不选时可按下方自由测试目标执行）
-                  </span>
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-700">
+                      选择待执行测试用例（已选 {selectedCaseIds.length} / 当前筛选 {filteredConsoleCases.length} 条）
+                    </span>
+                    {consoleModules.length > 1 && (
+                      <select
+                        value={consoleModuleFilter}
+                        onChange={(e) => setConsoleModuleFilter(e.target.value)}
+                        className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px]"
+                      >
+                        <option value="all">全部模块</option>
+                        {consoleModules.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <select
+                      value={consolePriorityFilter}
+                      onChange={(e) => setConsolePriorityFilter(e.target.value)}
+                      className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px]"
+                    >
+                      <option value="all">全部优先级</option>
+                      <option value="P0">仅 P0</option>
+                      <option value="P1">仅 P1</option>
+                      <option value="P2">仅 P2</option>
+                    </select>
+                  </div>
                   <button
                     type="button"
-                    onClick={() =>
-                      setSelectedCaseIds(
-                        selectedCaseIds.length === casesInSelectedReq.length
-                          ? []
-                          : casesInSelectedReq.map((c) => c.id),
-                      )
-                    }
+                    onClick={() => {
+                      const ids = filteredConsoleCases.map((c) => c.id);
+                      const allOn = ids.length > 0 && ids.every((id) => selectedCaseIds.includes(id));
+                      setSelectedCaseIds(allOn ? [] : ids);
+                    }}
                     className="text-blue-600 hover:underline"
                   >
-                    {selectedCaseIds.length === casesInSelectedReq.length ? "清空" : "全选"}
+                    {selectedCaseIds.length > 0 ? "清空勾选" : `全选当前筛选 (${filteredConsoleCases.length})`}
                   </button>
                 </div>
-                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/50 p-2">
-                  {casesInSelectedReq.map((c) => {
+                <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50/50 p-2">
+                  {filteredConsoleCases.map((c) => {
                     const checked = selectedCaseIds.includes(c.id);
                     return (
                       <button
@@ -1321,8 +1897,8 @@ export function TestRunsFeature({
                         }`}
                       >
                         <span className="font-mono text-blue-600">{c.acceptance_id}</span>
-                        <span>{c.title}</span>
-                        <span className="text-[10px] text-slate-400">({c.platform})</span>
+                        <span className="max-w-[220px] truncate">{c.title}</span>
+                        <span className="text-[10px] text-slate-400">({c.priority})</span>
                       </button>
                     );
                   })}
@@ -1342,7 +1918,15 @@ export function TestRunsFeature({
               />
             </label>
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={consoleStopOnFailure}
+                  onChange={(e) => setConsoleStopOnFailure(e.target.checked)}
+                />
+                单设备快停模式（遇失败跳过该设备剩余用例）
+              </label>
               <button
                 type="submit"
                 disabled={running}
@@ -1350,8 +1934,8 @@ export function TestRunsFeature({
               >
                 {running ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
                 {running
-                  ? "正在通过 ADK-Rust 执行自动化测试..."
-                  : `启动测试（${perceptionMode === "realtime_stream" ? "Skydive 实时流" : "屏幕截图"}）`}
+                  ? "正在提交后台批次..."
+                  : `后台启动测试（${perceptionMode === "realtime_stream" ? "Skydive 实时流" : "屏幕截图"}）`}
               </button>
             </div>
           </form>
@@ -1516,19 +2100,21 @@ export function TestRunsFeature({
         onConfirm={() => confirmDeleteRun && void handleDeleteRun(confirmDeleteRun.id)}
       />
 
-      {batchModalCases && (
+      {batchModalState && (
         <AgentBatchRunModal
-          requirementId={activeDrillReq?.isStandalone ? null : activeDrillReq?.id ?? null}
-          cases={batchModalCases}
+          requirementId={batchModalState.requirementId}
+          requirementTitle={batchModalState.requirementTitle}
+          cases={batchModalState.cases}
           agents={agents}
-          onClose={() => setBatchModalCases(null)}
-          onDispatched={(res) => {
-            setBatchModalCases(null);
+          defaultAppBundle={batchModalState.defaultAppBundle}
+          onClose={() => setBatchModalState(null)}
+          onBatchStarted={(batch) => {
+            setBatchModalState(null);
+            pushToast(
+              "success",
+              `已启动后台批量自动化测试「${batch.name}」（共 ${batch.total_items} 项），实时进度已在顶部展示`,
+            );
             void loadRunsAndDevices();
-            if (res.runs[0]) {
-              setSelectedRunId(res.runs[0].run.id);
-              setDetail(res.runs[0]);
-            }
           }}
         />
       )}

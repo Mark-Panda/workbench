@@ -21,11 +21,15 @@ import type {
   EngineEvent,
   ExecuteBatchTestPayload,
   ExecuteDeviceTestPayload,
+  ExecuteTestDataPlanPayload,
   ExecuteWebTestPayload,
   ExportRunReportResult,
   FeishuBotItem,
   FeishuBotProbeResult,
+  GenerateTestDataPlanPayload,
   HostProvisionReport,
+  ImportFeishuAccountsPayload,
+  ImportFeishuAccountsResult,
   ImportSkillArchiveResult,
   LlmModelItem,
   LocalDeviceActionResult,
@@ -37,6 +41,8 @@ import type {
   ModelBenchmarkResult,
   ModelProbeResult,
   ProposalApplyResult,
+  PublishDataPlanFeishuPayload,
+  PublishDataPlanFeishuResult,
   QueueImportJobPayload,
   RequirementBaselineItem,
   RequirementImportJob,
@@ -49,9 +55,14 @@ import type {
   SplitRequirementPayload,
   StoragePathsInfo,
   SyncOperationItem,
+  TestAccountBinding,
+  TestBatchSummary,
   TestCaseItem,
   TestCaseRevisionItem,
   TestCredentialItem,
+  TestDataItem,
+  TestDataPlan,
+  TestDataPlanDetail,
   TestRunDetail,
   TestRunSummary,
   UpsertAgentPayload,
@@ -60,6 +71,7 @@ import type {
   UpsertMcpServerPayload,
   UpsertSkillPayload,
   UpsertTestCasePayload,
+  UpsertTestDataItemPayload,
   ViewportControlAction,
   WasmAssertionPayload,
   WasmAssertionResult,
@@ -181,6 +193,7 @@ export interface PlatformAdapter {
     split(payload: SplitRequirementPayload): Promise<RequirementItem>;
     splitFeishuDoc(payload: SplitFeishuDocPayload): Promise<RequirementItem>;
     resplit(payload: ResplitRequirementPayload): Promise<RequirementItem>;
+    queueResplitJob(payload: ResplitRequirementPayload): Promise<RequirementImportJob>;
     publishFeishuMindmap(
       requirementId: string,
       feishuBotId?: string | null,
@@ -225,12 +238,34 @@ export interface PlatformAdapter {
     delete(id: string): Promise<void>;
   };
 
+  testData: {
+    listPlans(requirementId?: string | null): Promise<TestDataPlan[]>;
+    getPlan(planId: string): Promise<TestDataPlanDetail>;
+    deletePlan(planId: string): Promise<void>;
+    importFeishuAccounts(
+      payload: ImportFeishuAccountsPayload,
+    ): Promise<ImportFeishuAccountsResult>;
+    generatePlan(payload: GenerateTestDataPlanPayload): Promise<TestDataPlanDetail>;
+    upsertItem(planId: string, payload: UpsertTestDataItemPayload): Promise<TestDataItem>;
+    updateAccounts(
+      planId: string,
+      bindings: TestAccountBinding[],
+    ): Promise<TestDataPlanDetail>;
+    deleteItem(planId: string, itemId: string): Promise<void>;
+    executePlan(payload: ExecuteTestDataPlanPayload): Promise<TestDataPlanDetail>;
+    publishFeishu(payload: PublishDataPlanFeishuPayload): Promise<PublishDataPlanFeishuResult>;
+  };
+
   testRuns: {
     list(limit?: number): Promise<TestRunSummary[]>;
     detail(runId: string): Promise<TestRunDetail>;
     executeWeb(payload: ExecuteWebTestPayload): Promise<TestRunDetail>;
     executeDevice(payload: ExecuteDeviceTestPayload): Promise<TestRunDetail>;
     executeBatch(payload: ExecuteBatchTestPayload): Promise<BatchExecuteResult>;
+    startBatch(payload: ExecuteBatchTestPayload): Promise<TestBatchSummary>;
+    listBatches(limit?: number): Promise<TestBatchSummary[]>;
+    getBatch(batchId: string): Promise<TestBatchSummary>;
+    cancelBatch(batchId: string): Promise<boolean>;
     cancel(runId: string): Promise<boolean>;
     diagnoseFailure(runId: string): Promise<DeviceFailureDiagnosis>;
     exportReport(runId: string, format: "json" | "markdown"): Promise<ExportRunReportResult>;

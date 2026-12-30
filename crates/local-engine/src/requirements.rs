@@ -1,25 +1,39 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use std::time::Duration;
 
 use adk_rust::agent::LlmAgentBuilder;
 use adk_rust::futures::StreamExt;
 use adk_rust::runner::Runner;
 use adk_rust::session::{CreateRequest, InMemorySessionService, SessionService};
-use adk_rust::{Content, FinishReason, RunConfig, SessionId, StreamingMode, UserId};
+use adk_rust::{
+    Content, FinishReason, GenerateContentConfig, RunConfig, SessionId, StreamingMode,
+    ToolExecutionStrategy, UserId,
+};
 use chrono::Utc;
 use futures_util::{stream, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use shared_protocol::WorkbenchStoragePaths;
 use sqlx::SqlitePool;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
 
 use crate::adk_runtime::structured_json_generation_config;
+use crate::agent_runtime::{
+    resolve_agent_capabilities, AgentCapabilityBundle, AgentToolCallAudit, McpProxyAdkTool,
+    ReadSkillReferenceAdkTool,
+};
+use crate::decision::DecisionService;
 use crate::error::{EngineError, EngineResult};
 use crate::feishu_bots::FeishuBotService;
+use crate::mcp::McpService;
 use crate::models::{ModelService, ResolvedLlmConfig};
+use crate::skills::SkillService;
 use crate::EngineEvent;
 
 const SECTION_CHARS: usize = 3_800;
@@ -198,6 +212,8 @@ pub struct RequirementDto {
     pub source_revision: String,
     pub split_agent_id: Option<String>,
     pub split_agent_name: Option<String>,
+    #[serde(default)]
+    pub split_mcp_audits: Vec<AgentToolCallAudit>,
     pub mindmap_feishu_url: Option<String>,
     pub content_md: String,
     pub mindmap: Option<PrdMindmapTree>,
@@ -246,6 +262,14 @@ pub struct RequirementImportJobDto {
     pub platforms: Vec<String>,
     pub state: String,
     pub stage: String,
+    #[serde(default)]
+    pub progress_message: String,
+    #[serde(default)]
+    pub progress_current: i32,
+    #[serde(default)]
+    pub progress_total: i32,
+    #[serde(default)]
+    pub progress_percent: i32,
     pub error_message: Option<String>,
     pub requirement_id: Option<String>,
     pub created_at: String,
@@ -380,6 +404,7 @@ struct RequirementRow {
     source_revision: String,
     split_agent_id: Option<String>,
     split_agent_name: Option<String>,
+    split_mcp_audit_json: String,
     mindmap_feishu_url: Option<String>,
     content_md: String,
     mindmap_json: Option<String>,
@@ -557,6 +582,10 @@ struct ImportJobRow {
     platforms_json: String,
     state: String,
     stage: String,
+    progress_message: String,
+    progress_current: i64,
+    progress_total: i64,
+    progress_percent: i64,
     error_message: Option<String>,
     requirement_id: Option<String>,
     created_at: String,
@@ -570,14 +599,59 @@ impl From<ImportJobRow> for RequirementImportJobDto {
             source_ref: r.source_ref,
             source_type: r.source_type,
             revision: r.revision,
-            platforms: serde_json::from_str(&r.platforms_json).unwrap_or_else(|_| vec!["web".to_string()]),
+            platforms: serde_json::from_str(&r.platforms_json)
+                .unwrap_or_else(|_| vec!["web".to_string()]),
             state: r.state,
             stage: r.stage,
+            progress_message: r.progress_message,
+            progress_current: r.progress_current as i32,
+            progress_total: r.progress_total as i32,
+            progress_percent: r.progress_percent as i32,
             error_message: r.error_message,
             requirement_id: r.requirement_id,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
+    }
+}
+
+#[derive(Clone)]
+struct SplitJobTracker {
+    pool: SqlitePool,
+    events: broadcast::Sender<EngineEvent>,
+    job_id: String,
+}
+
+impl SplitJobTracker {
+    async fn report(
+        &self,
+        stage: &str,
+        percent: i32,
+        current: i32,
+        total: i32,
+        message: impl Into<String>,
+    ) {
+        let msg = message.into();
+        let clamped = percent.clamp(0, 100);
+        let _ = sqlx::query(
+            "UPDATE requirement_import_jobs
+             SET state = 'running', stage = ?, progress_percent = ?,
+                 progress_current = ?, progress_total = ?, progress_message = ?,
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(stage)
+        .bind(clamped)
+        .bind(current)
+        .bind(total)
+        .bind(&msg)
+        .bind(Utc::now().to_rfc3339())
+        .bind(&self.job_id)
+        .execute(&self.pool)
+        .await;
+        let _ = self.events.send(EngineEvent::DataChanged {
+            domain: "requirement_jobs".to_string(),
+        });
     }
 }
 
@@ -597,7 +671,11 @@ struct GeneratedCaseDraft {
 #[derive(Clone)]
 pub struct RequirementService {
     pool: SqlitePool,
+    storage: WorkbenchStoragePaths,
     models: ModelService,
+    decision: DecisionService,
+    skills: SkillService,
+    mcps: McpService,
     feishu_bots: FeishuBotService,
     events: broadcast::Sender<EngineEvent>,
 }
@@ -605,13 +683,21 @@ pub struct RequirementService {
 impl RequirementService {
     pub fn new(
         pool: SqlitePool,
+        storage: WorkbenchStoragePaths,
         models: ModelService,
+        skills: SkillService,
+        mcps: McpService,
         feishu_bots: FeishuBotService,
         events: broadcast::Sender<EngineEvent>,
     ) -> Self {
+        let decision = DecisionService::new(models.clone());
         Self {
             pool,
+            storage,
             models,
+            decision,
+            skills,
+            mcps,
             feishu_bots,
             events,
         }
@@ -620,8 +706,8 @@ impl RequirementService {
     pub async fn list_requirements(&self) -> EngineResult<Vec<RequirementDto>> {
         let rows: Vec<RequirementRow> = sqlx::query_as(
             "SELECT id, title, source_type, source_uri, source_revision, split_agent_id,
-                    split_agent_name, mindmap_feishu_url, content_md, mindmap_json, status,
-                    created_at, updated_at
+                    split_agent_name, split_mcp_audit_json, mindmap_feishu_url, content_md,
+                    mindmap_json, status, created_at, updated_at
              FROM requirements
              ORDER BY updated_at DESC",
         )
@@ -640,6 +726,10 @@ impl RequirementService {
                 .mindmap_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<PrdMindmapTree>(s).ok());
+            let split_mcp_audits = serde_json::from_str::<Vec<AgentToolCallAudit>>(
+                &r.split_mcp_audit_json,
+            )
+            .unwrap_or_default();
             out.push(RequirementDto {
                 id: r.id,
                 title: r.title,
@@ -648,6 +738,7 @@ impl RequirementService {
                 source_revision: r.source_revision,
                 split_agent_id: r.split_agent_id,
                 split_agent_name: r.split_agent_name,
+                split_mcp_audits,
                 mindmap_feishu_url: r.mindmap_feishu_url,
                 content_md: r.content_md,
                 mindmap,
@@ -663,8 +754,8 @@ impl RequirementService {
     pub async fn get_requirement(&self, id: &str) -> EngineResult<RequirementDto> {
         let row: Option<RequirementRow> = sqlx::query_as(
             "SELECT id, title, source_type, source_uri, source_revision, split_agent_id,
-                    split_agent_name, mindmap_feishu_url, content_md, mindmap_json, status,
-                    created_at, updated_at
+                    split_agent_name, split_mcp_audit_json, mindmap_feishu_url, content_md,
+                    mindmap_json, status, created_at, updated_at
              FROM requirements WHERE id = ?",
         )
         .bind(id)
@@ -678,6 +769,10 @@ impl RequirementService {
             .mindmap_json
             .as_deref()
             .and_then(|s| serde_json::from_str::<PrdMindmapTree>(s).ok());
+        let split_mcp_audits = serde_json::from_str::<Vec<AgentToolCallAudit>>(
+            &r.split_mcp_audit_json,
+        )
+        .unwrap_or_default();
         Ok(RequirementDto {
             id: r.id,
             title: r.title,
@@ -686,6 +781,7 @@ impl RequirementService {
             source_revision: r.source_revision,
             split_agent_id: r.split_agent_id,
             split_agent_name: r.split_agent_name,
+            split_mcp_audits,
             mindmap_feishu_url: r.mindmap_feishu_url,
             content_md: r.content_md,
             mindmap,
@@ -1054,6 +1150,22 @@ impl RequirementService {
         preferred_model_id: Option<&str>,
         custom_system_prompt: Option<&str>,
     ) -> EngineResult<RequirementDto> {
+        self.split_and_save_requirement_with_tracker(
+            req,
+            preferred_model_id,
+            custom_system_prompt,
+            None,
+        )
+        .await
+    }
+
+    async fn split_and_save_requirement_with_tracker(
+        &self,
+        req: SplitRequirementRequest,
+        preferred_model_id: Option<&str>,
+        custom_system_prompt: Option<&str>,
+        tracker: Option<&SplitJobTracker>,
+    ) -> EngineResult<RequirementDto> {
         let content = req.content_md.trim();
         if content.is_empty() {
             return Err(EngineError::BadRequest("需求正文不能为空".to_string()));
@@ -1066,7 +1178,7 @@ impl RequirementService {
         let target_platforms = normalize_platform_list(&req.platforms, &req.default_platform);
         let default_target_url = req.default_target_url.trim().to_string();
 
-        let (split_agent_id, split_agent_name, effective_model_id, effective_prompt) =
+        let (split_agent_id, split_agent_name, effective_model_id, effective_prompt, caps) =
             self.resolve_split_agent_meta(
                 req.agent_id.as_deref(),
                 preferred_model_id,
@@ -1074,26 +1186,59 @@ impl RequirementService {
             )
             .await;
 
-        let (mut mindmap, drafts) = self
-            .generate_mindmap_and_drafts(
+        if let Some(tr) = tracker {
+            tr.report(
+                "drafting",
+                8,
+                0,
+                0,
+                format!(
+                    "已加载拆分 Agent「{}」（{} 个 SKILL / {} 个 MCP 工具），准备解析文档（{} 字）...",
+                    split_agent_name.as_deref().unwrap_or("默认拆分引擎"),
+                    caps.skills.len(),
+                    caps.mcp_tools.len(),
+                    content.chars().count()
+                ),
+            )
+            .await;
+        }
+
+        let (mut mindmap, drafts, split_audits) = self
+            .generate_mindmap_and_drafts_with_progress(
                 &title,
                 content,
                 &target_platforms,
                 &default_target_url,
                 effective_model_id.as_deref(),
                 effective_prompt.as_deref(),
+                &caps,
+                tracker,
             )
             .await?;
 
+        let draft_count = drafts.len() as i32;
+        if let Some(tr) = tracker {
+            tr.report(
+                "saving",
+                92,
+                draft_count,
+                draft_count,
+                format!("正在落库保存需求「{title}」、思维导图与 {draft_count} 条测试用例..."),
+            )
+            .await;
+        }
+
         let req_id = format!("req_{}", ulid::Ulid::generate());
         let now = Utc::now().to_rfc3339();
+        let split_audit_json =
+            serde_json::to_string(&split_audits).unwrap_or_else(|_| "[]".to_string());
 
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO requirements
              (id, title, source_type, source_uri, source_revision, split_agent_id, split_agent_name,
-              mindmap_feishu_url, content_md, mindmap_json, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'rev-1', ?, ?, NULL, ?, NULL, 'draft', ?, ?)",
+              split_mcp_audit_json, mindmap_feishu_url, content_md, mindmap_json, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'rev-1', ?, ?, ?, NULL, ?, NULL, 'draft', ?, ?)",
         )
         .bind(&req_id)
         .bind(&title)
@@ -1101,6 +1246,7 @@ impl RequirementService {
         .bind(req.source_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .bind(split_agent_id.as_deref())
         .bind(split_agent_name.as_deref())
+        .bind(&split_audit_json)
         .bind(content)
         .bind(&now)
         .bind(&now)
@@ -1188,6 +1334,163 @@ impl RequirementService {
         &self,
         req: ResplitRequirementRequest,
     ) -> EngineResult<RequirementDto> {
+        self.resplit_requirement_with_tracker(req, None).await
+    }
+
+    /// 异步提交已有需求的重新拆分任务（立即返回任务记录，后台按阶段写入实时进度并通过事件推送到前端）。
+    pub async fn queue_resplit_job(
+        &self,
+        req: ResplitRequirementRequest,
+    ) -> EngineResult<RequirementImportJobDto> {
+        let existing = self.get_requirement(&req.requirement_id).await?;
+        let active_existing: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM requirement_import_jobs
+             WHERE requirement_id = ? AND state IN ('queued', 'running')
+             LIMIT 1",
+        )
+        .bind(&existing.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if active_existing.is_some() {
+            return Err(EngineError::Conflict(
+                "当前需求已有正在执行的拆分任务，请在进度条中查看实时状态并等待完成".to_string(),
+            ));
+        }
+
+        let existing_platforms: Vec<String> = existing
+            .cases
+            .iter()
+            .filter(|c| !c.archived)
+            .map(|c| c.platform.clone())
+            .collect();
+        let target_platforms = if !req.platforms.is_empty() {
+            normalize_platform_list(&req.platforms, "web")
+        } else if !existing_platforms.is_empty() {
+            normalize_platform_list(&existing_platforms, "web")
+        } else {
+            vec!["web".to_string()]
+        };
+        let platforms_json =
+            serde_json::to_string(&target_platforms).unwrap_or_else(|_| "[\"web\"]".to_string());
+        let next_rev_str = bump_revision_label(&existing.source_revision);
+        let id = format!("rsp_{}", ulid::Ulid::generate());
+        let now = Utc::now().to_rfc3339();
+        let init_msg = format!("已加入后台重新拆分队列（目标版本 {next_rev_str}）...");
+
+        sqlx::query(
+            "INSERT INTO requirement_import_jobs
+             (id, source_ref, source_type, revision, platforms_json, default_target_url,
+              feishu_bot_id, agent_id, state, stage, progress_message, progress_current,
+              progress_total, progress_percent, error_message, requirement_id, created_at, updated_at)
+             VALUES (?, ?, 'resplit', ?, ?, '', ?, ?, 'queued', 'queued', ?, 0, 0, 2, NULL, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&existing.title)
+        .bind(&next_rev_str)
+        .bind(&platforms_json)
+        .bind(req.feishu_bot_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(
+            req.agent_id
+                .as_deref()
+                .or(existing.split_agent_id.as_deref())
+                .filter(|s| !s.trim().is_empty()),
+        )
+        .bind(&init_msg)
+        .bind(&existing.id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        let _ = self.events.send(EngineEvent::DataChanged {
+            domain: "requirement_jobs".to_string(),
+        });
+
+        let svc = self.clone();
+        let job_id = id.clone();
+        tokio::spawn(async move {
+            svc.execute_resplit_job_background(job_id, req).await;
+        });
+
+        let row: ImportJobRow = sqlx::query_as(
+            "SELECT id, source_ref, source_type, revision, platforms_json, state, stage,
+                    progress_message, progress_current, progress_total, progress_percent,
+                    error_message, requirement_id, created_at, updated_at
+             FROM requirement_import_jobs WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
+    }
+
+    async fn execute_resplit_job_background(
+        &self,
+        job_id: String,
+        req: ResplitRequirementRequest,
+    ) {
+        let tracker = SplitJobTracker {
+            pool: self.pool.clone(),
+            events: self.events.clone(),
+            job_id: job_id.clone(),
+        };
+        tracker
+            .report("drafting", 5, 0, 0, "正在初始化重新拆分任务与 Agent 能力...")
+            .await;
+
+        match self
+            .resplit_requirement_with_tracker(req, Some(&tracker))
+            .await
+        {
+            Ok(updated) => {
+                let active_cases = updated.cases.iter().filter(|c| !c.archived).count() as i32;
+                let done_msg = format!(
+                    "重新拆分完成（{}），产出 {} 条测试用例{}",
+                    updated.source_revision,
+                    active_cases,
+                    if updated.mindmap_feishu_url.is_some() {
+                        "，已同步发布飞书白板导图"
+                    } else {
+                        ""
+                    }
+                );
+                self.finish_import_job(
+                    &job_id,
+                    "succeeded",
+                    "done",
+                    100,
+                    active_cases,
+                    active_cases,
+                    &done_msg,
+                    None,
+                    Some(&updated.id),
+                )
+                .await;
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let fail_msg = format!("重新拆分失败：{err_str}");
+                self.finish_import_job(
+                    &job_id,
+                    "failed",
+                    "failed",
+                    0,
+                    0,
+                    0,
+                    &fail_msg,
+                    Some(&err_str),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn resplit_requirement_with_tracker(
+        &self,
+        req: ResplitRequirementRequest,
+        tracker: Option<&SplitJobTracker>,
+    ) -> EngineResult<RequirementDto> {
         let existing = self.get_requirement(&req.requirement_id).await?;
         let existing_platforms: Vec<String> = existing
             .cases
@@ -1209,7 +1512,7 @@ impl RequirementService {
             .map(|c| c.target_url.clone())
             .unwrap_or_default();
 
-        let (split_agent_id, split_agent_name, effective_model_id, effective_prompt) =
+        let (split_agent_id, split_agent_name, effective_model_id, effective_prompt, caps) =
             self.resolve_split_agent_meta(
                 req.agent_id
                     .as_deref()
@@ -1219,19 +1522,52 @@ impl RequirementService {
             )
             .await;
 
-        let (mut mindmap, drafts) = self
-            .generate_mindmap_and_drafts(
+        if let Some(tr) = tracker {
+            tr.report(
+                "drafting",
+                8,
+                0,
+                0,
+                format!(
+                    "已加载拆分 Agent「{}」（{} 个 SKILL / {} 个 MCP 工具），准备解析文档（{} 字）...",
+                    split_agent_name.as_deref().unwrap_or("默认拆分引擎"),
+                    caps.skills.len(),
+                    caps.mcp_tools.len(),
+                    existing.content_md.chars().count()
+                ),
+            )
+            .await;
+        }
+
+        let (mut mindmap, drafts, split_audits) = self
+            .generate_mindmap_and_drafts_with_progress(
                 &existing.title,
                 &existing.content_md,
                 &target_platforms,
                 &default_url,
                 effective_model_id.as_deref(),
                 effective_prompt.as_deref(),
+                &caps,
+                tracker,
             )
             .await?;
 
         let next_rev_str = bump_revision_label(&existing.source_revision);
+        let draft_count = drafts.len() as i32;
+        if let Some(tr) = tracker {
+            tr.report(
+                "saving",
+                92,
+                draft_count,
+                draft_count,
+                format!("正在保存新版本 {next_rev_str}、思维导图与 {draft_count} 条测试用例..."),
+            )
+            .await;
+        }
+
         let now = Utc::now().to_rfc3339();
+        let split_audit_json =
+            serde_json::to_string(&split_audits).unwrap_or_else(|_| "[]".to_string());
 
         let mut tx = self.pool.begin().await?;
         // 清理旧未同步草稿用例（已同步飞书的保留归档以便追溯）
@@ -1317,12 +1653,13 @@ impl RequirementService {
         sqlx::query(
             "UPDATE requirements
              SET source_revision = ?, split_agent_id = ?, split_agent_name = ?,
-                 mindmap_json = ?, status = 'draft', updated_at = ?
+                 split_mcp_audit_json = ?, mindmap_json = ?, status = 'draft', updated_at = ?
              WHERE id = ?",
         )
         .bind(&next_rev_str)
         .bind(split_agent_id.as_deref())
         .bind(split_agent_name.as_deref())
+        .bind(&split_audit_json)
         .bind(&mindmap_json)
         .bind(&now)
         .bind(&existing.id)
@@ -1331,6 +1668,10 @@ impl RequirementService {
         tx.commit().await?;
 
         if req.publish_feishu_mindmap {
+            if let Some(tr) = tracker {
+                tr.report("publishing", 96, 1, 1, "正在发布思维导图至飞书云文档白板...")
+                    .await;
+            }
             let _ = self
                 .publish_feishu_mindmap(&existing.id, req.feishu_bot_id.as_deref())
                 .await;
@@ -1720,8 +2061,9 @@ impl RequirementService {
         sqlx::query(
             "INSERT INTO requirement_import_jobs
              (id, source_ref, source_type, revision, platforms_json, default_target_url,
-              feishu_bot_id, agent_id, state, stage, error_message, requirement_id, created_at, updated_at)
-             VALUES (?, ?, 'feishu_docx', ?, ?, ?, ?, ?, 'queued', 'queued', NULL, NULL, ?, ?)",
+              feishu_bot_id, agent_id, state, stage, progress_message, progress_current,
+              progress_total, progress_percent, error_message, requirement_id, created_at, updated_at)
+             VALUES (?, ?, 'feishu_docx', ?, ?, ?, ?, ?, 'queued', 'queued', '已加入后台飞书导入队列...', 0, 0, 2, NULL, NULL, ?, ?)",
         )
         .bind(&id)
         .bind(&source_ref)
@@ -1735,6 +2077,10 @@ impl RequirementService {
         .execute(&self.pool)
         .await?;
 
+        let _ = self.events.send(EngineEvent::DataChanged {
+            domain: "requirement_jobs".to_string(),
+        });
+
         let svc = self.clone();
         let job_id = id.clone();
         let req_clone = req.clone();
@@ -1744,6 +2090,7 @@ impl RequirementService {
 
         let row: ImportJobRow = sqlx::query_as(
             "SELECT id, source_ref, source_type, revision, platforms_json, state, stage,
+                    progress_message, progress_current, progress_total, progress_percent,
                     error_message, requirement_id, created_at, updated_at
              FROM requirement_import_jobs WHERE id = ?",
         )
@@ -1756,6 +2103,7 @@ impl RequirementService {
     pub async fn list_import_jobs(&self) -> EngineResult<Vec<RequirementImportJobDto>> {
         let rows: Vec<ImportJobRow> = sqlx::query_as(
             "SELECT id, source_ref, source_type, revision, platforms_json, state, stage,
+                    progress_message, progress_current, progress_total, progress_percent,
                     error_message, requirement_id, created_at, updated_at
              FROM requirement_import_jobs
              ORDER BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END ASC, created_at DESC
@@ -1772,7 +2120,14 @@ impl RequirementService {
         req: QueueImportJobRequest,
         platforms: Vec<String>,
     ) {
-        self.update_import_job(&job_id, "running", "reading", None, None).await;
+        let tracker = SplitJobTracker {
+            pool: self.pool.clone(),
+            events: self.events.clone(),
+            job_id: job_id.clone(),
+        };
+        tracker
+            .report("reading", 5, 0, 1, "正在读取飞书文档 / Wiki / 思维笔记正文...")
+            .await;
         let fetched = self
             .feishu_bots
             .fetch_feishu_doc_content(&req.doc_url_or_token, req.feishu_bot_id.as_deref())
@@ -1780,15 +2135,25 @@ impl RequirementService {
         let (title, content) = match fetched {
             Ok(pair) => pair,
             Err(err) => {
-                self.update_import_job(&job_id, "failed", "reading", Some(&err.to_string()), None)
-                    .await;
+                let err_str = err.to_string();
+                self.finish_import_job(
+                    &job_id,
+                    "failed",
+                    "reading",
+                    5,
+                    0,
+                    1,
+                    &format!("读取飞书文档失败：{err_str}"),
+                    Some(&err_str),
+                    None,
+                )
+                .await;
                 return;
             }
         };
 
-        self.update_import_job(&job_id, "running", "drafting", None, None).await;
         let split_res = self
-            .split_and_save_requirement(
+            .split_and_save_requirement_with_tracker(
                 SplitRequirementRequest {
                     title,
                     content_md: content,
@@ -1801,13 +2166,25 @@ impl RequirementService {
                 },
                 None,
                 None,
+                Some(&tracker),
             )
             .await;
         let saved = match split_res {
             Ok(s) => s,
             Err(err) => {
-                self.update_import_job(&job_id, "failed", "drafting", Some(&err.to_string()), None)
-                    .await;
+                let err_str = err.to_string();
+                self.finish_import_job(
+                    &job_id,
+                    "failed",
+                    "drafting",
+                    0,
+                    0,
+                    0,
+                    &format!("需求拆分失败：{err_str}"),
+                    Some(&err_str),
+                    None,
+                )
+                .await;
                 return;
             }
         };
@@ -1821,31 +2198,67 @@ impl RequirementService {
         }
 
         if req.publish_feishu_mindmap {
-            self.update_import_job(&job_id, "running", "publishing", None, None).await;
+            tracker
+                .report("publishing", 96, 1, 1, "正在发布思维导图至飞书云文档白板...")
+                .await;
             let _ = self
                 .publish_feishu_mindmap(&saved.id, req.feishu_bot_id.as_deref())
                 .await;
         }
 
-        self.update_import_job(&job_id, "succeeded", "done", None, Some(&saved.id))
-            .await;
+        let case_count = saved.cases.len() as i32;
+        self.finish_import_job(
+            &job_id,
+            "succeeded",
+            "done",
+            100,
+            case_count,
+            case_count,
+            &format!("飞书文档导入与拆分完成，共生成 {case_count} 条测试用例"),
+            None,
+            Some(&saved.id),
+        )
+        .await;
     }
 
-    async fn update_import_job(
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_import_job(
         &self,
         job_id: &str,
         state: &str,
         stage: &str,
+        progress_percent: i32,
+        progress_current: i32,
+        progress_total: i32,
+        progress_message: &str,
         error_message: Option<&str>,
         requirement_id: Option<&str>,
     ) {
+        let clamped_pct = if state == "failed" && progress_percent == 0 {
+            None
+        } else {
+            Some(progress_percent.clamp(0, 100))
+        };
         let _ = sqlx::query(
             "UPDATE requirement_import_jobs
-             SET state = ?, stage = ?, error_message = ?, requirement_id = COALESCE(?, requirement_id), updated_at = ?
+             SET state = ?, stage = ?,
+                 progress_percent = COALESCE(?, progress_percent),
+                 progress_current = CASE WHEN ? > 0 THEN ? ELSE progress_current END,
+                 progress_total = CASE WHEN ? > 0 THEN ? ELSE progress_total END,
+                 progress_message = ?,
+                 error_message = ?,
+                 requirement_id = COALESCE(?, requirement_id),
+                 updated_at = ?
              WHERE id = ?",
         )
         .bind(state)
         .bind(stage)
+        .bind(clamped_pct)
+        .bind(progress_current)
+        .bind(progress_current)
+        .bind(progress_total)
+        .bind(progress_total)
+        .bind(progress_message)
         .bind(error_message)
         .bind(requirement_id)
         .bind(Utc::now().to_rfc3339())
@@ -1862,34 +2275,46 @@ impl RequirementService {
         agent_id: Option<&str>,
         preferred_model_id: Option<&str>,
         custom_system_prompt: Option<&str>,
-    ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
-        if let Some(aid) = agent_id.filter(|s| !s.trim().is_empty()) {
-            let row: Option<(String, Option<String>, String)> = sqlx::query_as(
-                "SELECT name, model_id, system_prompt FROM agents WHERE id = ?",
-            )
-            .bind(aid)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten();
-            if let Some((name, mid, sp)) = row {
-                return (
-                    Some(aid.to_string()),
-                    Some(name),
-                    preferred_model_id.map(str::to_string).or(mid),
-                    custom_system_prompt.map(str::to_string).or(Some(sp)),
-                );
-            }
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        AgentCapabilityBundle,
+    ) {
+        let caps = resolve_agent_capabilities(
+            &self.pool,
+            &self.skills,
+            &self.mcps,
+            agent_id,
+            "prd",
+            true,
+        )
+        .await;
+        if let Some(ref ag) = caps.agent {
+            return (
+                Some(ag.id.clone()),
+                Some(ag.name.clone()),
+                preferred_model_id
+                    .map(str::to_string)
+                    .or_else(|| ag.model_id.clone()),
+                custom_system_prompt
+                    .map(str::to_string)
+                    .or_else(|| Some(ag.system_prompt.clone())),
+                caps,
+            );
         }
         (
             None,
             Some("需求拆分助手 (ADK-Rust)".to_string()),
             preferred_model_id.map(str::to_string),
             custom_system_prompt.map(str::to_string),
+            caps,
         )
     }
 
-    async fn generate_mindmap_and_drafts(
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_mindmap_and_drafts_with_progress(
         &self,
         title: &str,
         content: &str,
@@ -1897,15 +2322,95 @@ impl RequirementService {
         default_target_url: &str,
         preferred_model_id: Option<&str>,
         custom_system_prompt: Option<&str>,
-    ) -> EngineResult<(PrdMindmapTree, Vec<GeneratedCaseDraft>)> {
+        caps: &AgentCapabilityBundle,
+        tracker: Option<&SplitJobTracker>,
+    ) -> EngineResult<(PrdMindmapTree, Vec<GeneratedCaseDraft>, Vec<AgentToolCallAudit>)> {
+        let mut stage_audits: Vec<AgentToolCallAudit> = Vec::new();
+        if !caps.skills.is_empty() {
+            let names: Vec<&str> = caps.skills.iter().map(|s| s.name.as_str()).collect();
+            stage_audits.push(AgentToolCallAudit {
+                tool_name: "mounted_skills".to_string(),
+                server_name: None,
+                ok: true,
+                duration_ms: 0,
+                summary: format!("已加载 {} 个需求拆解 SKILL：{}", names.len(), names.join("、")),
+            });
+        }
+
         let Some((llm_cfg, adk_llm)) = self.models.resolve_adk_llm(preferred_model_id).await? else {
-            return Ok(deterministic_split_requirement(
+            if let Some(tr) = tracker {
+                tr.report(
+                    "generating",
+                    75,
+                    1,
+                    1,
+                    "未配置远端大模型，正在使用本地确定性规则引擎快速拆解需求...",
+                )
+                .await;
+            }
+            let (tree, drafts) = deterministic_split_requirement(
                 title,
                 content,
                 target_platforms,
                 default_target_url,
-            ));
+            );
+            return Ok((tree, drafts, stage_audits));
         };
+
+        // 结合当前 PRD Agent 挂载的 SKILL 规范 + 只读 MCP 预查结果，让拆分出的用例真实落地前置账号与跨系统造数要求
+        let mut combined_prompt = custom_system_prompt.unwrap_or("").to_string();
+        if !caps.skills.is_empty() {
+            let skills_txt = caps
+                .skills
+                .iter()
+                .map(|s| format!("### SKILL: {}\n{}", s.name, s.content_md.trim()))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            combined_prompt.push_str("\n\n## 已挂载的需求拆解 SKILL 规范\n");
+            combined_prompt.push_str(&skills_txt);
+        }
+        if !caps.mcp_tools.is_empty() {
+            if let Some(tr) = tracker {
+                tr.report(
+                    "mcp_enrich",
+                    10,
+                    0,
+                    caps.mcp_tools.len() as i32,
+                    format!(
+                        "正在通过已挂载的 {} 个只读 MCP 工具检索业务规则与前置数据依赖...",
+                        caps.mcp_tools.len()
+                    ),
+                )
+                .await;
+            }
+            let (mcp_ctx_opt, mcp_audits) = self
+                .enrich_prd_context_via_bound_mcps(title, content, caps, &llm_cfg, Arc::clone(&adk_llm))
+                .await;
+            let mcp_call_count = mcp_audits.len() as i32;
+            stage_audits.extend(mcp_audits);
+            if let Some(tr) = tracker {
+                tr.report(
+                    "mcp_enrich",
+                    16,
+                    mcp_call_count,
+                    mcp_call_count.max(1),
+                    if mcp_call_count > 0 {
+                        format!("MCP 业务上下文补全完成（已调用 {mcp_call_count} 次工具），准备进入需求拆解...")
+                    } else {
+                        "MCP 预查完成，准备进入需求拆解...".to_string()
+                    },
+                )
+                .await;
+            }
+            if let Some(mcp_ctx) = mcp_ctx_opt {
+                combined_prompt.push_str("\n\n## 已通过挂载 MCP 补充的系统业务规则与前置数据依赖\n");
+                combined_prompt.push_str(&mcp_ctx);
+            }
+        }
+        combined_prompt.push_str(
+            "\n\n【前置数据与账号要求】每条测试用例的 preconditions 中请明确指出：所需测试账号角色（如老师/班级1学生/班级2学生/无班级学生）及上游跨系统测试数据准备要求（如备授课创建课时/练习任务项、学生学习程度与自学记录），便于后续自动化造数阶段直接衔接。",
+        );
+        let enriched_prompt = Some(combined_prompt);
 
         let sections = split_sections_with_context(content);
         let char_len = content.chars().count();
@@ -1918,9 +2423,11 @@ impl RequirementService {
                 section_count = sections.len(),
                 model = %llm_cfg.model_name,
                 provider = %llm_cfg.provider,
+                mounted_skills = caps.skills.len(),
+                mounted_mcp_tools = caps.mcp_tools.len(),
                 "starting ADK-Rust semantic segmented PRD coverage split"
             );
-            return split_via_adk_segmented_coverage(
+            let (tree, drafts) = split_via_adk_segmented_coverage(
                 Arc::clone(&adk_llm),
                 &llm_cfg,
                 title,
@@ -1928,11 +2435,24 @@ impl RequirementService {
                 &sections,
                 target_platforms,
                 default_target_url,
-                custom_system_prompt,
+                enriched_prompt.as_deref(),
+                tracker.cloned(),
+                Some(self.decision.clone()),
+            )
+            .await?;
+            return Ok((tree, drafts, stage_audits));
+        }
+
+        if let Some(tr) = tracker {
+            tr.report(
+                "generating",
+                40,
+                0,
+                1,
+                format!("正在调用大模型「{}」进行短文档单轮 ADK 拆解...", llm_cfg.model_name),
             )
             .await;
         }
-
         let (mut tree, drafts) = self
             .split_via_adk_single_pass(
                 adk_llm,
@@ -1941,13 +2461,198 @@ impl RequirementService {
                 content,
                 target_platforms,
                 default_target_url,
-                custom_system_prompt,
+                enriched_prompt.as_deref(),
             )
             .await?;
+        if let Some(tr) = tracker {
+            tr.report(
+                "generating",
+                86,
+                drafts.len() as i32,
+                drafts.len().max(1) as i32,
+                format!("单轮 ADK 拆解完成，共提取 {} 条测试用例", drafts.len()),
+            )
+            .await;
+        }
         if tree.source_coverage.is_none() {
             tree.source_coverage = Some(build_best_effort_coverage(content, &drafts));
         }
-        Ok((tree, drafts))
+        Ok((tree, drafts, stage_audits))
+    }
+
+    /// 需求拆解前的轻量级只读 MCP 知识补全阶段（最多 4 轮工具调用 / 35s 预算）：
+    /// 主动利用 PRD Agent 挂载的知识库/代码图谱/数据库只读 MCP 补充线上现状、接口字段与造数前置依赖，并返回完整调用审计记录。
+    async fn enrich_prd_context_via_bound_mcps(
+        &self,
+        title: &str,
+        content: &str,
+        caps: &AgentCapabilityBundle,
+        llm_cfg: &ResolvedLlmConfig,
+        adk_llm: Arc<dyn adk_rust::Llm>,
+    ) -> (Option<String>, Vec<AgentToolCallAudit>) {
+        let audits: Arc<Mutex<Vec<AgentToolCallAudit>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut gen_cfg = GenerateContentConfig {
+            temperature: Some(0.1),
+            max_output_tokens: Some(1500),
+            ..GenerateContentConfig::default()
+        };
+        if llm_cfg.provider.eq_ignore_ascii_case("deepseek")
+            || llm_cfg.model_name.to_ascii_lowercase().contains("deepseek")
+        {
+            adk_rust::RequestOptions::default()
+                .with_effort(adk_rust::EffortLevel::Low)
+                .apply(&mut gen_cfg);
+        }
+
+        let cap_block = caps.build_instruction_block(
+            "当前处于【需求拆解前 MCP 上下文补全阶段】：请最多调用 1~3 次最相关的只读 MCP 工具（如搜索业务知识/Wiki/接口契约/数据表结构），提炼出对拆分测试用例与规划前置造数最有价值的 3~8 条关键事实后直接输出简明中文要点；若无命中也请直接简短回复。",
+        );
+        let mut builder = LlmAgentBuilder::new("prd_mcp_enricher")
+            .description("Read-only MCP context enricher before PRD splitting")
+            .static_instruction(format!(
+                "你是需求拆解前置知识检索助手。\n\n{cap_block}\n\n只调用只读查询工具，绝不执行写操作，最终输出不超过 800 字的结构化业务与数据依赖补充要点。"
+            ))
+            .model(Arc::clone(&adk_llm))
+            .generate_content_config(gen_cfg)
+            .max_iterations(4)
+            .tool_execution_strategy(ToolExecutionStrategy::Sequential);
+
+        if !caps.skills.is_empty() {
+            builder = builder.tool(Arc::new(ReadSkillReferenceAdkTool {
+                storage: self.storage.clone(),
+                skills: caps.skills.clone(),
+                audits: Arc::clone(&audits),
+            }));
+        }
+        // P1：当挂载 MCP 工具超过 14 个时，使用 System 1 决策模型按需求主题筛选最相关的只读工具子集
+        let routed_tools = if caps.mcp_tools.len() > 14 {
+            let route_ctx = format!(
+                "需求拆解前置只读知识检索：{title}\n{}",
+                content.chars().take(600).collect::<String>()
+            );
+            if let Some(routing) = self
+                .decision
+                .select_relevant_mcp_tools(&route_ctx, &caps.mcp_tools, 14)
+                .await
+            {
+                audits.lock().await.push(AgentToolCallAudit {
+                    tool_name: "jev_mcp_routing".to_string(),
+                    server_name: Some(routing.model.clone()),
+                    ok: true,
+                    duration_ms: routing.latency_ms as i64,
+                    summary: format!(
+                        "System 1 决策路由：从 {} 个 MCP 工具裁剪保留 {} 个高相关工具",
+                        routing.total_tools,
+                        routing.kept_indices.len()
+                    ),
+                });
+                routing
+                    .kept_indices
+                    .into_iter()
+                    .filter_map(|i| caps.mcp_tools.get(i).cloned())
+                    .collect::<Vec<_>>()
+            } else {
+                caps.mcp_tools.clone()
+            }
+        } else {
+            caps.mcp_tools.clone()
+        };
+        for desc in &routed_tools {
+            builder = builder.tool(Arc::new(McpProxyAdkTool {
+                descriptor: desc.clone(),
+                mcps: self.mcps.clone(),
+                audits: Arc::clone(&audits),
+                read_only_guard: true,
+                decision: None,
+                intent_context: String::new(),
+            }));
+        }
+
+        let Ok(agent) = builder.build() else {
+            return (None, Vec::new());
+        };
+        let session_service: Arc<dyn SessionService> = Arc::new(InMemorySessionService::new());
+        let sid_str = format!("prd_mcp_{}", ulid::Ulid::generate());
+        if session_service
+            .create(CreateRequest {
+                app_name: "ai-workbench-prd-enrich".to_string(),
+                user_id: "local_user".to_string(),
+                session_id: Some(sid_str.clone()),
+                state: HashMap::new(),
+            })
+            .await
+            .is_err()
+        {
+            return (None, Vec::new());
+        }
+        let Ok(runner) = Runner::builder()
+            .app_name("ai-workbench-prd-enrich")
+            .agent(Arc::new(agent))
+            .session_service(session_service)
+            .build()
+        else {
+            return (None, Vec::new());
+        };
+
+        let prompt = format!(
+            "待拆解需求标题：{title}\n需求摘要（前 1600 字）：\n{}\n\n请先尝试调用已挂载的只读 MCP 工具查询相关的线上业务知识、接口口径或测试数据表结构，总结出 3~8 条对用例拆分和前置造数有直接帮助的关键事实。",
+            content.chars().take(1600).collect::<String>()
+        );
+        let (Ok(user_id), Ok(session_id)) = (
+            UserId::try_from("local_user"),
+            SessionId::try_from(sid_str.as_str()),
+        ) else {
+            return (None, Vec::new());
+        };
+        let Ok(invocation) = runner
+            .start_with_config(
+                user_id,
+                session_id,
+                Content::new("user").with_text(prompt),
+                Some(RunConfig::builder().streaming_mode(StreamingMode::None).build()),
+            )
+            .await
+        else {
+            return (None, Vec::new());
+        };
+
+        let mut stream = invocation.into_events();
+        let mut final_text = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(35), async {
+            while let Some(ev) = stream.next().await {
+                if let Ok(ev) = ev {
+                    if ev.llm_response.error_message.is_some() {
+                        break;
+                    }
+                    if ev.author != "user" {
+                        if let Some(ref c) = ev.llm_response.content {
+                            if !c.has_function_calls() {
+                                let t: String = c
+                                    .parts
+                                    .iter()
+                                    .filter_map(|p| p.text())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if !t.trim().is_empty() {
+                                    final_text = t;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        let collected_audits = audits.lock().await.clone();
+        info!(title = %title, mcp_calls = collected_audits.len(), enriched_chars = final_text.chars().count(), "completed PRD read-only MCP enrichment");
+        let trimmed = final_text.trim();
+        let ctx_opt = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(1600).collect())
+        };
+        (ctx_opt, collected_audits)
     }
 
     async fn split_via_adk_single_pass(
@@ -2107,6 +2812,7 @@ fn sanitize_split_persona(custom_system_prompt: Option<&str>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn split_via_adk_segmented_coverage(
     adk_llm: Arc<dyn adk_rust::Llm>,
     llm_cfg: &ResolvedLlmConfig,
@@ -2116,6 +2822,8 @@ async fn split_via_adk_segmented_coverage(
     target_platforms: &[String],
     default_target_url: &str,
     custom_system_prompt: Option<&str>,
+    tracker: Option<SplitJobTracker>,
+    decision: Option<DecisionService>,
 ) -> EngineResult<(PrdMindmapTree, Vec<GeneratedCaseDraft>)> {
     let persona = sanitize_split_persona(custom_system_prompt);
     let explicit_ids = extract_explicit_acceptance_ids(full_content);
@@ -2125,6 +2833,21 @@ async fn split_via_adk_segmented_coverage(
             .map(str::to_string)
             .collect(),
     );
+
+    let total_sections = sections.len();
+    if let Some(ref tr) = tracker {
+        tr.report(
+            "planning",
+            18,
+            0,
+            total_sections as i32,
+            format!(
+                "已按章节语义切分为 {total_sections} 段（模型：{}），开始并发规划与独立查漏（0/{total_sections} 段）...",
+                llm_cfg.model_name
+            ),
+        )
+        .await;
+    }
 
     let plan_sys = format!(
         "{persona}\n\
@@ -2146,6 +2869,9 @@ async fn split_via_adk_segmented_coverage(
         只输出合法 JSON 对象：{{\"points\":[{{\"module\":\"业务模块名\",\"scenario\":\"具体场景名\",\"behavior\":\"遗漏的可验证业务规则\",\"source_line\":343}}],\"no_testable_reason\":null}}"
     );
 
+    let planned_sections_done = Arc::new(AtomicUsize::new(0));
+    let total_points_found = Arc::new(AtomicUsize::new(0));
+
     let section_results: Vec<(usize, Vec<PlannedPoint>)> = stream::iter(0..sections.len())
         .map(|idx| {
             let sec = sections[idx].clone();
@@ -2156,6 +2882,10 @@ async fn split_via_adk_segmented_coverage(
             let explicit_ids = explicit_ids.clone();
             let all_doc_lines = Arc::clone(&all_doc_lines);
             let title = title.to_string();
+            let sec_tracker = tracker.clone();
+            let sec_decision = decision.clone();
+            let done_counter = Arc::clone(&planned_sections_done);
+            let pts_counter = Arc::clone(&total_points_found);
             async move {
                 let source_lines: Vec<(usize, String)> = sec
                     .content
@@ -2165,7 +2895,54 @@ async fn split_via_adk_segmented_coverage(
                     .map(|(i, line)| (sec.start_line + i, line.trim().to_string()))
                     .collect();
                 if source_lines.is_empty() {
+                    let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    let pts = pts_counter.load(Ordering::Relaxed);
+                    if let Some(ref tr) = sec_tracker {
+                        let pct = 18 + ((done * 40) / total_sections.max(1)) as i32;
+                        tr.report(
+                            "planning",
+                            pct,
+                            done as i32,
+                            total_sections as i32,
+                            format!("语义分段规划与查漏：已完成 {done}/{total_sections} 段（累计提取 {pts} 个验收点）"),
+                        )
+                        .await;
+                    }
                     return Ok::<(usize, Vec<PlannedPoint>), EngineError>((idx, Vec::new()));
+                }
+
+                // P2：使用 System 1 决策模型做超高置信度非功能段预过滤（仅跳过纯目录/变更记录/元信息表，加速长文档拆分）
+                if let Some(ref dec) = sec_decision {
+                    if let Some(pre) = dec
+                        .screen_prd_section_testability(&title, &sec.context_heading, sec.content)
+                        .await
+                    {
+                        if pre.should_skip_section() {
+                            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            let pts = pts_counter.load(Ordering::Relaxed);
+                            info!(
+                                section = sec.index,
+                                kind = %pre.section_kind,
+                                conf = pre.section_kind_conf,
+                                latency_ms = pre.latency_ms,
+                                "Jev System 1 pre-screened non-testable PRD section; skipped System 2 planning"
+                            );
+                            if let Some(ref tr) = sec_tracker {
+                                let pct = 18 + ((done * 40) / total_sections.max(1)) as i32;
+                                tr.report(
+                                    "planning",
+                                    pct,
+                                    done as i32,
+                                    total_sections as i32,
+                                    format!(
+                                        "语义分段规划与查漏：已完成 {done}/{total_sections} 段（累计提取 {pts} 个验收点 · Jev 已快速跳过非功能段）"
+                                    ),
+                                )
+                                .await;
+                            }
+                            return Ok::<(usize, Vec<PlannedPoint>), EngineError>((idx, Vec::new()));
+                        }
+                    }
                 }
 
                 let first_resp = plan_section_with_recovery(
@@ -2230,6 +3007,22 @@ async fn split_via_adk_segmented_coverage(
                         sec.index
                     )));
                 }
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                let pts = pts_counter.fetch_add(planned.len(), Ordering::Relaxed) + planned.len();
+                if let Some(ref tr) = sec_tracker {
+                    let pct = 18 + ((done * 40) / total_sections.max(1)) as i32;
+                    let sec_label: String = sec.context_heading.chars().take(28).collect();
+                    tr.report(
+                        "planning",
+                        pct,
+                        done as i32,
+                        total_sections as i32,
+                        format!(
+                            "语义分段规划与查漏：已完成 {done}/{total_sections} 段（累计提取 {pts} 个验收点 · 最新完成：{sec_label}）"
+                        ),
+                    )
+                    .await;
+                }
                 info!(
                     section = sec.index,
                     context = %sec.context_heading,
@@ -2290,12 +3083,30 @@ async fn split_via_adk_segmented_coverage(
         start = end;
     }
 
+    let total_points = plan.len();
+    let total_batches = batch_jobs.len();
+    if let Some(ref tr) = tracker {
+        tr.report(
+            "generating",
+            60,
+            0,
+            total_batches as i32,
+            format!(
+                "分段规划与查漏完成（共提取 {total_points} 个验收点），开始分 {total_batches} 批并发生成测试用例（0/{total_batches} 批）..."
+            ),
+        )
+        .await;
+    }
+
     let section_text_map: Arc<HashMap<usize, (String, String)>> = Arc::new(
         sections
             .iter()
             .map(|s| (s.index, (s.context_heading.clone(), s.content.to_string())))
             .collect(),
     );
+
+    let done_batches = Arc::new(AtomicUsize::new(0));
+    let done_cases = Arc::new(AtomicUsize::new(0));
 
     let batches: Vec<Vec<Value>> = stream::iter(batch_jobs)
         .map(|(sec_idx, batch)| {
@@ -2304,12 +3115,16 @@ async fn split_via_adk_segmented_coverage(
             let gen_sys = gen_sys.clone();
             let title = title.to_string();
             let sec_map = Arc::clone(&section_text_map);
+            let batch_tracker = tracker.clone();
+            let done_batches_ref = Arc::clone(&done_batches);
+            let done_cases_ref = Arc::clone(&done_cases);
+            let batch_len = batch.len();
             async move {
                 let (sec_ctx, sec_src) = sec_map
                     .get(&sec_idx)
                     .cloned()
                     .unwrap_or_default();
-                generate_batch_with_recovery(
+                let res = generate_batch_with_recovery(
                     llm,
                     &cfg,
                     &gen_sys,
@@ -2319,7 +3134,23 @@ async fn split_via_adk_segmented_coverage(
                     batch,
                     0,
                 )
-                .await
+                .await?;
+                let b_done = done_batches_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                let c_done = done_cases_ref.fetch_add(batch_len, Ordering::Relaxed) + batch_len;
+                if let Some(ref tr) = batch_tracker {
+                    let pct = 60 + ((b_done * 30) / total_batches.max(1)) as i32;
+                    tr.report(
+                        "generating",
+                        pct,
+                        b_done as i32,
+                        total_batches as i32,
+                        format!(
+                            "并发生成测试用例：已完成 {b_done}/{total_batches} 批（已生成 {c_done}/{total_points} 条用例）"
+                        ),
+                    )
+                    .await;
+                }
+                Ok::<Vec<Value>, EngineError>(res)
             }
         })
         .buffered(PARALLEL_REQUESTS)

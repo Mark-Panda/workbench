@@ -22,10 +22,16 @@ use local_engine::requirements::{
 };
 use local_engine::skills::{ImportSkillArchiveResult, SkillDto, UpsertSkillRequest};
 use local_engine::test_credentials::{CreateTestCredentialRequest, TestCredentialDto};
+use local_engine::test_data::{
+    ExecuteTestDataPlanRequest, GenerateTestDataPlanRequest, ImportFeishuAccountsRequest,
+    ImportFeishuAccountsResultDto, PublishDataPlanFeishuRequest, PublishDataPlanFeishuResultDto,
+    TestAccountBindingDto, TestDataItemDto, TestDataPlanDetailDto, TestDataPlanDto,
+    UpsertTestDataItemRequest,
+};
 use local_engine::test_runs::{
     BatchExecuteResultDto, DeviceFailureDiagnosisDto, ExecuteBatchTestRequest,
-    ExecuteDeviceTestRequest, ExecuteWebTestRequest, ExportRunReportResultDto, TestRunDetailDto,
-    TestRunSummaryDto,
+    ExecuteDeviceTestRequest, ExecuteWebTestRequest, ExportRunReportResultDto, TestBatchDto,
+    TestRunDetailDto, TestRunSummaryDto,
 };
 use local_engine::wasm_assertions::{
     execute_wasm_assertion, WasmAssertionRequest, WasmAssertionResult,
@@ -766,6 +772,18 @@ async fn requirements_resplit(
 }
 
 #[tauri::command]
+async fn requirements_queue_resplit_job(
+    engine: State<'_, LocalEngine>,
+    payload: ResplitRequirementRequest,
+) -> Result<RequirementImportJobDto, String> {
+    engine
+        .requirements
+        .queue_resplit_job(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn requirements_publish_feishu_mindmap(
     engine: State<'_, LocalEngine>,
     requirement_id: String,
@@ -1073,6 +1091,133 @@ async fn test_credentials_delete(
 }
 
 // ============================================================================
+// 阶段二：跨系统测试数据构造与飞书账本 IPC
+// ============================================================================
+
+#[tauri::command]
+async fn test_data_list_plans(
+    engine: State<'_, LocalEngine>,
+    requirement_id: Option<String>,
+) -> Result<Vec<TestDataPlanDto>, String> {
+    engine
+        .test_data
+        .list_plans(requirement_id.as_deref())
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_get_plan(
+    engine: State<'_, LocalEngine>,
+    plan_id: String,
+) -> Result<TestDataPlanDetailDto, String> {
+    engine
+        .test_data
+        .get_plan_detail(&plan_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_delete_plan(
+    engine: State<'_, LocalEngine>,
+    plan_id: String,
+) -> Result<(), String> {
+    engine
+        .test_data
+        .delete_plan(&plan_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_import_feishu_accounts(
+    engine: State<'_, LocalEngine>,
+    payload: ImportFeishuAccountsRequest,
+) -> Result<ImportFeishuAccountsResultDto, String> {
+    engine
+        .test_data
+        .import_accounts_from_feishu_doc(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_generate_plan(
+    engine: State<'_, LocalEngine>,
+    payload: GenerateTestDataPlanRequest,
+) -> Result<TestDataPlanDetailDto, String> {
+    engine
+        .test_data
+        .generate_plan_for_requirement(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_upsert_item(
+    engine: State<'_, LocalEngine>,
+    plan_id: String,
+    payload: UpsertTestDataItemRequest,
+) -> Result<TestDataItemDto, String> {
+    engine
+        .test_data
+        .upsert_item(&plan_id, payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_update_accounts(
+    engine: State<'_, LocalEngine>,
+    plan_id: String,
+    bindings: Vec<TestAccountBindingDto>,
+) -> Result<TestDataPlanDetailDto, String> {
+    engine
+        .test_data
+        .update_plan_account_bindings(&plan_id, bindings)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_delete_item(
+    engine: State<'_, LocalEngine>,
+    plan_id: String,
+    item_id: String,
+) -> Result<(), String> {
+    engine
+        .test_data
+        .delete_item(&plan_id, &item_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_execute_plan(
+    engine: State<'_, LocalEngine>,
+    payload: ExecuteTestDataPlanRequest,
+) -> Result<TestDataPlanDetailDto, String> {
+    engine
+        .test_data
+        .execute_plan(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_data_publish_feishu(
+    engine: State<'_, LocalEngine>,
+    payload: PublishDataPlanFeishuRequest,
+) -> Result<PublishDataPlanFeishuResultDto, String> {
+    engine
+        .test_data
+        .publish_plan_to_feishu(payload)
+        .await
+        .map_err(map_err)
+}
+
+// ============================================================================
 // 测试用例自动化测试 IPC
 // ============================================================================
 
@@ -1147,6 +1292,54 @@ async fn test_runs_execute_batch(
     engine
         .test_runs
         .execute_batch_tests(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_runs_start_batch(
+    engine: State<'_, LocalEngine>,
+    payload: ExecuteBatchTestRequest,
+) -> Result<TestBatchDto, String> {
+    engine
+        .test_runs
+        .start_batch_tests(payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_runs_list_batches(
+    engine: State<'_, LocalEngine>,
+    limit: Option<i64>,
+) -> Result<Vec<TestBatchDto>, String> {
+    engine
+        .test_runs
+        .list_batches(limit.unwrap_or(30))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_runs_get_batch(
+    engine: State<'_, LocalEngine>,
+    batch_id: String,
+) -> Result<TestBatchDto, String> {
+    engine
+        .test_runs
+        .get_batch(&batch_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn test_runs_cancel_batch(
+    engine: State<'_, LocalEngine>,
+    batch_id: String,
+) -> Result<bool, String> {
+    engine
+        .test_runs
+        .cancel_batch(&batch_id)
         .await
         .map_err(map_err)
 }
@@ -1346,6 +1539,7 @@ pub fn run() {
             requirements_split,
             requirements_split_feishu_doc,
             requirements_resplit,
+            requirements_queue_resplit_job,
             requirements_publish_feishu_mindmap,
             requirements_queue_import_job,
             requirements_list_import_jobs,
@@ -1371,11 +1565,25 @@ pub fn run() {
             test_credentials_list,
             test_credentials_create,
             test_credentials_delete,
+            test_data_list_plans,
+            test_data_get_plan,
+            test_data_delete_plan,
+            test_data_import_feishu_accounts,
+            test_data_generate_plan,
+            test_data_upsert_item,
+            test_data_update_accounts,
+            test_data_delete_item,
+            test_data_execute_plan,
+            test_data_publish_feishu,
             test_runs_list,
             test_runs_detail,
             test_runs_execute_web,
             test_runs_execute_device,
             test_runs_execute_batch,
+            test_runs_start_batch,
+            test_runs_list_batches,
+            test_runs_get_batch,
+            test_runs_cancel_batch,
             test_runs_cancel,
             test_runs_diagnose_failure,
             test_runs_export_report,

@@ -20,6 +20,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{broadcast, Mutex};
 
 use crate::adk_runtime::{build_intra_compaction_config, InstrumentedLlmEventSummarizer};
+use crate::agent_runtime::resolve_agent_capabilities;
 use crate::agents::{AgentDto, AgentService};
 use crate::error::{EngineError, EngineResult};
 use crate::feishu_bots::FeishuBotService;
@@ -27,6 +28,10 @@ use crate::mcp::{McpService, ResolvedMcpServer};
 use crate::models::{LlmToolSpec, ModelService};
 use crate::requirements::{RequirementService, SplitRequirementRequest};
 use crate::skills::SkillService;
+use crate::test_data::{
+    ExecuteTestDataPlanRequest, GenerateTestDataPlanRequest, ImportFeishuAccountsRequest,
+    PublishDataPlanFeishuRequest, TestDataService,
+};
 use crate::test_runs::{ExecuteDeviceTestRequest, ExecuteWebTestRequest, TestRunService};
 use crate::EngineEvent;
 
@@ -150,6 +155,7 @@ pub struct AgentChatService {
     mcps: McpService,
     models: ModelService,
     requirements: RequirementService,
+    test_data: TestDataService,
     test_runs: TestRunService,
     feishu_bots: FeishuBotService,
     edge: EdgeRuntime,
@@ -166,6 +172,7 @@ impl AgentChatService {
         mcps: McpService,
         models: ModelService,
         requirements: RequirementService,
+        test_data: TestDataService,
         test_runs: TestRunService,
         feishu_bots: FeishuBotService,
         edge: EdgeRuntime,
@@ -179,6 +186,7 @@ impl AgentChatService {
             mcps,
             models,
             requirements,
+            test_data,
             test_runs,
             feishu_bots,
             edge,
@@ -280,42 +288,29 @@ impl AgentChatService {
         user_input: &str,
         current_user_msg_id: &str,
     ) -> (String, Vec<ToolExecutionRecord>) {
-        let bound_skills = self
-            .skills
-            .get_skills_by_ids(&agent.bound_skill_ids)
-            .await
-            .unwrap_or_default();
-        let bound_mcps = self
-            .mcps
-            .resolve_servers_by_ids(&agent.bound_mcp_ids)
-            .await
-            .unwrap_or_default();
+        let caps = resolve_agent_capabilities(
+            &self.pool,
+            &self.skills,
+            &self.mcps,
+            Some(&agent.id),
+            &agent.category,
+            true,
+        )
+        .await;
+        let bound_skills = caps.skills.clone();
 
         let mut tools = build_builtin_tools_for_category(&agent.category);
         let mut mcp_tool_route: HashMap<String, (ResolvedMcpServer, String)> = HashMap::new();
-        for srv in &bound_mcps {
-            for t in &srv.dto.discovered_tools {
-                if srv
-                    .dto
-                    .tool_policies
-                    .get(&t.name)
-                    .map(String::as_str)
-                    == Some("blocked")
-                {
-                    continue;
-                }
-                let exposed_name = format!(
-                    "mcp__{}__{}",
-                    sanitize_tool_ident(&srv.dto.id),
-                    sanitize_tool_ident(&t.name)
-                );
-                tools.push(LlmToolSpec {
-                    name: exposed_name.clone(),
-                    description: format!("[MCP:{}] {}", srv.dto.name, t.description),
-                    parameters: t.input_schema.clone(),
-                });
-                mcp_tool_route.insert(exposed_name, (srv.clone(), t.name.clone()));
-            }
+        for item in &caps.mcp_tools {
+            tools.push(LlmToolSpec {
+                name: item.exposed_name.clone(),
+                description: format!("[MCP:{}] {}", item.server.dto.name, item.tool.description),
+                parameters: item.tool.input_schema.clone(),
+            });
+            mcp_tool_route.insert(
+                item.exposed_name.clone(),
+                (item.server.clone(), item.tool.name.clone()),
+            );
         }
 
         let resolved_adk = self
@@ -342,27 +337,11 @@ impl AgentChatService {
                 self.storage.root_dir().display()
             ),
         ];
-        if !bound_skills.is_empty() {
-            let mut sk_text = String::from("## 已绑定的 SKILL 执行规范\n");
-            for sk in &bound_skills {
-                sk_text.push_str(&format!("\n### {}\n{}\n", sk.name, sk.content_md));
-                if let Some(ref bundle_dir) = sk.bundle_dir {
-                    let extras: Vec<&str> = sk
-                        .bundled_files
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|p| !p.eq_ignore_ascii_case("skill.md"))
-                        .collect();
-                    if !extras.is_empty() {
-                        sk_text.push_str(&format!(
-                            "\n附带资源目录（只读参考，受控存储于 {}）：{}\n",
-                            bundle_dir,
-                            extras.join(", ")
-                        ));
-                    }
-                }
-            }
-            system_sections.push(sk_text);
+        let caps_hint = caps.build_instruction_block(
+            "请在对话与任务执行过程中主动调用上述挂载的 MCP 工具和 SKILL 规范",
+        );
+        if !caps_hint.trim().is_empty() {
+            system_sections.push(caps_hint);
         }
 
         // 取出本次消息之前的最近 12 条持久化对话历史，通过 ADK history_processor 注入多轮上下文
@@ -1100,6 +1079,10 @@ impl AgentChatService {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     agent_id: Some(agent.id.clone()),
+                    data_plan_id: args
+                        .get("data_plan_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 };
                 match self.test_runs.execute_web_test(req).await {
                     Ok(detail) => {
@@ -1172,6 +1155,14 @@ impl AgentChatService {
                         .get("target_url")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    target_app_bundle: args
+                        .get("target_app_bundle")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    data_plan_id: args
+                        .get("data_plan_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     agent_id: Some(agent.id.clone()),
                     mode: args
                         .get("mode")
@@ -1237,6 +1228,269 @@ impl AgentChatService {
                             image_data_url: None,
                         },
                         err.to_string(),
+                    ),
+                }
+            }
+            "list_test_data_plans" => {
+                let req_id = args.get("requirement_id").and_then(Value::as_str);
+                match self.test_data.list_plans(req_id).await {
+                    Ok(plans) => {
+                        let summary = format!("共查询到 {} 份测试数据造数计划", plans.len());
+                        (
+                            ToolExecutionRecord {
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                                ok: true,
+                                summary,
+                                navigate_target: Some("requirements".to_string()),
+                                image_data_url: None,
+                            },
+                            serde_json::to_string_pretty(&plans).unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => (
+                        ToolExecutionRecord {
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            ok: false,
+                            summary: e.to_string(),
+                            navigate_target: Some("requirements".to_string()),
+                            image_data_url: None,
+                        },
+                        e.to_string(),
+                    ),
+                }
+            }
+            "import_feishu_test_accounts" => {
+                let req = ImportFeishuAccountsRequest {
+                    doc_url_or_token: args
+                        .get("doc_url_or_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    environment: args
+                        .get("environment")
+                        .and_then(Value::as_str)
+                        .unwrap_or("test")
+                        .to_string(),
+                    default_password: args
+                        .get("default_password")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    target_scope_prefix: args
+                        .get("target_scope_prefix")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    feishu_bot_id: agent.feishu_bot_id.clone(),
+                };
+                match self.test_data.import_accounts_from_feishu_doc(req).await {
+                    Ok(res) => {
+                        let summary = format!(
+                            "已从飞书文档「{}」解析 {} 个{}环境账号（新增加密 {}，复用 {}）",
+                            res.doc_title, res.parsed_count, res.environment, res.created_count, res.reused_count
+                        );
+                        (
+                            ToolExecutionRecord {
+                                tool_name: tool_name.to_string(),
+                                arguments: json!({
+                                    "doc_url_or_token": args.get("doc_url_or_token"),
+                                    "environment": args.get("environment")
+                                }),
+                                ok: true,
+                                summary,
+                                navigate_target: Some("requirements".to_string()),
+                                image_data_url: None,
+                            },
+                            serde_json::to_string_pretty(&res).unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => (
+                        ToolExecutionRecord {
+                            tool_name: tool_name.to_string(),
+                            arguments: json!({ "doc_url_or_token": args.get("doc_url_or_token") }),
+                            ok: false,
+                            summary: e.to_string(),
+                            navigate_target: Some("requirements".to_string()),
+                            image_data_url: None,
+                        },
+                        e.to_string(),
+                    ),
+                }
+            }
+            "generate_test_data_plan" => {
+                let req = GenerateTestDataPlanRequest {
+                    requirement_id: args
+                        .get("requirement_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    name: args.get("name").and_then(Value::as_str).map(str::to_string),
+                    environment: args
+                        .get("environment")
+                        .and_then(Value::as_str)
+                        .unwrap_or("test")
+                        .to_string(),
+                    account_source_doc_url: args
+                        .get("account_source_doc_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    default_password: args
+                        .get("default_password")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    test_case_ids: args
+                        .get("test_case_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    agent_id: Some(agent.id.clone()),
+                    extra_instructions: args
+                        .get("extra_instructions")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                };
+                match self.test_data.generate_plan_for_requirement(req).await {
+                    Ok(detail) => {
+                        let summary = format!(
+                            "已生成造数计划「{}」（{} 条造数任务，{} 个账号角色）",
+                            detail.plan.name,
+                            detail.items.len(),
+                            detail.plan.account_bindings.len()
+                        );
+                        (
+                            ToolExecutionRecord {
+                                tool_name: tool_name.to_string(),
+                                arguments: json!({
+                                    "requirement_id": args.get("requirement_id"),
+                                    "environment": args.get("environment")
+                                }),
+                                ok: true,
+                                summary,
+                                navigate_target: Some("requirements".to_string()),
+                                image_data_url: None,
+                            },
+                            serde_json::to_string_pretty(&detail).unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => (
+                        ToolExecutionRecord {
+                            tool_name: tool_name.to_string(),
+                            arguments: json!({ "requirement_id": args.get("requirement_id") }),
+                            ok: false,
+                            summary: e.to_string(),
+                            navigate_target: Some("requirements".to_string()),
+                            image_data_url: None,
+                        },
+                        e.to_string(),
+                    ),
+                }
+            }
+            "execute_test_data_plan" => {
+                let req = ExecuteTestDataPlanRequest {
+                    plan_id: args
+                        .get("plan_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    item_ids: args
+                        .get("item_ids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    device_ref: args
+                        .get("device_ref")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    target_app_bundle: args
+                        .get("target_app_bundle")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    agent_id: Some(agent.id.clone()),
+                    auto_sync_feishu: args
+                        .get("auto_sync_feishu")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    feishu_bot_id: agent.feishu_bot_id.clone(),
+                };
+                match self.test_data.execute_plan(req).await {
+                    Ok(detail) => {
+                        let summary = format!(
+                            "造数执行完成 [{}]：就绪 {}/{} 项",
+                            detail.plan.status, detail.plan.ready_items, detail.plan.total_items
+                        );
+                        (
+                            ToolExecutionRecord {
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                                ok: detail.plan.failed_items == 0,
+                                summary,
+                                navigate_target: Some("requirements".to_string()),
+                                image_data_url: None,
+                            },
+                            serde_json::to_string_pretty(&detail).unwrap_or_default(),
+                        )
+                    }
+                    Err(e) => (
+                        ToolExecutionRecord {
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            ok: false,
+                            summary: e.to_string(),
+                            navigate_target: Some("requirements".to_string()),
+                            image_data_url: None,
+                        },
+                        e.to_string(),
+                    ),
+                }
+            }
+            "publish_data_plan_to_feishu" => {
+                let req = PublishDataPlanFeishuRequest {
+                    plan_id: args
+                        .get("plan_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    feishu_bot_id: agent.feishu_bot_id.clone(),
+                    existing_doc_token: args
+                        .get("existing_doc_token")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    title: args.get("title").and_then(Value::as_str).map(str::to_string),
+                };
+                match self.test_data.publish_plan_to_feishu(req).await {
+                    Ok(res) => (
+                        ToolExecutionRecord {
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            ok: res.synced_to_feishu,
+                            summary: res.message.clone(),
+                            navigate_target: Some("requirements".to_string()),
+                            image_data_url: None,
+                        },
+                        serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    ),
+                    Err(e) => (
+                        ToolExecutionRecord {
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            ok: false,
+                            summary: e.to_string(),
+                            navigate_target: Some("requirements".to_string()),
+                            image_data_url: None,
+                        },
+                        e.to_string(),
                     ),
                 }
             }
@@ -1750,11 +2004,96 @@ fn build_builtin_tools_for_category(category: &str) -> Vec<LlmToolSpec> {
         }),
     };
 
+    let tool_list_data_plans = LlmToolSpec {
+        name: "list_test_data_plans".to_string(),
+        description: "查询本地已保存的测试数据造数计划与就绪进度（可按 requirement_id 过滤）。".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "requirement_id": { "type": "string" }
+            }
+        }),
+    };
+    let tool_import_feishu_accounts = LlmToolSpec {
+        name: "import_feishu_test_accounts".to_string(),
+        description: "从飞书测试账号文档（Docx/Wiki）解析指定环境（如 test）的账号清单，并使用 AES-256-GCM 批量加密入库本地测试凭据库。".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "doc_url_or_token": { "type": "string", "description": "飞书测试账号文档链接或 token" },
+                "environment": { "type": "string", "enum": ["test", "staging", "prod", "all"] },
+                "default_password": { "type": "string", "description": "统一默认密码（将立即加密落库，绝不明文落日志）" },
+                "target_scope_prefix": { "type": "string" }
+            },
+            "required": ["doc_url_or_token", "default_password"]
+        }),
+    };
+    let tool_gen_data_plan = LlmToolSpec {
+        name: "generate_test_data_plan".to_string(),
+        description: "依据需求与测试用例，调用当前挂载的 MCP/SKILL 规划跨系统造数步骤（备授课建课布置、多梯度学生作答/自学等）与加密账号角色映射。".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "requirement_id": { "type": "string" },
+                "environment": { "type": "string" },
+                "account_source_doc_url": { "type": "string" },
+                "extra_instructions": { "type": "string" }
+            },
+            "required": ["requirement_id"]
+        }),
+    };
+    let tool_exec_data_plan = LlmToolSpec {
+        name: "execute_test_data_plan".to_string(),
+        description: "驱动测试数据构造 Agent 通过已挂载的 MCP 工具、SKILL 与可选真机操作执行造数计划，并记录实造实体与证据。".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "plan_id": { "type": "string" },
+                "item_ids": { "type": "array", "items": { "type": "string" } },
+                "device_ref": { "type": "string" },
+                "target_app_bundle": { "type": "string" },
+                "auto_sync_feishu": { "type": "boolean" }
+            },
+            "required": ["plan_id"]
+        }),
+    };
+    let tool_publish_data_feishu = LlmToolSpec {
+        name: "publish_data_plan_to_feishu".to_string(),
+        description: "将实造测试数据账本（脱敏账号映射 + 跨系统造数明细 + 实体 ID 证据）落档到飞书云文档并同步本地备份。".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "plan_id": { "type": "string" },
+                "existing_doc_token": { "type": "string" },
+                "title": { "type": "string" }
+            },
+            "required": ["plan_id"]
+        }),
+    };
+
     match category {
-        "prd" => vec![tool_split_req, tool_list_reqs, tool_list_cases, tool_write_ws],
+        "prd" => vec![
+            tool_split_req,
+            tool_list_reqs,
+            tool_list_cases,
+            tool_list_data_plans,
+            tool_write_ws,
+        ],
+        "data_prep" => vec![
+            tool_list_reqs,
+            tool_list_cases,
+            tool_import_feishu_accounts,
+            tool_gen_data_plan,
+            tool_list_data_plans,
+            tool_exec_data_plan,
+            tool_publish_data_feishu,
+            tool_list_devices,
+            tool_write_ws,
+        ],
         "test" => vec![
             tool_list_reqs,
             tool_list_cases,
+            tool_list_data_plans,
             tool_list_devices,
             tool_list_device_apps,
             tool_auto_debug,
@@ -1784,6 +2123,11 @@ fn build_builtin_tools_for_category(category: &str) -> Vec<LlmToolSpec> {
             tool_list_reqs,
             tool_list_cases,
             tool_split_req,
+            tool_import_feishu_accounts,
+            tool_gen_data_plan,
+            tool_list_data_plans,
+            tool_exec_data_plan,
+            tool_publish_data_feishu,
             tool_run_web,
             tool_run_device,
             tool_list_runs,
@@ -1815,18 +2159,6 @@ fn sanitize_adk_agent_name(display_name: &str, agent_id: &str) -> String {
         .take(12)
         .collect();
     format!("workbench_agent_{suffix}")
-}
-
-fn sanitize_tool_ident(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn extract_first_http_url(text: &str) -> Option<String> {

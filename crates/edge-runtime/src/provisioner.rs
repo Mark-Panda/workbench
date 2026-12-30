@@ -11,8 +11,8 @@ use tracing::{info, warn};
 
 use crate::discovery::{
     find_adb_binary, find_ffmpeg_binary, find_hdc_binary, find_local_chromium_executable,
-    find_scrcpy_binary, parse_adb_devices_output, parse_hdc_targets_verbose_output,
-    resolve_tool_binary,
+    find_scrcpy_binary, find_scrcpy_server_jar, parse_adb_devices_output,
+    parse_hdc_targets_verbose_output, resolve_tool_binary,
 };
 use crate::runtime::EdgeRuntime;
 
@@ -35,16 +35,30 @@ pub fn inspect_host_readiness(runtime: &EdgeRuntime) -> HostProvisionReport {
         .filter(|p| p.required_for_connected && p.status != "ready")
         .map(|p| p.name.as_str())
         .collect();
-    let summary = if missing_required.is_empty() {
+    let unready_mobile: Vec<&str> = devices
+        .iter()
+        .filter(|d| {
+            matches!(d.platform.as_str(), "harmony" | "android")
+                && d.readiness != DeviceReadiness::Ready
+        })
+        .map(|d| d.display_name.as_str())
+        .collect();
+    let summary = if !missing_required.is_empty() {
         format!(
-            "宿主机自动化依赖齐备（已识别平台：{}）。",
-            connected_platforms.join("、")
+            "检测到 {} 项当前设备必需依赖未就绪：{}，可点击「一键安装缺失包并自动调试」。",
+            missing_required.len(),
+            missing_required.join("、")
+        )
+    } else if !unready_mobile.is_empty() {
+        format!(
+            "宿主机自动化依赖已就绪，但 {} 台设备待授权或离线：{}（点击「自动调试连接设备通讯」可尝试恢复）。",
+            unready_mobile.len(),
+            unready_mobile.join("、")
         )
     } else {
         format!(
-            "检测到 {} 项当前设备必需依赖未就绪：{}，可点击「一键自动安装并调试设备」。",
-            missing_required.len(),
-            missing_required.join("、")
+            "宿主机自动化依赖与设备通讯齐备（已识别平台：{}）。",
+            connected_platforms.join("、")
         )
     };
 
@@ -68,39 +82,76 @@ pub fn auto_provision_and_debug_host(
     let storage = runtime.storage_paths().clone();
     let initial_devices = runtime.list_local_devices();
     let mut connected_platforms = detect_connected_platforms(&initial_devices);
-    for rp in requested_platforms {
-        let p = rp.trim().to_ascii_lowercase();
-        if !p.is_empty() && !connected_platforms.contains(&p) {
-            connected_platforms.push(p);
+    let known_pkg_ids = [
+        "hdc",
+        "adb",
+        "chromium",
+        "ffmpeg",
+        "scrcpy",
+        "libimobiledevice",
+    ];
+    let explicit_pkg_ids: Vec<String> = requested_platforms
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| known_pkg_ids.contains(&s.as_str()))
+        .collect();
+    let explicit_platforms: Vec<String> = requested_platforms
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !known_pkg_ids.contains(&s.as_str()))
+        .collect();
+    for p in &explicit_platforms {
+        if !connected_platforms.contains(p) {
+            connected_platforms.push(p.clone());
         }
     }
 
     let mut installed_actions = Vec::new();
     let pre_packages = collect_package_checks(&connected_platforms);
+    let mut installed_any_bridge = false;
 
     if install_missing {
         for pkg in &pre_packages {
             if pkg.status == "ready" || !pkg.auto_installable {
                 continue;
             }
-            let explicitly_requested = requested_platforms
+            let explicitly_requested_pkg = explicit_pkg_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&pkg.id));
+            let explicitly_requested_platform = explicit_platforms
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(&pkg.target_platform));
-            if !pkg.required_for_connected && !explicitly_requested {
+            // 当用户针对单个包点击安装（仅传入包 ID，未传整平台）时，精准只装该包，不顺带触发无关包安装
+            let should_install = if !explicit_pkg_ids.is_empty() && explicit_platforms.is_empty() {
+                explicitly_requested_pkg
+            } else {
+                pkg.required_for_connected
+                    || explicitly_requested_pkg
+                    || explicitly_requested_platform
+            };
+            if !should_install {
                 continue;
             }
             info!(package = %pkg.id, platform = %pkg.target_platform, "auto-installing missing host automation package");
             let res = match pkg.id.as_str() {
                 "hdc" => install_hdc_toolchain(&storage),
                 "adb" => install_adb_platform_tools(&storage),
-                "chromium" => install_playwright_chromium(),
+                "chromium" => install_playwright_chromium(&storage),
                 "ffmpeg" => install_brew_formula("ffmpeg"),
                 "scrcpy" => install_brew_formula("scrcpy"),
                 "libimobiledevice" => install_brew_formula("libimobiledevice"),
                 _ => Err("该依赖需在操作系统设置中手动授权".to_string()),
             };
             match res {
-                Ok(detail) => installed_actions.push(format!("✅ [{}] {detail}", pkg.name)),
+                Ok(detail) => {
+                    if matches!(pkg.id.as_str(), "adb" | "hdc") {
+                        installed_any_bridge = true;
+                        if !connected_platforms.contains(&pkg.target_platform) {
+                            connected_platforms.push(pkg.target_platform.clone());
+                        }
+                    }
+                    installed_actions.push(format!("✅ [{}] {detail}", pkg.name));
+                }
                 Err(err) => {
                     warn!(package = %pkg.id, error = %err, "auto-install failed");
                     installed_actions.push(format!("⚠️ [{}] 自动安装失败：{err}", pkg.name));
@@ -109,17 +160,22 @@ pub fn auto_provision_and_debug_host(
         }
     }
 
-    // 主动拉起 adb/hdc 守护进程并恢复 offline 设备
-    ensure_bridge_daemons_healthy(&mut installed_actions, &connected_platforms);
+    // 主动拉起 adb/hdc 守护进程并恢复/清理 offline 设备
+    ensure_bridge_daemons_healthy(
+        &mut installed_actions,
+        &connected_platforms,
+        installed_any_bridge,
+    );
 
-    // 重新扫描设备并逐台执行真实通讯验证
+    // 重新扫描设备并逐台执行真实通讯验证（重建 connected_platforms 以反映守护清理后的真实在线设备）
     let devices = runtime.list_local_devices();
-    let refreshed_platforms = detect_connected_platforms(&devices);
-    for p in refreshed_platforms {
-        if !connected_platforms.contains(&p) {
-            connected_platforms.push(p);
+    let mut final_platforms = detect_connected_platforms(&devices);
+    for p in &explicit_platforms {
+        if !final_platforms.contains(p) {
+            final_platforms.push(p.clone());
         }
     }
+    connected_platforms = final_platforms;
     let packages = collect_package_checks(&connected_platforms);
 
     let mut device_reports = Vec::new();
@@ -365,7 +421,11 @@ fn run_version_cmd(bin: &Path, args: &[&str], set_dyld: bool) -> Option<String> 
         .filter(|s| !s.is_empty())
 }
 
-fn ensure_bridge_daemons_healthy(actions: &mut Vec<String>, platforms: &[String]) {
+fn ensure_bridge_daemons_healthy(
+    actions: &mut Vec<String>,
+    platforms: &[String],
+    installed_any_bridge: bool,
+) {
     if platforms.iter().any(|p| p == "harmony") {
         if let Some(hdc_bin) = find_hdc_binary() {
             let run_hdc = |args: &[&str]| {
@@ -383,8 +443,8 @@ fn ensure_bridge_daemons_healthy(actions: &mut Vec<String>, platforms: &[String]
                     .any(|(_, _, st)| st.eq_ignore_ascii_case("offline"));
                 if has_offline {
                     let _ = run_hdc(&["kill", "-r"]);
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-                    actions.push("🔄 检测到离线鸿蒙设备，已自动重启 HDC 守护服务（hdc kill -r）".to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    actions.push("🔄 检测到离线/残留鸿蒙设备，已自动重启 HDC 守护服务（hdc kill -r）".to_string());
                 }
             }
         }
@@ -392,7 +452,25 @@ fn ensure_bridge_daemons_healthy(actions: &mut Vec<String>, platforms: &[String]
 
     if platforms.iter().any(|p| p == "android") {
         if let Some(adb_bin) = find_adb_binary() {
-            let _ = Command::new(&adb_bin).arg("start-server").output();
+            let mut start_cmd = Command::new(&adb_bin);
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("ADB_LIBUSB").is_none() {
+                // macOS ADB 37.x 默认的 libadbusbconnection 在并发 scrcpy/screencap 下易触发 USB data overrun，
+                // 默认启用内置 libusb 后端以确保 Android 真机长连接稳定。
+                start_cmd.env("ADB_LIBUSB", "1");
+            }
+            let start_out = start_cmd.arg("start-server").output();
+            let freshly_started = installed_any_bridge
+                || start_out
+                    .as_ref()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stderr).contains("daemon started successfully")
+                    })
+                    .unwrap_or(false);
+            if freshly_started {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                actions.push("🔄 已拉起 Android ADB 守护服务并等待 USB 枚举完成".to_string());
+            }
             if let Ok(out) = Command::new(&adb_bin).args(["devices", "-l"]).output() {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 let has_offline = parse_adb_devices_output(&txt)
@@ -502,37 +580,66 @@ fn debug_single_device(runtime: &EdgeRuntime, dev: &LocalDeviceSummary) -> Devic
                     platform: dev.platform.clone(),
                     comm_ok: false,
                     action_taken: "ADB 服务已启动，等待手机端确认 USB 调试".to_string(),
-                    next_hint: Some("请在 Android 真机屏幕点击「允许 USB 调试」".to_string()),
+                    next_hint: Some("请在 Android 真机屏幕点击「允许 USB 调试」（OPPO/小米机型同时需在开发者选项开启「禁止权限监控」或「USB 调试（安全设置）」）".to_string()),
                     checks,
                 };
             }
             let obs = runtime.capture_device_observation(&dev.edge_ref, Some("android"), true, 640);
+            let apps = runtime.list_device_apps(&dev.edge_ref, Some("android"));
+            let serial = dev.edge_ref.strip_prefix("android:").unwrap_or("");
+            let (input_ok, input_detail) = probe_adb_input_injection(serial);
             checks.push(DeviceDebugCheckStep {
                 check_name: "实时截屏通道 (screencap)".to_string(),
                 ok: obs.ok && !obs.image_b64.is_empty(),
                 detail: if obs.ok {
-                    format!("成功采集 {}x{} 画面", obs.width, obs.height)
+                    format!("成功采集 {}x{} 画面 (dHash={})", obs.width, obs.height, obs.dhash_hex)
                 } else {
                     obs.error.clone().unwrap_or_else(|| "截屏失败".to_string())
                 },
             });
             checks.push(DeviceDebugCheckStep {
-                check_name: "控件树通道 (uiautomator)".to_string(),
+                check_name: "原生控件树感知 (uiautomator)".to_string(),
                 ok: !obs.ui_tree.is_empty(),
-                detail: format!("识别到 {} 个界面节点", obs.ui_tree.len()),
+                detail: format!("识别到 {} 个有效界面控件节点", obs.ui_tree.len()),
             });
-            let comm_ok = obs.ok && !obs.image_b64.is_empty();
+            checks.push(DeviceDebugCheckStep {
+                check_name: "应用包管理通道 (pm list packages)".to_string(),
+                ok: !apps.is_empty(),
+                detail: format!("枚举到 {} 个已安装第三方应用包名", apps.len()),
+            });
+            checks.push(DeviceDebugCheckStep {
+                check_name: "模拟操控输入权限 (INJECT_EVENTS)".to_string(),
+                ok: input_ok,
+                detail: input_detail.clone(),
+            });
+            let scrcpy_status = match find_scrcpy_server_jar() {
+                Some((_, ver)) => format!("就绪（scrcpy-server {ver} 硬件 H.264 60fps 实时流）"),
+                None => "回退模式（当前使用真实 screencap 高频流；可一键安装 scrcpy 升级 60fps 硬件流）".to_string(),
+            };
+            checks.push(DeviceDebugCheckStep {
+                check_name: "Skydive 实时流通道".to_string(),
+                ok: obs.ok,
+                detail: scrcpy_status,
+            });
+            let comm_ok = obs.ok && !obs.image_b64.is_empty() && input_ok && !apps.is_empty();
+            let next_hint = if !input_ok {
+                if input_detail.contains("not found") || input_detail.contains("offline") {
+                    Some("Android ADB USB 连接不稳定或已断开：建议重新插拔数据线，或对同局域网设备开启 ADB TCP 无线调试（adb tcpip 5555）以规避 USB 供电/传输断连".to_string())
+                } else {
+                    Some("Android 系统拦截了模拟点击注入：请在手机「设置 → 开发者选项」中开启「禁止权限监控」（OPPO/ColorOS）或「USB 调试（安全设置）」（小米/vivo）".to_string())
+                }
+            } else if !obs.ok || obs.ui_tree.is_empty() {
+                Some("请确认 Android 手机处于亮屏解锁状态，且未处于安全键盘/隐私遮罩界面".to_string())
+            } else {
+                None
+            };
             DeviceAutoDebugReport {
                 edge_ref: dev.edge_ref.clone(),
                 display_name: dev.display_name.clone(),
                 platform: dev.platform.clone(),
                 comm_ok,
-                action_taken: "已完成 ADB 守护、截屏与控件树通讯验证".to_string(),
-                next_hint: if comm_ok {
-                    None
-                } else {
-                    Some("请确认 Android 手机已亮屏解锁".to_string())
-                },
+                action_taken: "已完成 ADB 守护、截屏、控件树、包管理与模拟操控权限全链路验活".to_string(),
+                next_hint,
                 checks,
             }
         }
@@ -678,15 +785,79 @@ fn install_adb_platform_tools(storage: &WorkbenchStoragePaths) -> Result<String,
     }
 }
 
-fn install_playwright_chromium() -> Result<String, String> {
+fn probe_adb_input_injection(serial: &str) -> (bool, String) {
+    let Some(adb_bin) = find_adb_binary() else {
+        return (false, "未检测到 adb 可执行文件".to_string());
+    };
+    if serial.is_empty() {
+        return (false, "缺少设备序列号".to_string());
+    }
+    // 使用无副作用的 KEYCODE_WAKEUP (224) 探测系统是否允许 ADB 注入事件（不会点击或离开当前界面）
+    match Command::new(&adb_bin)
+        .args(["-s", serial, "shell", "input", "keyevent", "224"])
+        .output()
+    {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let combined = format!("{stdout} {stderr}");
+            let denied = combined.contains("SecurityException")
+                || combined.contains("INJECT_EVENTS")
+                || combined.to_ascii_lowercase().contains("permission denied");
+            if o.status.success() && !denied {
+                (true, "模拟操控注入权限正常（已通过 input keyevent 224 探活）".to_string())
+            } else {
+                let snippet: String = combined.trim().chars().take(180).collect();
+                (
+                    false,
+                    if snippet.is_empty() {
+                        "ADB 输入事件被设备拦截（需开启「禁止权限监控」或「USB 调试（安全设置）」）".to_string()
+                    } else {
+                        format!("ADB 输入事件被设备拦截：{snippet}")
+                    },
+                )
+            }
+        }
+        Err(e) => (false, format!("执行 ADB 输入权限探活失败：{e}")),
+    }
+}
+
+fn enriched_gui_path() -> String {
+    let existing = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = vec![
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ];
+    for p in existing.split(':').filter(|s| !s.is_empty()) {
+        if !parts.iter().any(|x| x == p) {
+            parts.push(p.to_string());
+        }
+    }
+    parts.join(":")
+}
+
+fn install_playwright_chromium(storage: &WorkbenchStoragePaths) -> Result<String, String> {
     let npx = resolve_tool_binary("npx", None, &[])
         .ok_or_else(|| "未检测到 npx，无法自动安装 Chromium".to_string())?;
+    let browsers_dir = storage
+        .root_dir()
+        .join("tools")
+        .join("playwright-browsers");
+    fs::create_dir_all(&browsers_dir)
+        .map_err(|e| format!("无法创建 tools/playwright-browsers 目录: {e}"))?;
     let out = Command::new(&npx)
+        .env("PATH", enriched_gui_path())
+        .env("PLAYWRIGHT_BROWSERS_PATH", &browsers_dir)
         .args(["--yes", "playwright-core", "install", "chromium"])
         .output()
         .map_err(|e| format!("调用 playwright-core 失败: {e}"))?;
     if out.status.success() {
-        Ok("已通过 playwright-core 安装 Chromium 浏览器".to_string())
+        Ok(format!(
+            "已通过 playwright-core 安装 Chromium 至 {}",
+            browsers_dir.display()
+        ))
     } else {
         Err(String::from_utf8_lossy(&out.stderr)
             .trim()
@@ -700,6 +871,10 @@ fn install_brew_formula(formula: &str) -> Result<String, String> {
     let brew = resolve_tool_binary("brew", None, &[])
         .ok_or_else(|| "未检测到 Homebrew，请手动安装或先安装 Homebrew".to_string())?;
     let out = Command::new(&brew)
+        .env("PATH", enriched_gui_path())
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
         .args(["install", formula])
         .output()
         .map_err(|e| format!("执行 brew install {formula} 失败: {e}"))?;
