@@ -820,6 +820,31 @@ async fn requirements_list_import_jobs(
 }
 
 #[tauri::command]
+async fn requirements_delete_import_job(
+    engine: State<'_, LocalEngine>,
+    job_id: String,
+) -> Result<(), String> {
+    engine
+        .requirements
+        .delete_import_job(&job_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn requirements_retry_import_job(
+    engine: State<'_, LocalEngine>,
+    job_id: String,
+    payload: QueueImportJobRequest,
+) -> Result<RequirementImportJobDto, String> {
+    engine
+        .requirements
+        .retry_import_job(&job_id, payload)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn requirements_approve_baseline(
     engine: State<'_, LocalEngine>,
     payload: ApproveBaselineRequest,
@@ -1631,6 +1656,8 @@ pub fn run() {
             requirements_publish_feishu_mindmap,
             requirements_queue_import_job,
             requirements_list_import_jobs,
+            requirements_delete_import_job,
+            requirements_retry_import_job,
             requirements_approve_baseline,
             requirements_list_baselines,
             requirements_withdraw_baseline,

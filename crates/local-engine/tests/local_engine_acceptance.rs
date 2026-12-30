@@ -2048,3 +2048,137 @@ async fn decision_model_auto_classification_and_system1_system2_isolation() {
     assert_eq!(sys1.id, jev_m.id);
     assert_eq!(sys1.model_name, "jev-1.16.0");
 }
+
+#[tokio::test]
+async fn failed_import_job_supports_edit_retry_and_delete_and_plan_emits_progress() {
+    use local_engine::requirements::{QueueImportJobRequest, SplitRequirementRequest};
+    use local_engine::test_data::GenerateTestDataPlanRequest;
+    use local_engine::EngineEvent;
+
+    let engine = setup_test_engine().await;
+
+    // 1. 提交离线必定失败的飞书导入任务，等待进入 failed
+    let job = engine
+        .requirements
+        .queue_import_job(QueueImportJobRequest {
+            doc_url_or_token: "https://feishu.cn/docx/doxcnInitialBad".to_string(),
+            revision: "rev-1".to_string(),
+            default_platform: "web".to_string(),
+            platforms: vec!["web".to_string()],
+            default_target_url: "https://old.example.com".to_string(),
+            feishu_bot_id: None,
+            agent_id: None,
+            publish_feishu_mindmap: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(job.default_target_url, "https://old.example.com");
+
+    for _ in 0..30 {
+        let jobs = engine.requirements.list_import_jobs().await.unwrap();
+        if jobs.iter().any(|j| j.id == job.id && j.state == "failed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 2. 编辑参数后原地二次重试（复用同一 job.id，不重复生成记录）
+    let retried = engine
+        .requirements
+        .retry_import_job(
+            &job.id,
+            QueueImportJobRequest {
+                doc_url_or_token: "https://feishu.cn/docx/doxcnEditedRetry".to_string(),
+                revision: "rev-2".to_string(),
+                default_platform: "android".to_string(),
+                platforms: vec!["web".to_string(), "android".to_string()],
+                default_target_url: "https://edited.example.com".to_string(),
+                feishu_bot_id: None,
+                agent_id: None,
+                publish_feishu_mindmap: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.id, job.id);
+    assert_eq!(retried.source_ref, "https://feishu.cn/docx/doxcnEditedRetry");
+    assert_eq!(retried.revision, "rev-2");
+    assert_eq!(retried.default_target_url, "https://edited.example.com");
+    assert_eq!(retried.platforms, vec!["web".to_string(), "android".to_string()]);
+
+    for _ in 0..30 {
+        let jobs = engine.requirements.list_import_jobs().await.unwrap();
+        if jobs.iter().any(|j| j.id == job.id && j.state == "failed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 3. 删除失败任务
+    let jobs_before_del = engine.requirements.list_import_jobs().await.unwrap();
+    assert_eq!(jobs_before_del.len(), 1);
+    engine.requirements.delete_import_job(&job.id).await.unwrap();
+    let jobs_after_del = engine.requirements.list_import_jobs().await.unwrap();
+    assert!(jobs_after_del.is_empty());
+
+    // 4. AI 造数规划实时推送进度事件（至少包含 loading_context -> saving -> done=100%）
+    let req = engine
+        .requirements
+        .split_and_save_requirement(
+            SplitRequirementRequest {
+                title: "造数进度推送验收需求".to_string(),
+                content_md: "## 备授课\n- 老师创建练习任务并布置到班级".to_string(),
+                source_type: "manual".to_string(),
+                source_uri: None,
+                default_platform: "web".to_string(),
+                platforms: vec!["web".to_string()],
+                default_target_url: "https://school-test.example.com".to_string(),
+                agent_id: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut rx = engine.subscribe_events();
+    let detail = engine
+        .test_data
+        .generate_plan_for_requirement(GenerateTestDataPlanRequest {
+            requirement_id: req.id.clone(),
+            name: Some("进度验证计划".to_string()),
+            environment: "test".to_string(),
+            account_source_doc_url: None,
+            default_password: None,
+            test_case_ids: vec![],
+            agent_id: None,
+            extra_instructions: None,
+        })
+        .await
+        .unwrap();
+    assert!(!detail.items.is_empty());
+
+    let mut stages = Vec::new();
+    let mut saw_done_100 = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let EngineEvent::TestDataPlanProgress {
+            requirement_id,
+            stage,
+            percent,
+            ..
+        } = evt
+        {
+            if requirement_id == req.id {
+                stages.push((stage.clone(), percent));
+                if stage == "done" && percent == 100 {
+                    saw_done_100 = true;
+                }
+            }
+        }
+    }
+    assert!(
+        stages.len() >= 3,
+        "expected multiple real-time progress events, got: {stages:?}"
+    );
+    assert!(saw_done_100, "expected final done=100% progress event, got: {stages:?}");
+}

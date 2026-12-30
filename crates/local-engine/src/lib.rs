@@ -55,9 +55,22 @@ pub fn init_tls_crypto_provider() {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
-    ChatUpdated { agent_id: String },
-    FeishuBotStatus { status: FeishuBotConnStatusDto },
-    DataChanged { domain: String },
+    ChatUpdated {
+        agent_id: String,
+    },
+    FeishuBotStatus {
+        status: FeishuBotConnStatusDto,
+    },
+    DataChanged {
+        domain: String,
+    },
+    TestDataPlanProgress {
+        requirement_id: String,
+        stage: String,
+        percent: i32,
+        message: String,
+        detail: Option<String>,
+    },
 }
 
 struct BoundAgentFeishuDispatcher {

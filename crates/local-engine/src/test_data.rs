@@ -17,8 +17,8 @@ use adk_rust::futures::StreamExt;
 use adk_rust::runner::Runner;
 use adk_rust::session::{CreateRequest, InMemorySessionService, SessionService};
 use adk_rust::{
-    AdkError, Content, EventActions, GenerateContentConfig, InlineDataPart, RunConfig, SessionId,
-    StreamingMode, Tool, ToolContext, ToolExecutionStrategy, UserId,
+    AdkError, Content, EventActions, GenerateContentConfig, InlineDataPart, Part, RunConfig,
+    SessionId, StreamingMode, Tool, ToolContext, ToolExecutionStrategy, UserId,
 };
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
@@ -397,6 +397,23 @@ impl TestDataService {
         });
     }
 
+    fn emit_plan_progress(
+        &self,
+        requirement_id: &str,
+        stage: &str,
+        percent: i32,
+        message: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let _ = self.events.send(EngineEvent::TestDataPlanProgress {
+            requirement_id: requirement_id.to_string(),
+            stage: stage.to_string(),
+            percent: percent.clamp(0, 100),
+            message: message.into(),
+            detail,
+        });
+    }
+
     pub async fn list_plans(
         &self,
         requirement_id: Option<&str>,
@@ -594,10 +611,27 @@ impl TestDataService {
         &self,
         req: GenerateTestDataPlanRequest,
     ) -> EngineResult<TestDataPlanDetailDto> {
-        let req_detail = self
-            .requirements
-            .get_requirement(&req.requirement_id)
-            .await?;
+        let req_id = req.requirement_id.clone();
+        self.emit_plan_progress(
+            &req_id,
+            "loading_context",
+            5,
+            "正在读取需求正文与已拆分测试用例...",
+            None,
+        );
+        let req_detail = match self.requirements.get_requirement(&req_id).await {
+            Ok(d) => d,
+            Err(err) => {
+                self.emit_plan_progress(
+                    &req_id,
+                    "failed",
+                    5,
+                    format!("读取需求失败：{err}"),
+                    None,
+                );
+                return Err(err);
+            }
+        };
         let env_name = normalize_env_name(&req.environment);
 
         // 若提供了飞书账号文档链接且提供了默认密码，先自动加密导入该环境账号到凭据库
@@ -611,7 +645,14 @@ impl TestDataService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
         ) {
-            let _ = self
+            self.emit_plan_progress(
+                &req_id,
+                "importing_accounts",
+                12,
+                format!("正在从飞书账号文档解析并加密导入 {env_name} 环境测试账号..."),
+                Some(doc_url.to_string()),
+            );
+            match self
                 .import_accounts_from_feishu_doc(ImportFeishuAccountsRequest {
                     doc_url_or_token: doc_url.to_string(),
                     environment: env_name.clone(),
@@ -619,7 +660,30 @@ impl TestDataService {
                     target_scope_prefix: req_detail.title.chars().take(16).collect(),
                     feishu_bot_id: None,
                 })
-                .await;
+                .await
+            {
+                Ok(res) => {
+                    self.emit_plan_progress(
+                        &req_id,
+                        "importing_accounts",
+                        20,
+                        format!(
+                            "飞书账号导入完成：解析 {} 个账号（新增 {}，复用 {}）",
+                            res.parsed_count, res.created_count, res.reused_count
+                        ),
+                        Some(res.doc_title),
+                    );
+                }
+                Err(err) => {
+                    self.emit_plan_progress(
+                        &req_id,
+                        "importing_accounts",
+                        20,
+                        format!("飞书账号自动导入未成功（将继续结合已有加密账号规划）：{err}"),
+                        None,
+                    );
+                }
+            }
         }
 
         let all_cases = req_detail.cases;
@@ -646,6 +710,25 @@ impl TestDataService {
             true,
         )
         .await;
+        let agent_label = caps
+            .agent
+            .as_ref()
+            .map(|a| a.name.as_str())
+            .unwrap_or("测试数据构造专家");
+        self.emit_plan_progress(
+            &req_id,
+            "loading_context",
+            26,
+            format!(
+                "已加载 {} 条待测用例、{} 条本地加密账号与 Agent「{}」（{} 个 SKILL / {} 个 MCP 工具）",
+                selected_cases.len(),
+                creds.len(),
+                agent_label,
+                caps.skills.len(),
+                caps.mcp_tools.len()
+            ),
+            None,
+        );
 
         let effective_model_id = caps
             .agent
@@ -655,8 +738,19 @@ impl TestDataService {
         let resolved_adk = self.models.resolve_adk_llm(effective_model_id).await?;
 
         let draft = if let Some((llm_cfg, adk_llm)) = resolved_adk {
+            self.emit_plan_progress(
+                &req_id,
+                "probing_mcp",
+                32,
+                format!(
+                    "正在启动 AI 规划引擎（模型：{}），结合只读 MCP 与 SKILL 分析跨系统造数依赖...",
+                    llm_cfg.model_name
+                ),
+                None,
+            );
             match self
                 .plan_with_adk_agent(
+                    &req_id,
                     &req_detail.title,
                     &req_detail.content_md,
                     &selected_cases,
@@ -673,12 +767,38 @@ impl TestDataService {
                 Ok(d) => d,
                 Err(err) => {
                     warn!(error = %err, "ADK data plan generation failed; falling back to deterministic blueprint");
+                    self.emit_plan_progress(
+                        &req_id,
+                        "committing_plan",
+                        84,
+                        format!("AI 规划调用未返回结构化方案，已自动切换本地确定性蓝图兜底（原因：{err}）"),
+                        None,
+                    );
                     build_deterministic_plan_draft(&req_detail.title, &selected_cases, &creds, &env_name)
                 }
             }
         } else {
+            self.emit_plan_progress(
+                &req_id,
+                "committing_plan",
+                70,
+                "未配置远端大模型，正在使用本地确定性规则生成跨系统造数蓝图...",
+                None,
+            );
             build_deterministic_plan_draft(&req_detail.title, &selected_cases, &creds, &env_name)
         };
+
+        self.emit_plan_progress(
+            &req_id,
+            "saving",
+            92,
+            format!(
+                "已生成 {} 项有序造数任务与 {} 个账号角色槽位，正在持久化到工作台...",
+                draft.items.len(),
+                draft.account_bindings.len()
+            ),
+            None,
+        );
 
         let plan_id = format!("tdp_{}", ulid::Ulid::generate());
         let now = Utc::now().to_rfc3339();
@@ -744,6 +864,17 @@ impl TestDataService {
         }
         tx.commit().await?;
 
+        self.emit_plan_progress(
+            &req_id,
+            "done",
+            100,
+            format!(
+                "造数方案「{plan_name}」规划完成（{} 项任务 / {} 个账号槽位）",
+                draft.items.len(),
+                draft.account_bindings.len()
+            ),
+            None,
+        );
         self.emit_changed();
         self.get_plan_detail(&plan_id).await
     }
@@ -1504,6 +1635,7 @@ impl TestDataService {
     #[allow(clippy::too_many_arguments)]
     async fn plan_with_adk_agent(
         &self,
+        requirement_id: &str,
         req_title: &str,
         req_md: &str,
         cases: &[crate::requirements::TestCaseDto],
@@ -1578,6 +1710,16 @@ impl TestDataService {
         // 挂载只读 MCP 工具供规划阶段查业务知识与测试库现状（工具数 > 14 时启用 System 1 动态路由裁剪）
         let dec_svc = crate::decision::DecisionService::new(self.models.clone());
         let plan_mcp_tools = if caps.mcp_tools.len() > 14 {
+            self.emit_plan_progress(
+                requirement_id,
+                "routing_mcp",
+                36,
+                format!(
+                    "已挂载 {} 个 MCP 工具，正在通过 System 1 决策模型筛选最相关的造数探测工具...",
+                    caps.mcp_tools.len()
+                ),
+                None,
+            );
             if let Some(routing) = dec_svc
                 .select_relevant_mcp_tools(
                     &format!("造数规划：{req_title}"),
@@ -1586,16 +1728,25 @@ impl TestDataService {
                 )
                 .await
             {
+                let routing_summary = format!(
+                    "System 1 决策路由：{} -> {} 个造数规划相关 MCP 工具（耗时 {}ms）",
+                    routing.total_tools,
+                    routing.kept_indices.len(),
+                    routing.latency_ms
+                );
+                self.emit_plan_progress(
+                    requirement_id,
+                    "routing_mcp",
+                    42,
+                    routing_summary.clone(),
+                    Some(routing.model.clone()),
+                );
                 audits.lock().await.push(AgentToolCallAudit {
                     tool_name: "jev_mcp_routing".to_string(),
                     server_name: Some(routing.model),
                     ok: true,
                     duration_ms: routing.latency_ms as i64,
-                    summary: format!(
-                        "System 1 决策路由：{} -> {} 个造数规划相关 MCP 工具",
-                        routing.total_tools,
-                        routing.kept_indices.len()
-                    ),
+                    summary: routing_summary,
                 });
                 routing
                     .kept_indices
@@ -1709,12 +1860,90 @@ impl TestDataService {
             .map_err(|e| format!("启动造数规划 Runner 失败: {e}"))?;
 
         let mut stream = invocation.into_events();
+        let mut emitted_audits = audits.lock().await.len();
+        let mut round_idx = 0i32;
+        self.emit_plan_progress(
+            requirement_id,
+            "probing_mcp",
+            46,
+            format!(
+                "Agent「data_prep_planner」已启动（可用 {} 个只读 MCP 工具），正在分析需求并规划探测步骤...",
+                plan_mcp_tools.len()
+            ),
+            None,
+        );
         let _ = tokio::time::timeout(Duration::from_secs(75), async {
             while let Some(ev) = stream.next().await {
                 if let Ok(ev) = ev {
-                    if ev.llm_response.error_message.is_some() {
+                    if let Some(err_msg) = ev.llm_response.error_message {
+                        self.emit_plan_progress(
+                            requirement_id,
+                            "probing_mcp",
+                            70,
+                            format!("探索阶段模型返回提示：{err_msg}"),
+                            None,
+                        );
                         break;
                     }
+                    if let Some(content) = ev.llm_response.content.as_ref() {
+                        let mut called_tools: Vec<String> = Vec::new();
+                        for part in &content.parts {
+                            if let Part::FunctionCall { name, .. } = part {
+                                called_tools.push(name.clone());
+                            }
+                        }
+                        if !called_tools.is_empty() {
+                            round_idx += 1;
+                            let pct = (48 + round_idx * 7).min(74);
+                            let is_commit = called_tools
+                                .iter()
+                                .any(|n| n == "commit_test_data_plan");
+                            if is_commit {
+                                self.emit_plan_progress(
+                                    requirement_id,
+                                    "committing_plan",
+                                    84,
+                                    "AI 正在提交结构化跨系统造数方案与账号角色映射...",
+                                    None,
+                                );
+                            } else {
+                                self.emit_plan_progress(
+                                    requirement_id,
+                                    "probing_mcp",
+                                    pct,
+                                    format!(
+                                        "第 {round_idx} 轮探索：正在调用只读工具 [{}]...",
+                                        called_tools.join(", ")
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                let new_audits: Vec<AgentToolCallAudit> = {
+                    let guard = audits.lock().await;
+                    if guard.len() > emitted_audits {
+                        let slice = guard[emitted_audits..].to_vec();
+                        emitted_audits = guard.len();
+                        slice
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for a in new_audits {
+                    let pct = (52 + (emitted_audits as i32) * 6).min(76);
+                    let status_txt = if a.ok { "完成" } else { "异常" };
+                    self.emit_plan_progress(
+                        requirement_id,
+                        "probing_mcp",
+                        pct,
+                        format!(
+                            "工具「{}」探测{status_txt}（{}ms）",
+                            a.tool_name, a.duration_ms
+                        ),
+                        Some(a.summary.chars().take(160).collect()),
+                    );
                 }
                 if committed.lock().await.is_some() {
                     break;
@@ -1724,11 +1953,32 @@ impl TestDataService {
         .await;
 
         if let Some(done) = committed.lock().await.clone() {
+            self.emit_plan_progress(
+                requirement_id,
+                "committing_plan",
+                88,
+                format!(
+                    "AI 规划完成：共生成 {} 项造数步骤、{} 个账号角色绑定",
+                    done.items.len(),
+                    done.account_bindings.len()
+                ),
+                None,
+            );
             return Ok(done);
         }
 
         // 收敛兜底二阶段：若探索阶段消耗完步数尚未提交计划，收敛为仅含 commit_test_data_plan 的单轮汇总调用，保留全部已探测 MCP 事实
         let collected_audits = audits.lock().await.clone();
+        self.emit_plan_progress(
+            requirement_id,
+            "committing_plan",
+            78,
+            format!(
+                "MCP 探索阶段结束（累计 {} 次工具记录），正在收敛生成最终有序造数方案...",
+                collected_audits.len()
+            ),
+            None,
+        );
         let audit_summary = if collected_audits.is_empty() {
             "（探索阶段未返回额外 MCP 记录，请直接基于需求、用例与凭据清单提交完整造数计划）".to_string()
         } else {

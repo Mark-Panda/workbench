@@ -600,6 +600,9 @@ export interface RequirementImportJob {
   source_type: string;
   revision: string;
   platforms: string[];
+  default_target_url?: string;
+  feishu_bot_id?: string | null;
+  agent_id?: string | null;
   state: string;
   stage: string;
   progress_message: string;
@@ -1150,7 +1153,15 @@ export interface SendChatMessageResponse {
 export type EngineEvent =
   | { type: "chat_updated"; agent_id: string }
   | { type: "feishu_bot_status"; status: FeishuBotConnStatus }
-  | { type: "data_changed"; domain: string };
+  | { type: "data_changed"; domain: string }
+  | {
+      type: "test_data_plan_progress";
+      requirement_id: string;
+      stage: string;
+      percent: number;
+      message: string;
+      detail?: string | null;
+    };
 
 export type NavSection =
   | "chat"

@@ -214,6 +214,10 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
       queueImportJob: (payload) =>
         invoke<RequirementImportJob>("requirements_queue_import_job", { payload }),
       listImportJobs: () => invoke<RequirementImportJob[]>("requirements_list_import_jobs"),
+      deleteImportJob: (jobId) =>
+        invoke<void>("requirements_delete_import_job", { jobId }),
+      retryImportJob: (jobId, payload) =>
+        invoke<RequirementImportJob>("requirements_retry_import_job", { jobId, payload }),
       approveBaseline: (payload) =>
         invoke<ApproveBaselineResult>("requirements_approve_baseline", { payload }),
       listBaselines: (requirementId) =>

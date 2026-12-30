@@ -200,6 +200,8 @@ export interface PlatformAdapter {
     ): Promise<RequirementItem>;
     queueImportJob(payload: QueueImportJobPayload): Promise<RequirementImportJob>;
     listImportJobs(): Promise<RequirementImportJob[]>;
+    deleteImportJob(jobId: string): Promise<void>;
+    retryImportJob(jobId: string, payload: QueueImportJobPayload): Promise<RequirementImportJob>;
     approveBaseline(payload: ApproveBaselinePayload): Promise<ApproveBaselineResult>;
     listBaselines(requirementId?: string | null): Promise<RequirementBaselineItem[]>;
     withdrawBaseline(id: string, reason: string): Promise<RequirementBaselineItem>;

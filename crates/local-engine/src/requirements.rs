@@ -260,6 +260,12 @@ pub struct RequirementImportJobDto {
     pub source_type: String,
     pub revision: String,
     pub platforms: Vec<String>,
+    #[serde(default)]
+    pub default_target_url: String,
+    #[serde(default)]
+    pub feishu_bot_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub state: String,
     pub stage: String,
     #[serde(default)]
@@ -580,6 +586,9 @@ struct ImportJobRow {
     source_type: String,
     revision: String,
     platforms_json: String,
+    default_target_url: String,
+    feishu_bot_id: Option<String>,
+    agent_id: Option<String>,
     state: String,
     stage: String,
     progress_message: String,
@@ -601,6 +610,9 @@ impl From<ImportJobRow> for RequirementImportJobDto {
             revision: r.revision,
             platforms: serde_json::from_str(&r.platforms_json)
                 .unwrap_or_else(|_| vec!["web".to_string()]),
+            default_target_url: r.default_target_url,
+            feishu_bot_id: r.feishu_bot_id,
+            agent_id: r.agent_id,
             state: r.state,
             stage: r.stage,
             progress_message: r.progress_message,
@@ -1413,7 +1425,8 @@ impl RequirementService {
         });
 
         let row: ImportJobRow = sqlx::query_as(
-            "SELECT id, source_ref, source_type, revision, platforms_json, state, stage,
+            "SELECT id, source_ref, source_type, revision, platforms_json, default_target_url,
+                    feishu_bot_id, agent_id, state, stage,
                     progress_message, progress_current, progress_total, progress_percent,
                     error_message, requirement_id, created_at, updated_at
              FROM requirement_import_jobs WHERE id = ?",
@@ -2089,7 +2102,8 @@ impl RequirementService {
         });
 
         let row: ImportJobRow = sqlx::query_as(
-            "SELECT id, source_ref, source_type, revision, platforms_json, state, stage,
+            "SELECT id, source_ref, source_type, revision, platforms_json, default_target_url,
+                    feishu_bot_id, agent_id, state, stage,
                     progress_message, progress_current, progress_total, progress_percent,
                     error_message, requirement_id, created_at, updated_at
              FROM requirement_import_jobs WHERE id = ?",
@@ -2102,16 +2116,125 @@ impl RequirementService {
 
     pub async fn list_import_jobs(&self) -> EngineResult<Vec<RequirementImportJobDto>> {
         let rows: Vec<ImportJobRow> = sqlx::query_as(
-            "SELECT id, source_ref, source_type, revision, platforms_json, state, stage,
+            "SELECT id, source_ref, source_type, revision, platforms_json, default_target_url,
+                    feishu_bot_id, agent_id, state, stage,
                     progress_message, progress_current, progress_total, progress_percent,
                     error_message, requirement_id, created_at, updated_at
              FROM requirement_import_jobs
-             ORDER BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END ASC, created_at DESC
+             ORDER BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END ASC, updated_at DESC
              LIMIT 50",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// 删除非进行中的拆分与导入任务记录（例如清理失败或已完成的历史记录）。
+    pub async fn delete_import_job(&self, job_id: &str) -> EngineResult<()> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT state FROM requirement_import_jobs WHERE id = ?")
+                .bind(job_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((state,)) = row else {
+            return Err(EngineError::NotFound("未找到指定的拆分/导入任务".to_string()));
+        };
+        if matches!(state.as_str(), "queued" | "running") {
+            return Err(EngineError::BadRequest(
+                "进行中的拆分/导入任务不能删除，请等待任务结束后再操作".to_string(),
+            ));
+        }
+        sqlx::query("DELETE FROM requirement_import_jobs WHERE id = ?")
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
+        let _ = self.events.send(EngineEvent::DataChanged {
+            domain: "requirement_jobs".to_string(),
+        });
+        Ok(())
+    }
+
+    /// 编辑失败的飞书导入任务参数后原地重置状态并二次重试。
+    pub async fn retry_import_job(
+        &self,
+        job_id: &str,
+        req: QueueImportJobRequest,
+    ) -> EngineResult<RequirementImportJobDto> {
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT state, source_type FROM requirement_import_jobs WHERE id = ?",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((state, source_type)) = existing else {
+            return Err(EngineError::NotFound("未找到要重试的导入任务".to_string()));
+        };
+        if state != "failed" {
+            return Err(EngineError::BadRequest(
+                "仅失败状态的导入任务支持编辑后二次重试".to_string(),
+            ));
+        }
+        if source_type == "resplit" {
+            return Err(EngineError::BadRequest(
+                "重新拆分任务请在对应需求详情页重新发起拆分".to_string(),
+            ));
+        }
+        let source_ref = req.doc_url_or_token.trim().to_string();
+        if source_ref.is_empty() {
+            return Err(EngineError::BadRequest("飞书文档链接或 Token 不能为空".to_string()));
+        }
+        let platforms = normalize_platform_list(&req.platforms, &req.default_platform);
+        let platforms_json =
+            serde_json::to_string(&platforms).unwrap_or_else(|_| "[\"web\"]".to_string());
+        let revision = if req.revision.trim().is_empty() {
+            "rev-1".to_string()
+        } else {
+            req.revision.trim().to_string()
+        };
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            "UPDATE requirement_import_jobs
+             SET source_ref = ?, revision = ?, platforms_json = ?, default_target_url = ?,
+                 feishu_bot_id = ?, agent_id = ?, state = 'queued', stage = 'queued',
+                 progress_message = '已按编辑后的参数重新加入后台飞书导入队列...',
+                 progress_current = 0, progress_total = 0, progress_percent = 2,
+                 error_message = NULL, requirement_id = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&source_ref)
+        .bind(&revision)
+        .bind(&platforms_json)
+        .bind(req.default_target_url.trim())
+        .bind(req.feishu_bot_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(req.agent_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .bind(&now)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+
+        let _ = self.events.send(EngineEvent::DataChanged {
+            domain: "requirement_jobs".to_string(),
+        });
+
+        let svc = self.clone();
+        let jid = job_id.to_string();
+        let req_clone = req.clone();
+        tokio::spawn(async move {
+            svc.execute_import_job_background(jid, req_clone, platforms).await;
+        });
+
+        let row: ImportJobRow = sqlx::query_as(
+            "SELECT id, source_ref, source_type, revision, platforms_json, default_target_url,
+                    feishu_bot_id, agent_id, state, stage,
+                    progress_message, progress_current, progress_total, progress_percent,
+                    error_message, requirement_id, created_at, updated_at
+             FROM requirement_import_jobs WHERE id = ?",
+        )
+        .bind(job_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
     }
 
     async fn execute_import_job_background(

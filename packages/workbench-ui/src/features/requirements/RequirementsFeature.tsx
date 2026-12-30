@@ -292,8 +292,10 @@ export function RequirementsFeature({
     | { kind: "req"; item: RequirementItem }
     | { kind: "case"; item: TestCaseItem }
     | { kind: "archive"; item: TestCaseItem; archived: boolean }
+    | { kind: "import_job"; item: RequirementImportJob }
     | null
   >(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
 
   // 一级需求列表筛选分页
   const [reqSearch, setReqSearch] = useState("");
@@ -712,6 +714,29 @@ export function RequirementsFeature({
     setFeedback(null);
     try {
       const primaryPlatform = selectedPlatforms[0] ?? "web";
+      if (splitMode === "feishu" && retryingJobId) {
+        const job = await adapter.requirements.retryImportJob(retryingJobId, {
+          doc_url_or_token: feishuDocUrl.trim(),
+          revision: feishuRevision.trim() || "rev-1",
+          default_platform: primaryPlatform,
+          platforms: selectedPlatforms,
+          default_target_url: defaultTargetUrl.trim(),
+          feishu_bot_id: selectedBotId || null,
+          agent_id: selectedAgentId || null,
+          publish_feishu_mindmap: publishMindmapOnImport,
+        });
+        setImportJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+        setRetryingJobId(null);
+        setSplitOpen(false);
+        setFeishuDocUrl("");
+        setActiveReqId(null);
+        setTopTab("imports");
+        const msg = "已按编辑后的参数重新提交飞书导入任务，正在后台分阶段执行。";
+        setFeedback({ kind: "ok", text: msg });
+        pushToast("success", msg);
+        return;
+      }
+
       if (splitMode === "feishu" && feishuAsyncMode) {
         const job = await adapter.requirements.queueImportJob({
           doc_url_or_token: feishuDocUrl.trim(),
@@ -942,6 +967,13 @@ export function RequirementsFeature({
             ? `已归档用例「${confirmTarget.item.title}」（不再进入测试执行）。`
             : `已恢复用例「${confirmTarget.item.title}」。`,
         );
+      } else if (confirmTarget.kind === "import_job") {
+        await adapter.requirements.deleteImportJob(confirmTarget.item.id);
+        setImportJobs((prev) => prev.filter((j) => j.id !== confirmTarget.item.id));
+        if (retryingJobId === confirmTarget.item.id) {
+          setRetryingJobId(null);
+        }
+        pushToast("success", "已删除该拆分/导入任务记录。");
       }
       setConfirmTarget(null);
       await refreshEverything();
@@ -1064,12 +1096,34 @@ export function RequirementsFeature({
             </div>
             <button
               type="button"
-              onClick={() => setSplitOpen(false)}
+              onClick={() => {
+                setSplitOpen(false);
+                setRetryingJobId(null);
+              }}
               className="text-xs text-slate-500 hover:text-slate-800"
             >
               收起
             </button>
           </div>
+
+          {retryingJobId && splitMode === "feishu" && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+              <div className="flex items-center gap-1.5">
+                <RotateCcw className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
+                  正在编辑失败的导入任务（<span className="font-mono">{retryingJobId}</span>
+                  ），修改参数并提交后将在原任务上二次重试。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRetryingJobId(null)}
+                className="text-[11px] font-medium text-amber-700 underline hover:text-amber-950"
+              >
+                改为新建任务
+              </button>
+            </div>
+          )}
 
           {splitMode === "manual" ? (
             <>
@@ -1216,7 +1270,10 @@ export function RequirementsFeature({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setSplitOpen(false)}
+              onClick={() => {
+                setSplitOpen(false);
+                setRetryingJobId(null);
+              }}
               className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700"
             >
               取消
@@ -1229,9 +1286,11 @@ export function RequirementsFeature({
               {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
               {busy
                 ? "处理中..."
-                : splitMode === "feishu" && feishuAsyncMode
-                  ? "提交飞书后台导入任务"
-                  : "立即拆分为思维导图与用例"}
+                : splitMode === "feishu" && retryingJobId
+                  ? "保存修改并二次重试"
+                  : splitMode === "feishu" && feishuAsyncMode
+                    ? "提交飞书后台导入任务"
+                    : "立即拆分为思维导图与用例"}
             </button>
           </div>
         </form>
@@ -2881,20 +2940,42 @@ export function RequirementsFeature({
                             >
                               {active ? "查看实时进度" : "打开需求与用例"}
                             </button>
-                          ) : job.state === "failed" && job.source_type !== "resplit" ? (
+                          ) : null}
+                          {job.state === "failed" && job.source_type !== "resplit" && (
                             <button
                               type="button"
                               onClick={() => {
                                 setSplitMode("feishu");
+                                setFeishuAsyncMode(true);
                                 setFeishuDocUrl(job.source_ref);
-                                setFeishuRevision(job.revision);
+                                setFeishuRevision(job.revision || "rev-1");
+                                setSelectedPlatforms(
+                                  job.platforms.length > 0 ? job.platforms : ["web"],
+                                );
+                                setDefaultTargetUrl(job.default_target_url ?? "");
+                                setSelectedBotId(job.feishu_bot_id ?? "");
+                                setSelectedAgentId(job.agent_id ?? "");
+                                setRetryingJobId(job.id);
                                 setSplitOpen(true);
+                                window.scrollTo({ top: 0, behavior: "smooth" });
                               }}
-                              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
                             >
-                              重新填写导入
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              编辑并重试
                             </button>
-                          ) : null}
+                          )}
+                          {!active && job.state === "failed" && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmTarget({ kind: "import_job", item: job })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
+                              title="删除失败的任务记录"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              删除
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -3252,7 +3333,9 @@ export function RequirementsFeature({
                 ? confirmTarget.archived
                   ? `归档测试用例「${confirmTarget.item.title}」？`
                   : `恢复测试用例「${confirmTarget.item.title}」？`
-                : ""
+                : confirmTarget?.kind === "import_job"
+                  ? "删除失败的拆分/导入任务记录？"
+                  : ""
         }
         description={
           confirmTarget?.kind === "req"
@@ -3263,7 +3346,9 @@ export function RequirementsFeature({
                 ? confirmTarget.archived
                   ? "归档后保留全部修订历史，但不会进入后续自动化测试与飞书基线同步。"
                   : "取消归档后该用例将重新参与自动化测试执行与基线同步。"
-                : ""
+                : confirmTarget?.kind === "import_job"
+                  ? `将移除任务记录「${confirmTarget.item.source_ref}」（不影响已导入成功的其他需求）。`
+                  : ""
         }
         busy={busy}
         onCancel={() => setConfirmTarget(null)}

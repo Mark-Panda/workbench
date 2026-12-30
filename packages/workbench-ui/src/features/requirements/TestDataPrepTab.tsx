@@ -71,6 +71,45 @@ const EXEC_MODE_LABELS: Record<string, string> = {
   manual_confirm: "人工确认",
 };
 
+const PLAN_STAGE_META: Record<
+  string,
+  { label: string; tone: "neutral" | "blue" | "emerald" | "amber" | "rose" }
+> = {
+  loading_context: { label: "加载需求与凭据", tone: "blue" },
+  importing_accounts: { label: "导入飞书测试账号", tone: "amber" },
+  routing_mcp: { label: "Jev 动态筛选 MCP", tone: "blue" },
+  probing_mcp: { label: "AI 规划与只读 MCP 探测", tone: "blue" },
+  committing_plan: { label: "收敛结构化造数方案", tone: "blue" },
+  saving: { label: "持久化造数计划", tone: "blue" },
+  done: { label: "规划完成", tone: "emerald" },
+  failed: { label: "规划失败", tone: "rose" },
+};
+
+interface PlanProgressLogEntry {
+  time: string;
+  stage: string;
+  percent: number;
+  message: string;
+  detail?: string | null;
+}
+
+interface PlanProgressState {
+  active: boolean;
+  stage: string;
+  percent: number;
+  message: string;
+  startedAt: number;
+  logs: PlanProgressLogEntry[];
+}
+
+function formatTimeShort(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
 function emptyItemForm(nextOrder: number): UpsertTestDataItemPayload {
   return {
     id: null,
@@ -132,7 +171,7 @@ export function TestDataPrepTab({
   const [importBotId, setImportBotId] = useState("");
   const [lastImportResult, setLastImportResult] = useState<ImportFeishuAccountsResult | null>(null);
 
-  // AI 生成造数计划表单
+  // AI 生成造数计划表单与实时规划进度
   const [genOpen, setGenOpen] = useState(false);
   const [genPlanName, setGenPlanName] = useState("");
   const [genEnv, setGenEnv] = useState("test");
@@ -140,6 +179,8 @@ export function TestDataPrepTab({
   const [genPassword, setGenPassword] = useState("");
   const [genAgentId, setGenAgentId] = useState(activeDataPrepAgent?.id ?? "");
   const [genExtraInstructions, setGenExtraInstructions] = useState("");
+  const [planProgress, setPlanProgress] = useState<PlanProgressState | null>(null);
+  const [planClockMs, setPlanClockMs] = useState(() => Date.now());
 
   // 执行选项（支持跨端 UI 自动化造数：Web Playwright 备授课入口 + 移动端真机 Skydive+Jev）
   const [execWebTargetUrl, setExecWebTargetUrl] = useState("");
@@ -226,10 +267,17 @@ export function TestDataPrepTab({
     setSelectedPlanId(null);
     setDetail(null);
     setLastPublishResult(null);
+    setPlanProgress(null);
     void loadPlansAndDetail(null);
     void refreshMobileDevices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requirement.id]);
+
+  useEffect(() => {
+    if (!planProgress?.active) return;
+    const timer = window.setInterval(() => setPlanClockMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [planProgress?.active]);
 
   useEffect(() => {
     let dispose: (() => void) | null = null;
@@ -237,6 +285,36 @@ export function TestDataPrepTab({
       .subscribe((evt) => {
         if (evt.type === "data_changed" && evt.domain === "test_data") {
           void loadPlansAndDetail();
+        } else if (
+          evt.type === "test_data_plan_progress" &&
+          evt.requirement_id === requirement.id
+        ) {
+          const now = Date.now();
+          setPlanClockMs(now);
+          setPlanProgress((prev) => {
+            const startedAt = prev?.startedAt ?? now;
+            const entry: PlanProgressLogEntry = {
+              time: formatTimeShort(now),
+              stage: evt.stage,
+              percent: evt.percent,
+              message: evt.message,
+              detail: evt.detail ?? null,
+            };
+            const prevLogs = prev?.logs ?? [];
+            const last = prevLogs[prevLogs.length - 1];
+            const logs =
+              last && last.message === entry.message && last.percent === entry.percent
+                ? prevLogs
+                : [...prevLogs.slice(-24), entry];
+            return {
+              active: evt.stage !== "done" && evt.stage !== "failed",
+              stage: evt.stage,
+              percent: evt.percent,
+              message: evt.message,
+              startedAt,
+              logs,
+            };
+          });
         }
       })
       .then((fn) => {
@@ -245,7 +323,7 @@ export function TestDataPrepTab({
     return () => {
       dispose?.();
     };
-  }, [adapter, loadPlansAndDetail]);
+  }, [adapter, loadPlansAndDetail, requirement.id]);
 
   async function handleSelectPlan(planId: string) {
     setSelectedPlanId(planId);
@@ -291,6 +369,23 @@ export function TestDataPrepTab({
     e.preventDefault();
     setBusyAction("generate");
     setFeedback(null);
+    const startedAt = Date.now();
+    setPlanClockMs(startedAt);
+    setPlanProgress({
+      active: true,
+      stage: "loading_context",
+      percent: 3,
+      message: "正在初始化 AI 造数规划任务...",
+      startedAt,
+      logs: [
+        {
+          time: formatTimeShort(startedAt),
+          stage: "loading_context",
+          percent: 3,
+          message: "正在初始化 AI 造数规划任务...",
+        },
+      ],
+    });
     try {
       const created = await adapter.testData.generatePlan({
         requirement_id: requirement.id,
@@ -303,6 +398,17 @@ export function TestDataPrepTab({
       });
       setGenPassword("");
       setGenOpen(false);
+      setPlanProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              active: false,
+              stage: "done",
+              percent: 100,
+              message: `规划完成：已生成 ${created.items.length} 项有序造数任务与 ${created.plan.account_bindings.length} 个账号槽位`,
+            }
+          : null,
+      );
       setDetail(created);
       setSelectedPlanId(created.plan.id);
       await loadPlansAndDetail(created.plan.id);
@@ -312,6 +418,25 @@ export function TestDataPrepTab({
       pushToast("success", msg);
     } catch (err) {
       const msg = formatError(err, "AI 生成测试数据准备计划失败");
+      setPlanProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              active: false,
+              stage: "failed",
+              message: msg,
+              logs: [
+                ...prev.logs.slice(-24),
+                {
+                  time: formatTimeShort(Date.now()),
+                  stage: "failed",
+                  percent: prev.percent,
+                  message: msg,
+                },
+              ],
+            }
+          : null,
+      );
       setFeedback({ kind: "err", text: msg });
       pushToast("error", msg);
     } finally {
@@ -935,10 +1060,116 @@ export function TestDataPrepTab({
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              {busyAction === "generate" ? "AI 规划与 MCP 探测中..." : "立即生成造数计划"}
+              {busyAction === "generate"
+                ? `AI 规划中 ${planProgress?.percent ?? 0}%...`
+                : "立即生成造数计划"}
             </button>
           </div>
         </form>
+      )}
+
+      {/* AI 规划实时执行进度与 MCP 探测轨迹 */}
+      {planProgress && (
+        <div
+          className={`rounded-xl border p-4 space-y-2.5 shadow-2xs ${
+            planProgress.stage === "failed"
+              ? "border-rose-200 bg-rose-50/60"
+              : planProgress.stage === "done"
+                ? "border-emerald-200 bg-emerald-50/50"
+                : "border-cyan-200 bg-cyan-50/50"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {planProgress.active ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-700" />
+              ) : planProgress.stage === "done" ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <XCircle className="w-3.5 h-3.5 text-rose-600" />
+              )}
+              <span className="font-semibold text-slate-900">AI 规划造数方案实时进度</span>
+              <span
+                className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${badgeClass(
+                  (PLAN_STAGE_META[planProgress.stage] ?? { tone: "blue" as const }).tone,
+                )}`}
+              >
+                {(PLAN_STAGE_META[planProgress.stage] ?? { label: planProgress.stage }).label}
+              </span>
+              <span className="font-mono font-semibold text-cyan-800">
+                {planProgress.percent}%
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-slate-500">
+              <span>
+                已耗时{" "}
+                {Math.max(
+                  0,
+                  Math.round(
+                    ((planProgress.active ? planClockMs : Date.now()) - planProgress.startedAt) /
+                      1000,
+                  ),
+                )}
+                s
+              </span>
+              {!planProgress.active && (
+                <button
+                  type="button"
+                  onClick={() => setPlanProgress(null)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  关闭
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="w-full h-1.5 rounded-full bg-white/90 overflow-hidden border border-slate-200/70">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                planProgress.stage === "failed"
+                  ? "bg-rose-500"
+                  : planProgress.stage === "done"
+                    ? "bg-emerald-500"
+                    : "bg-cyan-600"
+              }`}
+              style={{
+                width: `${Math.max(planProgress.percent, planProgress.active ? 4 : 0)}%`,
+              }}
+            />
+          </div>
+
+          <div className="text-xs text-slate-700 font-medium">{planProgress.message}</div>
+
+          {planProgress.logs.length > 0 && (
+            <div className="rounded-lg border border-slate-200/80 bg-white/90 p-2.5 max-h-40 overflow-y-auto space-y-1.5 text-[11px]">
+              {planProgress.logs.map((entry, idx) => {
+                const isLatest = idx === planProgress.logs.length - 1;
+                return (
+                  <div
+                    key={`${entry.time}-${idx}`}
+                    className={`flex items-start gap-2 ${
+                      isLatest ? "text-slate-900 font-medium" : "text-slate-500"
+                    }`}
+                  >
+                    <span className="font-mono text-[10px] text-slate-400 shrink-0 pt-0.5">
+                      {entry.time}
+                    </span>
+                    <span className="font-mono text-[10px] text-cyan-700 shrink-0 pt-0.5 w-8 text-right">
+                      {entry.percent}%
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="break-words">{entry.message}</div>
+                      {entry.detail && (
+                        <div className="text-[10px] text-slate-400 truncate">{entry.detail}</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
 
       {/* 主体内容 */}
