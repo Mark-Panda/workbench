@@ -1162,13 +1162,44 @@ impl RequirementService {
         preferred_model_id: Option<&str>,
         custom_system_prompt: Option<&str>,
     ) -> EngineResult<RequirementDto> {
-        self.split_and_save_requirement_with_tracker(
-            req,
-            preferred_model_id,
-            custom_system_prompt,
-            None,
-        )
-        .await
+        let req_title_fallback = if req.title.trim().is_empty() {
+            infer_title_from_markdown(&req.content_md)
+        } else {
+            req.title.trim().to_string()
+        };
+        let agent_id_opt = req.agent_id.clone();
+        let res = self
+            .split_and_save_requirement_with_tracker(
+                req,
+                preferred_model_id,
+                custom_system_prompt,
+                None,
+            )
+            .await;
+        match &res {
+            Ok(saved) => {
+                self.feishu_bots.notify_agent_task_outcome(
+                    agent_id_opt.as_deref(),
+                    "prd",
+                    format!("需求拆分「{}」", saved.title),
+                    true,
+                    format!(
+                        "已完成需求拆解与落库，共生成 {} 条可执行测试用例。",
+                        saved.cases.len()
+                    ),
+                );
+            }
+            Err(err) => {
+                self.feishu_bots.notify_agent_task_outcome(
+                    agent_id_opt.as_deref(),
+                    "prd",
+                    format!("需求拆分「{}」", req_title_fallback),
+                    false,
+                    format!("需求拆分失败：{err}"),
+                );
+            }
+        }
+        res
     }
 
     async fn split_and_save_requirement_with_tracker(
@@ -2391,6 +2422,40 @@ impl RequirementService {
         let _ = self.events.send(EngineEvent::DataChanged {
             domain: "requirements".to_string(),
         });
+
+        if matches!(state, "succeeded" | "failed") {
+            let meta: Option<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT source_ref, source_type, agent_id FROM requirement_import_jobs WHERE id = ?",
+            )
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            let (source_ref, source_type, agent_id) = meta.unwrap_or_else(|| {
+                (job_id.to_string(), "feishu_docx".to_string(), None)
+            });
+            let kind_label = if source_type == "resplit" {
+                "需求重新拆分"
+            } else {
+                "飞书文档导入与拆分"
+            };
+            let summary = if state == "succeeded" {
+                progress_message.to_string()
+            } else {
+                error_message
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|e| format!("{progress_message}（错误：{e}）"))
+                    .unwrap_or_else(|| progress_message.to_string())
+            };
+            self.feishu_bots.notify_agent_task_outcome(
+                agent_id.as_deref(),
+                "prd",
+                format!("{kind_label}「{source_ref}」"),
+                state == "succeeded",
+                summary,
+            );
+        }
     }
 
     async fn resolve_split_agent_meta(

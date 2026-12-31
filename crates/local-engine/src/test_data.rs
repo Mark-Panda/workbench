@@ -629,6 +629,13 @@ impl TestDataService {
                     format!("读取需求失败：{err}"),
                     None,
                 );
+                self.feishu_bots.notify_agent_task_outcome(
+                    req.agent_id.as_deref(),
+                    "data_prep",
+                    "AI 规划跨系统造数方案",
+                    false,
+                    format!("读取需求失败：{err}"),
+                );
                 return Err(err);
             }
         };
@@ -874,6 +881,17 @@ impl TestDataService {
                 draft.account_bindings.len()
             ),
             None,
+        );
+        self.feishu_bots.notify_agent_task_outcome(
+            caps.agent.as_ref().map(|a| a.id.as_str()).or(req.agent_id.as_deref()),
+            "data_prep",
+            format!("AI 造数方案规划「{plan_name}」"),
+            true,
+            format!(
+                "已生成 {} 项有序跨系统造数任务与 {} 个测试账号角色槽位（环境：{env_name}）。",
+                draft.items.len(),
+                draft.account_bindings.len()
+            ),
         );
         self.emit_changed();
         self.get_plan_detail(&plan_id).await
@@ -1298,9 +1316,10 @@ impl TestDataService {
             }
         }
 
+        let cancelled = *cancel_rx.borrow();
         self.active_plan_cancels.lock().await.remove(&req.plan_id);
         self.recompute_plan_status(&req.plan_id).await?;
-        if req.auto_sync_feishu && !*cancel_rx.borrow() {
+        if req.auto_sync_feishu && !cancelled {
             let _ = self
                 .publish_plan_to_feishu(PublishDataPlanFeishuRequest {
                     plan_id: req.plan_id.clone(),
@@ -1311,7 +1330,34 @@ impl TestDataService {
                 .await;
         }
         self.emit_changed();
-        self.get_plan_detail(&req.plan_id).await
+        let final_detail = self.get_plan_detail(&req.plan_id).await?;
+        let ready_cnt = final_detail.plan.ready_items;
+        let failed_cnt = final_detail.plan.failed_items;
+        let total_cnt = final_detail.plan.total_items;
+        let succeeded = !cancelled && failed_cnt == 0 && final_detail.plan.status == "ready";
+        let mut summary = if cancelled {
+            format!("造数任务已中止：已就绪 {ready_cnt}/{total_cnt} 项，失败/未完成 {failed_cnt} 项。")
+        } else {
+            format!(
+                "跨系统造数执行结束：已就绪 {ready_cnt}/{total_cnt} 项，失败/待补 {failed_cnt} 项（计划状态：{}）。",
+                final_detail.plan.status
+            )
+        };
+        if let Some(ref doc_url) = final_detail.plan.feishu_doc_url {
+            if !doc_url.trim().is_empty() {
+                summary.push_str(&format!("\n飞书造数账本：{doc_url}"));
+            }
+        }
+        self.feishu_bots.notify_agent_task_outcome(
+            req.agent_id
+                .as_deref()
+                .or(final_detail.plan.agent_id.as_deref()),
+            "data_prep",
+            format!("跨系统测试造数「{}」", final_detail.plan.name),
+            succeeded,
+            summary,
+        );
+        Ok(final_detail)
     }
 
     /// 将当前造数计划、脱敏账号映射与实造数据记录落档至飞书云文档（并在 `~/ai-workbench/exports/` 留存本地副本）。

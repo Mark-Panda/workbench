@@ -418,6 +418,8 @@ export interface FeishuBotItem {
   api_base: string;
   bot_name: string | null;
   bot_open_id: string | null;
+  notify_receive_id?: string | null;
+  notify_receive_id_type?: string;
   enabled: boolean;
   bound_agent_id: string | null;
   bound_agent_name: string | null;
@@ -433,6 +435,8 @@ export interface UpsertFeishuBotPayload {
   app_id: string;
   app_secret?: string;
   api_base: string;
+  notify_receive_id?: string | null;
+  notify_receive_id_type?: string;
   enabled: boolean;
 }
 

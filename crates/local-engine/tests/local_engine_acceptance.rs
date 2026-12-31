@@ -37,6 +37,8 @@ async fn enforces_strict_one_to_one_feishu_bot_agent_binding() {
             app_id: "cli_test_bot_001".to_string(),
             app_secret: Some("sec_001".to_string()),
             api_base: "https://open.feishu.cn".to_string(),
+            notify_receive_id: None,
+            notify_receive_id_type: None,
             enabled: false,
         })
         .await
@@ -50,6 +52,8 @@ async fn enforces_strict_one_to_one_feishu_bot_agent_binding() {
             app_id: "cli_test_bot_002".to_string(),
             app_secret: Some("sec_002".to_string()),
             api_base: "https://open.feishu.cn".to_string(),
+            notify_receive_id: None,
+            notify_receive_id_type: None,
             enabled: false,
         })
         .await
@@ -79,10 +83,11 @@ async fn enforces_strict_one_to_one_feishu_bot_agent_binding() {
         .unwrap_err();
     assert!(matches!(err2, EngineError::Conflict(_)));
 
-    // 4. 克隆已绑定机器人的 Agent 时不继承 bot 绑定且默认停用，避免破坏 1-to-1 及同类型唯一生效约束
-    let cloned = engine.agents.clone_agent("agt_builtin_prd").await.unwrap();
-    assert_eq!(cloned.feishu_bot_id, None);
-    assert!(!cloned.enabled);
+    // 4. 内置 Agent 不允许复制/克隆或删除（每种类型仅保留唯一实例）
+    let clone_err = engine.agents.clone_agent("agt_builtin_prd").await.unwrap_err();
+    assert!(matches!(clone_err, EngineError::BadRequest(_)));
+    let del_err = engine.agents.delete_agent("agt_builtin_prd").await.unwrap_err();
+    assert!(matches!(del_err, EngineError::BadRequest(_)));
 
     // 5. 解绑 bot1 后，bot1 可以重新绑定给 agt_builtin_test
     let unbound = engine
@@ -153,6 +158,8 @@ async fn global_agent_chat_isolates_history_and_feishu_bot_executes_bound_agent(
             app_id: "cli_feishu_chat_01".to_string(),
             app_secret: Some("secret_abc".to_string()),
             api_base: "https://open.feishu.cn".to_string(),
+            notify_receive_id: None,
+            notify_receive_id_type: None,
             enabled: false,
         })
         .await
@@ -239,29 +246,29 @@ async fn manages_models_skills_mcps_agents_and_test_cases_crud() {
         .unwrap();
     assert!(mcp.credential_present);
 
-    let custom_agent = engine
+    let updated_agent = engine
         .agents
-        .create_agent(UpsertAgentRequest {
-            name: "专项回归 Agent".to_string(),
-            category: "test".to_string(),
-            description: "自定义测试 Agent".to_string(),
-            system_prompt: "专注移动端弱网测试".to_string(),
-            model_id: Some(model.id.clone()),
-            temperature: 0.1,
-            max_steps: 10,
-            bound_skill_ids: vec![skill.id.clone()],
-            bound_mcp_ids: vec![mcp.id.clone()],
-            feishu_bot_id: None,
-            enabled: true,
-        })
+        .update_agent(
+            "agt_builtin_test",
+            UpsertAgentRequest {
+                name: "专项回归 Agent".to_string(),
+                category: "test".to_string(),
+                description: "自定义测试 Agent".to_string(),
+                system_prompt: "专注移动端弱网测试".to_string(),
+                model_id: Some(model.id.clone()),
+                temperature: 0.1,
+                max_steps: 10,
+                bound_skill_ids: vec![skill.id.clone()],
+                bound_mcp_ids: vec![mcp.id.clone()],
+                feishu_bot_id: None,
+                enabled: true,
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(custom_agent.bound_skill_ids, vec![skill.id]);
-    assert_eq!(custom_agent.bound_mcp_ids, vec![mcp.id]);
-    assert!(custom_agent.enabled);
-    // 新建同类型(test)且生效的 Agent 会自动停用原内置 test Agent
-    let builtin_test = engine.agents.get_agent("agt_builtin_test").await.unwrap();
-    assert!(!builtin_test.enabled);
+    assert_eq!(updated_agent.bound_skill_ids, vec![skill.id]);
+    assert_eq!(updated_agent.bound_mcp_ids, vec![mcp.id]);
+    assert!(updated_agent.enabled);
 
     // 已启用但不可达的模型不应静默降级为伪用例，必须明确报错
     let unreachable_err = engine
@@ -406,16 +413,14 @@ async fn enforces_single_enabled_agent_per_category() {
 
     // 1. 初始内置 4 个不同类型 Agent 各自生效
     let initial = engine.agents.list_agents().await.unwrap();
-    for cat in ["prd", "test", "device", "general"] {
-        let active_cnt = initial
-            .iter()
-            .filter(|a| a.category == cat && a.enabled)
-            .count();
-        assert_eq!(active_cnt, 1, "expected 1 active agent for {cat}");
+    for cat in ["prd", "data_prep", "test", "device", "dev", "ops", "general"] {
+        let same_cat: Vec<_> = initial.iter().filter(|a| a.category == cat).collect();
+        assert_eq!(same_cat.len(), 1, "expected exactly 1 builtin agent for {cat}");
+        assert!(same_cat[0].enabled, "expected builtin agent for {cat} enabled");
     }
 
-    // 2. 新建一个停用态的 prd Agent -> 不应影响原内置 prd Agent 生效
-    let standby_prd = engine
+    // 2. 不允许新增、复制或删除 Agent（每种类型固定内置唯一实例）
+    let create_err = engine
         .agents
         .create_agent(UpsertAgentRequest {
             name: "备用需求拆分 Agent".to_string(),
@@ -431,58 +436,40 @@ async fn enforces_single_enabled_agent_per_category() {
             enabled: false,
         })
         .await
-        .unwrap();
-    assert!(!standby_prd.enabled);
-    assert!(engine.agents.get_agent("agt_builtin_prd").await.unwrap().enabled);
+        .unwrap_err();
+    assert!(matches!(create_err, EngineError::BadRequest(_)));
 
-    // 3. 新建一个生效态的 prd Agent -> 原内置 prd Agent 自动停用，其他分类不受影响
-    let active_prd_2 = engine
+    let clone_err = engine.agents.clone_agent("agt_builtin_prd").await.unwrap_err();
+    assert!(matches!(clone_err, EngineError::BadRequest(_)));
+
+    let delete_err = engine.agents.delete_agent("agt_builtin_prd").await.unwrap_err();
+    assert!(matches!(delete_err, EngineError::BadRequest(_)));
+
+    // 3. 允许编辑内置 Agent 自身配置（名称/提示词/参数），但禁止跨分类篡改 category
+    let edited = engine
         .agents
-        .create_agent(UpsertAgentRequest {
-            name: "新版需求拆分 Agent".to_string(),
-            category: "prd".to_string(),
-            description: "接管 prd".to_string(),
-            system_prompt: "新版需求拆解提示词".to_string(),
-            model_id: None,
-            temperature: 0.2,
-            max_steps: 12,
-            bound_skill_ids: vec![],
-            bound_mcp_ids: vec![],
-            feishu_bot_id: None,
-            enabled: true,
-        })
+        .update_agent(
+            "agt_builtin_prd",
+            UpsertAgentRequest {
+                name: "定制需求拆分专家".to_string(),
+                category: "prd".to_string(),
+                description: "已自定义".to_string(),
+                system_prompt: "定制需求拆解提示词".to_string(),
+                model_id: None,
+                temperature: 0.15,
+                max_steps: 18,
+                bound_skill_ids: vec![],
+                bound_mcp_ids: vec![],
+                feishu_bot_id: None,
+                enabled: true,
+            },
+        )
         .await
         .unwrap();
-    assert!(active_prd_2.enabled);
-    assert!(!engine.agents.get_agent("agt_builtin_prd").await.unwrap().enabled);
-    assert!(engine.agents.get_agent("agt_builtin_test").await.unwrap().enabled);
+    assert_eq!(edited.name, "定制需求拆分专家");
+    assert_eq!(edited.category, "prd");
 
-    // 4. 克隆生效中的 Agent -> 克隆体默认停用，原 Agent 仍保持生效
-    let cloned_prd = engine.agents.clone_agent(&active_prd_2.id).await.unwrap();
-    assert!(!cloned_prd.enabled);
-    assert!(engine.agents.get_agent(&active_prd_2.id).await.unwrap().enabled);
-
-    // 5. 一键启用克隆体 -> 克隆体成为 prd 唯一生效项，active_prd_2 自动停用
-    let activated = engine
-        .agents
-        .set_agent_enabled(&cloned_prd.id, true)
-        .await
-        .unwrap();
-    assert!(activated.enabled);
-    assert!(!engine.agents.get_agent(&active_prd_2.id).await.unwrap().enabled);
-    let prd_active: Vec<_> = engine
-        .agents
-        .list_agents()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|a| a.category == "prd" && a.enabled)
-        .collect();
-    assert_eq!(prd_active.len(), 1);
-    assert_eq!(prd_active[0].id, cloned_prd.id);
-
-    // 6. 编辑 general 生效 Agent 跨分类切到 test 并保持启用 -> 自动停用原 agt_builtin_test
-    let moved = engine
+    let cross_cat_err = engine
         .agents
         .update_agent(
             "agt_builtin_general",
@@ -501,30 +488,19 @@ async fn enforces_single_enabled_agent_per_category() {
             },
         )
         .await
-        .unwrap();
-    assert!(moved.enabled);
-    assert_eq!(moved.category, "test");
-    assert!(!engine.agents.get_agent("agt_builtin_test").await.unwrap().enabled);
-    let test_active_cnt = engine
-        .agents
-        .list_agents()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|a| a.category == "test" && a.enabled)
-        .count();
-    assert_eq!(test_active_cnt, 1);
+        .unwrap_err();
+    assert!(matches!(cross_cat_err, EngineError::BadRequest(_)));
 
-    // 7. 停用后允许该分类 0 个生效，且不可对已停用 Agent 发消息
+    // 4. 停用后允许该分类暂停服务，且不可对已停用 Agent 发消息
     let disabled = engine
         .agents
-        .set_agent_enabled(&moved.id, false)
+        .set_agent_enabled("agt_builtin_general", false)
         .await
         .unwrap();
     assert!(!disabled.enabled);
     let chat_err = engine
         .chat
-        .send_message(&moved.id, "你好", "desktop", None, None)
+        .send_message("agt_builtin_general", "你好", "desktop", None, None)
         .await
         .unwrap_err();
     assert!(matches!(chat_err, EngineError::BadRequest(_)));
@@ -2181,4 +2157,170 @@ async fn failed_import_job_supports_edit_retry_and_delete_and_plan_emits_progres
         "expected multiple real-time progress events, got: {stages:?}"
     );
     assert!(saw_done_100, "expected final done=100% progress event, got: {stages:?}");
+}
+
+#[tokio::test]
+async fn bound_feishu_bot_sends_proactive_notifications_on_task_success_and_failure() {
+    use local_engine::feishu_bots::UpsertFeishuBotRequest;
+    use local_engine::requirements::{QueueImportJobRequest, SplitRequirementRequest};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    let engine = setup_test_engine().await;
+    let sent_messages: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_clone = Arc::clone(&sent_messages);
+
+    // 本地 Mock 飞书 OpenAPI 服务：承接 tenant_access_token 与 im/v1/messages 主动推送请求
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        for _ in 0..24 {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await
+            else {
+                break;
+            };
+            let sent_inner = Arc::clone(&sent_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+
+                let resp_json = if first_line.contains("/open-apis/auth/v3/tenant_access_token/internal") {
+                    r#"{"code":0,"msg":"ok","tenant_access_token":"t-mock-token-123","expire":7200}"#
+                } else if first_line.contains("/open-apis/im/v1/messages") {
+                    sent_inner
+                        .lock()
+                        .await
+                        .push((first_line.to_string(), body_part));
+                    r#"{"code":0,"msg":"ok","data":{"message_id":"om_mock_001"}}"#
+                } else {
+                    r#"{"code":99991672,"msg":"mock doc forbidden"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. 创建绑定到 Mock 飞书网关的机器人（关闭长连接避免连真实 WS），并配置通知接收人
+    let bot = engine
+        .feishu_bots
+        .create_bot(UpsertFeishuBotRequest {
+            name: "PRD 通知测试机器人".to_string(),
+            description: "用于验收主动通知".to_string(),
+            app_id: "cli_mock_notify_001".to_string(),
+            app_secret: Some("sec_mock_notify_001".to_string()),
+            api_base: format!("http://{addr}"),
+            notify_receive_id: Some("ou_tester_notify_001".to_string()),
+            notify_receive_id_type: None, // 自动按 ou_ 推断为 open_id
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bot.notify_receive_id.as_deref(), Some("ou_tester_notify_001"));
+    assert_eq!(bot.notify_receive_id_type, "open_id");
+
+    // 启用数据库标志以便允许主动通知（不启动真实 WS 循环）
+    sqlx::query("UPDATE feishu_bots SET enabled = 1 WHERE id = ?")
+        .bind(&bot.id)
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+
+    // 将机器人绑定到内置「需求拆分助手」Agent
+    let agents = engine.agents.list_agents().await.unwrap();
+    let prd_agent = agents
+        .iter()
+        .find(|a| a.category == "prd")
+        .expect("builtin prd agent");
+    engine
+        .feishu_bots
+        .bind_bot_to_agent(&bot.id, Some(&prd_agent.id))
+        .await
+        .unwrap();
+
+    // 2. 手动触发一次「发送测试通知」
+    let test_msg = engine
+        .feishu_bots
+        .send_test_notification(&bot.id)
+        .await
+        .unwrap();
+    assert!(test_msg.contains("ou_tester_notify_001"));
+
+    // 3. 触发一次需求拆分成功 -> 应自动发送「任务已完成」通知
+    let _saved = engine
+        .requirements
+        .split_and_save_requirement(
+            SplitRequirementRequest {
+                title: "飞书主动通知验收需求".to_string(),
+                content_md: "## 核心模块\n- 用户下单支付后展示订单详情".to_string(),
+                source_type: "manual".to_string(),
+                source_uri: None,
+                default_platform: "web".to_string(),
+                platforms: vec!["web".to_string()],
+                default_target_url: "https://example.com".to_string(),
+                agent_id: Some(prd_agent.id.clone()),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 4. 触发一次飞书导入任务失败 -> 应自动发送「任务执行失败」通知
+    let _failed_job = engine
+        .requirements
+        .queue_import_job(QueueImportJobRequest {
+            doc_url_or_token: "https://feishu.cn/docx/doxcnMockDenied".to_string(),
+            revision: "rev-1".to_string(),
+            default_platform: "web".to_string(),
+            platforms: vec!["web".to_string()],
+            default_target_url: String::new(),
+            feishu_bot_id: Some(bot.id.clone()),
+            agent_id: Some(prd_agent.id.clone()),
+            publish_feishu_mindmap: false,
+        })
+        .await
+        .unwrap();
+
+    // 等待异步通知送达 Mock 服务
+    for _ in 0..40 {
+        if sent_messages.lock().await.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+
+    let captured = sent_messages.lock().await.clone();
+    mock_server.abort();
+
+    assert!(
+        captured.len() >= 3,
+        "expected >=3 proactive Feishu messages (test + success + failure), got {}: {captured:?}",
+        captured.len()
+    );
+    assert!(captured
+        .iter()
+        .all(|(req_line, _)| req_line.contains("receive_id_type=open_id")));
+    assert!(captured
+        .iter()
+        .any(|(_, body)| body.contains("通知测试") && body.contains("ou_tester_notify_001")));
+    assert!(captured
+        .iter()
+        .any(|(_, body)| body.contains("任务已完成") && body.contains("飞书主动通知验收需求")));
+    assert!(captured
+        .iter()
+        .any(|(_, body)| body.contains("任务执行失败") && body.contains("doxcnMockDenied")));
 }

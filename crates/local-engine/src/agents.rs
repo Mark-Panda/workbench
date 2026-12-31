@@ -142,7 +142,16 @@ impl AgentService {
              FROM agents a
              LEFT JOIN llm_models m ON m.id = a.model_id
              LEFT JOIN feishu_bots fb ON fb.id = a.feishu_bot_id
-             ORDER BY a.enabled DESC, a.is_builtin DESC, a.updated_at DESC",
+             ORDER BY CASE a.category
+                 WHEN 'prd' THEN 1
+                 WHEN 'data_prep' THEN 2
+                 WHEN 'test' THEN 3
+                 WHEN 'device' THEN 4
+                 WHEN 'dev' THEN 5
+                 WHEN 'ops' THEN 6
+                 WHEN 'general' THEN 7
+                 ELSE 99
+             END ASC, a.id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -186,66 +195,21 @@ impl AgentService {
         Ok(row.map(Into::into))
     }
 
-    pub async fn create_agent(&self, req: UpsertAgentRequest) -> EngineResult<AgentDto> {
-        validate_agent_request(&req)?;
-        let feishu_bot_id = normalize_opt_id(req.feishu_bot_id.as_deref());
-        let model_id = normalize_opt_id(req.model_id.as_deref());
-
-        if let Some(ref bot_id) = feishu_bot_id {
-            self.ensure_bot_bindable(bot_id, None).await?;
-        }
-        if let Some(ref mid) = model_id {
-            self.ensure_model_exists(mid).await?;
-        }
-
-        let id = format!("agt_{}", ulid::Ulid::generate());
-        let category = req.category.trim().to_string();
-        let now = Utc::now().to_rfc3339();
-        let skills_json = json!(req.bound_skill_ids).to_string();
-        let mcps_json = json!(req.bound_mcp_ids).to_string();
-
-        let mut tx = self.pool.begin().await?;
-        if req.enabled {
-            // 每种类型的 Agent 只能有一个生效：启用新 Agent 前自动停用同类型其他已生效项
-            sqlx::query(
-                "UPDATE agents SET enabled = 0, updated_at = ? WHERE category = ? AND enabled = 1",
-            )
-            .bind(&now)
-            .bind(&category)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            "INSERT INTO agents
-             (id, name, category, description, system_prompt, model_id, temperature, max_steps,
-              bound_skill_ids, bound_mcp_ids, feishu_bot_id, enabled, is_builtin, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-        )
-        .bind(&id)
-        .bind(req.name.trim())
-        .bind(&category)
-        .bind(req.description.trim())
-        .bind(&req.system_prompt)
-        .bind(&model_id)
-        .bind(req.temperature as f64)
-        .bind(req.max_steps as i64)
-        .bind(&skills_json)
-        .bind(&mcps_json)
-        .bind(&feishu_bot_id)
-        .bind(if req.enabled { 1 } else { 0 })
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_unique_agent_err)?;
-        tx.commit().await?;
-
-        self.get_agent(&id).await
+    pub async fn create_agent(&self, _req: UpsertAgentRequest) -> EngineResult<AgentDto> {
+        Err(EngineError::BadRequest(
+            "系统已按功能类型内置全部 Agent，每种类型仅允许存在 1 个，不支持新增，请直接编辑对应类型的 Agent".to_string(),
+        ))
     }
 
     pub async fn update_agent(&self, id: &str, req: UpsertAgentRequest) -> EngineResult<AgentDto> {
         validate_agent_request(&req)?;
-        let _ = self.get_agent(id).await?;
+        let existing = self.get_agent(id).await?;
+        let requested_category = req.category.trim();
+        if !requested_category.is_empty() && requested_category != existing.category {
+            return Err(EngineError::BadRequest(
+                "内置类型 Agent 的功能分类固定不可变更，每种类型仅保留唯一实例".to_string(),
+            ));
+        }
         let feishu_bot_id = normalize_opt_id(req.feishu_bot_id.as_deref());
         let model_id = normalize_opt_id(req.model_id.as_deref());
 
@@ -256,32 +220,18 @@ impl AgentService {
             self.ensure_model_exists(mid).await?;
         }
 
-        let category = req.category.trim().to_string();
         let now = Utc::now().to_rfc3339();
         let skills_json = json!(req.bound_skill_ids).to_string();
         let mcps_json = json!(req.bound_mcp_ids).to_string();
 
-        let mut tx = self.pool.begin().await?;
-        if req.enabled {
-            // 每种类型的 Agent 只能有一个生效：按目标分类原子停用同类型其他已生效项
-            sqlx::query(
-                "UPDATE agents SET enabled = 0, updated_at = ? WHERE category = ? AND id != ? AND enabled = 1",
-            )
-            .bind(&now)
-            .bind(&category)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        }
         sqlx::query(
             "UPDATE agents
-             SET name = ?, category = ?, description = ?, system_prompt = ?, model_id = ?,
+             SET name = ?, description = ?, system_prompt = ?, model_id = ?,
                  temperature = ?, max_steps = ?, bound_skill_ids = ?, bound_mcp_ids = ?,
                  feishu_bot_id = ?, enabled = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(req.name.trim())
-        .bind(&category)
         .bind(req.description.trim())
         .bind(&req.system_prompt)
         .bind(&model_id)
@@ -293,10 +243,9 @@ impl AgentService {
         .bind(if req.enabled { 1 } else { 0 })
         .bind(&now)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
         .map_err(map_unique_agent_err)?;
-        tx.commit().await?;
 
         self.get_agent(id).await
     }
@@ -358,48 +307,16 @@ impl AgentService {
         self.get_agent(agent_id).await
     }
 
-    pub async fn clone_agent(&self, id: &str) -> EngineResult<AgentDto> {
-        let src = self.get_agent(id).await?;
-        let new_id = format!("agt_{}", ulid::Ulid::generate());
-        let suffix = &new_id[new_id.len().saturating_sub(4)..];
-        let new_name = format!("{} (副本 {suffix})", src.name);
-        let now = Utc::now().to_rfc3339();
-
-        // 克隆时不继承 feishu_bot_id 且默认停用（enabled = 0），
-        // 避免破坏 1-to-1 飞书绑定及「同类型仅 1 个 Agent 生效」约束。
-        sqlx::query(
-            "INSERT INTO agents
-             (id, name, category, description, system_prompt, model_id, temperature, max_steps,
-              bound_skill_ids, bound_mcp_ids, feishu_bot_id, enabled, is_builtin, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?)",
-        )
-        .bind(&new_id)
-        .bind(&new_name)
-        .bind(&src.category)
-        .bind(&src.description)
-        .bind(&src.system_prompt)
-        .bind(&src.model_id)
-        .bind(src.temperature as f64)
-        .bind(src.max_steps as i64)
-        .bind(json!(src.bound_skill_ids).to_string())
-        .bind(json!(src.bound_mcp_ids).to_string())
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.pool)
-        .await?;
-
-        self.get_agent(&new_id).await
+    pub async fn clone_agent(&self, _id: &str) -> EngineResult<AgentDto> {
+        Err(EngineError::BadRequest(
+            "每种类型的 Agent 仅允许存在 1 个，不支持复制/克隆，请直接编辑对应类型的 Agent".to_string(),
+        ))
     }
 
-    pub async fn delete_agent(&self, id: &str) -> EngineResult<()> {
-        let res = sqlx::query("DELETE FROM agents WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        if res.rows_affected() == 0 {
-            return Err(EngineError::NotFound("未找到指定的 Agent".to_string()));
-        }
-        Ok(())
+    pub async fn delete_agent(&self, _id: &str) -> EngineResult<()> {
+        Err(EngineError::BadRequest(
+            "内置类型 Agent 不支持删除，如需暂停使用可将其停用".to_string(),
+        ))
     }
 
     async fn ensure_bot_bindable(

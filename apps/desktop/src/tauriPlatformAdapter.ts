@@ -196,6 +196,8 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
         }),
       connect: (id) => invoke<void>("feishu_bots_connect", { id }),
       disconnect: (id) => invoke<void>("feishu_bots_disconnect", { id }),
+      sendTestNotification: (id) =>
+        invoke<string>("feishu_bots_send_test_notification", { id }),
     },
 
     requirements: {

@@ -237,6 +237,7 @@ impl LocalEngine {
             mcps.clone(),
             test_credentials.clone(),
             test_data.clone(),
+            feishu_bots.clone(),
             events.clone(),
         );
         let chat = AgentChatService::new(

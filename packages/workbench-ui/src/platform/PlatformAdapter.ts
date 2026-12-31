@@ -186,6 +186,7 @@ export interface PlatformAdapter {
     bindAgent(botId: string, agentId: string | null): Promise<FeishuBotItem>;
     connect(id: string): Promise<void>;
     disconnect(id: string): Promise<void>;
+    sendTestNotification(id: string): Promise<string>;
   };
 
   requirements: {

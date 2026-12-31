@@ -67,6 +67,8 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             api_base TEXT NOT NULL DEFAULT 'https://open.feishu.cn',
             bot_name TEXT,
             bot_open_id TEXT,
+            notify_receive_id TEXT,
+            notify_receive_id_type TEXT NOT NULL DEFAULT 'open_id',
             enabled INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -363,22 +365,24 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
         r#"CREATE INDEX IF NOT EXISTS idx_test_run_steps_run ON test_run_steps(run_id, step_index)"#,
         r#"CREATE INDEX IF NOT EXISTS idx_agent_chat_agent ON agent_chat_messages(agent_id, created_at)"#,
         // 存量数据归一化：每种功能分类最多只保留 1 个生效中的 Agent（按最近更新优先）
-        r#"UPDATE agents
-           SET enabled = 0
-           WHERE enabled = 1
-             AND id NOT IN (
+        // 存量库归一化：每种类型（category）仅保留 1 个 Agent（优先保留生效中、最新更新或内置项），
+        // 清理历史重复自定义/克隆副本后再建全表分类唯一索引。
+        r#"DELETE FROM agents
+           WHERE id NOT IN (
                SELECT keep_id FROM (
                  SELECT id AS keep_id,
                         ROW_NUMBER() OVER (
                           PARTITION BY category
-                          ORDER BY updated_at DESC, is_builtin DESC, id ASC
+                          ORDER BY enabled DESC, updated_at DESC, is_builtin DESC, id ASC
                         ) AS rn
                  FROM agents
-                 WHERE enabled = 1
                )
                WHERE rn = 1
              )"#,
-        // 数据库层强约束：每种类型（category）只能有一个 Agent 处于生效状态（enabled = 1）
+        // 数据库层强约束：每种类型（category）严格只能有 1 个 Agent（不可重复新增/复制）
+        r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_one_per_category
+           ON agents(category)"#,
+        // 保留兼容性部分唯一索引（历史迁移兼容）
         r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_one_enabled_per_category
            ON agents(category)
            WHERE enabled = 1"#,
@@ -598,6 +602,30 @@ async fn init_schema(pool: &SqlitePool) -> EngineResult<()> {
             .await?;
     }
 
+    // 兼容存量本地数据库：补齐 feishu_bots 的主动任务通知接收人列
+    let bot_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(feishu_bots)")
+            .fetch_all(pool)
+            .await?;
+    if !bot_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "notify_receive_id")
+    {
+        sqlx::query("ALTER TABLE feishu_bots ADD COLUMN notify_receive_id TEXT")
+            .execute(pool)
+            .await?;
+    }
+    if !bot_cols
+        .iter()
+        .any(|(_, name, _, _, _, _)| name == "notify_receive_id_type")
+    {
+        sqlx::query(
+            "ALTER TABLE feishu_bots ADD COLUMN notify_receive_id_type TEXT NOT NULL DEFAULT 'open_id'",
+        )
+        .execute(pool)
+        .await?;
+    }
+
     // 兼容存量本地数据库：补齐 requirement_import_jobs 的实时进度列，并在启动时清理遗留的中断任务
     let import_job_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
         sqlx::query_as("PRAGMA table_info(requirement_import_jobs)")
@@ -797,7 +825,7 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
         .await?;
     }
 
-    // 2. 内置功能型 Agent（空库全量写入；老库升级时自动补齐缺失的 data_prep 内置 Agent，不覆盖用户已有配置）
+    // 2. 全量内置 7 种功能类型 Agent（每种类型严格 1 个，幂等补齐缺失类型，绝不覆盖用户已编辑配置）
     let builtin_agents = [
         (
             "agt_builtin_prd",
@@ -806,6 +834,7 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
             "将自然语言需求、Markdown PRD 或飞书文档拆解为思维导图与可执行测试用例，并支持调用挂载的 MCP（如 CodeWiki/数据库）补全业务上下文。",
             "你是资深测试架构师与需求分析专家 Agent。当用户提供需求正文、功能描述或飞书文档链接时，优先调用已挂载的知识库/接口 MCP 补全隐含规则，再调用 split_requirement_to_cases 工具将其拆解为结构化思维导图与带前置账号/数据要求的测试用例并保存到工作台。回答请简洁清晰，重点列出拆出的模块、AC 编号和前置数据需求。",
             r#"["skl_builtin_prd_split"]"#,
+            16i64,
         ),
         (
             "agt_builtin_data_prep",
@@ -814,6 +843,7 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
             "依据需求与测试用例，调用已挂载的 MCP（备授课/学生作答/数据库/账号查询）与 SKILL 规划并执行跨系统造数，生成加密账号映射并将实造账本落档飞书文档。",
             "你是跨系统测试数据构造专家 Agent。你需要先依据需求与测试用例规划所需测试账号和跨系统造数步骤（如备授课创建课时与练习任务、布置给指定班级、多梯度学生账号完成学习/练习/错题/自学等），优先通过已挂载的 MCP 工具和 SKILL 规范自动查询账号与构造真实测试数据；所有密码严禁明文出现，仅使用 {{CRED:<id>:username}} 与 {{CRED:<id>:password}} 占位符；造数完成后将真实实体 ID、账号、班级与验证结果记录入账并同步飞书文档。",
             r#"["skl_builtin_data_prep"]"#,
+            18i64,
         ),
         (
             "agt_builtin_test",
@@ -822,6 +852,7 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
             "结合已造测试数据账本、多账号凭据池与已挂载的 MCP/SKILL，调度本地浏览器或真机执行自动化测试，留存截图与白盒证据。",
             "你是自动化测试执行专家 Agent。当用户要求执行测试、回归某条用例或运行某个需求下的全部用例时，请结合已就绪的测试数据账本、加密测试账号和已挂载的 MCP 工具（如查库核验、查日志）主动完成端到端测试执行，严格依据真机截图和工具真实返回值给出结论，绝不凭空编造通过结果。",
             r#"["skl_builtin_auto_test"]"#,
+            16i64,
         ),
         (
             "agt_builtin_device",
@@ -830,6 +861,25 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
             "发现与诊断本机 Android/HarmonyOS/桌面/浏览器设备，支持截屏观察、点击、滑动、输入与网页跳转。",
             "你是本机设备发现与硬件操控专家 Agent。请使用 list_local_devices 扫描本机真实设备，使用 capture_device_screen 获取实时界面与控件树，使用 control_device 执行点击/滑动/输入/按键/跳转网址，使用 run_env_doctor 检查本机 adb/hdc/ffmpeg/node 等环境依赖。",
             "[]",
+            16i64,
+        ),
+        (
+            "agt_builtin_dev",
+            "代码研发专家",
+            "dev",
+            "结合已授权本地代码工作区与挂载的 MCP/SKILL，辅助代码阅读、缺陷定位、补丁评审与回归验证。",
+            "你是资深软件研发工程师 Agent。请严格在已授权的本地代码工作区与已挂载的只读/受控 MCP 工具范围内开展代码分析、缺陷根因定位、接口契约核对与测试验证，所有结论必须基于真实文件内容和命令执行结果，严禁凭空编造代码或测试通过记录。",
+            "[]",
+            16i64,
+        ),
+        (
+            "agt_builtin_ops",
+            "运维诊断专家",
+            "ops",
+            "结合环境诊断工具与已挂载的日志/监控/数据库只读 MCP，执行服务健康检查、异常日志归因与环境排障。",
+            "你是资深 SRE 与环境运维诊断专家 Agent。请优先使用环境诊断与已挂载的只读日志/数据库/监控 MCP 收集真实运行指标和报错上下文，给出清晰的根因定位与可执行恢复建议；涉及生产变更或高危操作时必须先明确风险并等待人工确认。",
+            "[]",
+            16i64,
         ),
         (
             "agt_builtin_general",
@@ -838,56 +888,40 @@ pub async fn seed_builtin_defaults(pool: &SqlitePool, cipher: &SecretCipher) -> 
             "综合协作 Agent，可按需调用需求拆分、测试造数、自动化测试、设备管理及所有已绑定的 SKILL 与 MCP 工具。",
             "你是 AI Workbench 本地桌面工作台全能助手。你可以根据用户意图灵活调用已绑定的 MCP 工具以及需求拆分、测试数据规划与造数、测试用例查询、自动化测试、本机设备发现与操控工具，用中文给出清晰、准确、基于真实执行结果的答复。",
             "[]",
+            16i64,
         ),
     ];
 
-    let existing_agents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents")
-        .fetch_one(pool)
-        .await?;
-    if existing_agents == 0 {
-        for (id, name, category, desc, prompt, skills_json) in builtin_agents {
+    for (id, name, category, desc, prompt, skills_json, max_steps) in builtin_agents {
+        let cat_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE category = ?")
+            .bind(category)
+            .fetch_one(pool)
+            .await?;
+        if cat_exists == 0 {
+            let initial_mcps = if category == "data_prep" {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT bound_mcp_ids FROM agents WHERE category = 'test' AND enabled = 1 LIMIT 1",
+                )
+                .fetch_optional(pool)
+                .await?
+                .unwrap_or_else(|| "[]".to_string())
+            } else {
+                "[]".to_string()
+            };
             sqlx::query(
                 "INSERT OR IGNORE INTO agents
                  (id, name, category, description, system_prompt, model_id, temperature, max_steps,
                   bound_skill_ids, bound_mcp_ids, feishu_bot_id, enabled, is_builtin, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, NULL, 0.2, 16, ?, '[]', NULL, 1, 1, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, NULL, 0.2, ?, ?, ?, NULL, 1, 1, ?, ?)",
             )
             .bind(id)
             .bind(name)
             .bind(category)
             .bind(desc)
             .bind(prompt)
+            .bind(max_steps)
             .bind(skills_json)
-            .bind(&now)
-            .bind(&now)
-            .execute(pool)
-            .await?;
-        }
-    } else {
-        let has_data_prep: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM agents WHERE category = 'data_prep'")
-                .fetch_one(pool)
-                .await?;
-        if has_data_prep == 0 {
-            let inherited_mcps: String = sqlx::query_scalar(
-                "SELECT bound_mcp_ids FROM agents WHERE category = 'test' AND enabled = 1 LIMIT 1",
-            )
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or_else(|| "[]".to_string());
-            let (_, name, category, desc, prompt, skills_json) = builtin_agents[1];
-            sqlx::query(
-                "INSERT OR IGNORE INTO agents
-                 (id, name, category, description, system_prompt, model_id, temperature, max_steps,
-                  bound_skill_ids, bound_mcp_ids, feishu_bot_id, enabled, is_builtin, created_at, updated_at)
-                 VALUES ('agt_builtin_data_prep', ?, ?, ?, ?, NULL, 0.2, 18, ?, ?, NULL, 1, 1, ?, ?)",
-            )
-            .bind(name)
-            .bind(category)
-            .bind(desc)
-            .bind(prompt)
-            .bind(skills_json)
-            .bind(&inherited_mcps)
+            .bind(&initial_mcps)
             .bind(&now)
             .bind(&now)
             .execute(pool)
@@ -1049,25 +1083,19 @@ mod tests {
             .unwrap();
         }
 
-        // 用新 Schema 打开后应自动归一化：仅保留最近更新的 agt_new 为 enabled = 1
+        // 用新 Schema 打开后应自动去重归一化：同分类仅保留最近更新且生效的 agt_new
         let pool = open_sqlite_pool(&db_path).await.unwrap();
-        let old_enabled: i64 =
-            sqlx::query_scalar("SELECT enabled FROM agents WHERE id = 'agt_old'")
-                .fetch_one(&pool)
+        let remaining_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM agents WHERE category = 'prd'")
+                .fetch_all(&pool)
                 .await
                 .unwrap();
-        let new_enabled: i64 =
-            sqlx::query_scalar("SELECT enabled FROM agents WHERE id = 'agt_new'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(old_enabled, 0);
-        assert_eq!(new_enabled, 1);
+        assert_eq!(remaining_ids, vec!["agt_new".to_string()]);
 
-        // 直接插入第二个同分类 enabled = 1 记录必须被 SQLite 唯一部分索引拒绝
+        // 直接插入第二个同分类记录（即便 enabled = 0）必须被 SQLite 分类唯一索引拒绝
         let dup_err = sqlx::query(
             "INSERT INTO agents (id, name, category, system_prompt, enabled, is_builtin, created_at, updated_at)
-             VALUES ('agt_dup', '冲突需求Agent', 'prd', 'p3', 1, 0, '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z')",
+             VALUES ('agt_dup', '冲突需求Agent', 'prd', 'p3', 0, 0, '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z')",
         )
         .execute(&pool)
         .await

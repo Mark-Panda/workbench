@@ -674,6 +674,18 @@ async fn feishu_bots_disconnect(engine: State<'_, LocalEngine>, id: String) -> R
     Ok(())
 }
 
+#[tauri::command]
+async fn feishu_bots_send_test_notification(
+    engine: State<'_, LocalEngine>,
+    id: String,
+) -> Result<String, String> {
+    engine
+        .feishu_bots
+        .send_test_notification(&id)
+        .await
+        .map_err(map_err)
+}
+
 // ============================================================================
 // 需求拆分为测试用例 IPC
 // ============================================================================
@@ -1648,6 +1660,7 @@ pub fn run() {
             feishu_bots_bind_agent,
             feishu_bots_connect,
             feishu_bots_disconnect,
+            feishu_bots_send_test_notification,
             requirements_list,
             requirements_split,
             requirements_split_feishu_doc,

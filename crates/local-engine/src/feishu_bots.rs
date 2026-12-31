@@ -51,6 +51,11 @@ pub struct FeishuBotDto {
     pub api_base: String,
     pub bot_name: Option<String>,
     pub bot_open_id: Option<String>,
+    /// 主动通知默认接收对象（个人 open_id 或群 chat_id；首次收到该用户飞书消息时自动捕获，亦可手动配置）
+    #[serde(default)]
+    pub notify_receive_id: Option<String>,
+    #[serde(default = "default_notify_receive_id_type")]
+    pub notify_receive_id_type: String,
     pub enabled: bool,
     /// 当前唯一绑定的 Agent 信息（1-to-1 强约束）
     pub bound_agent_id: Option<String>,
@@ -72,8 +77,48 @@ pub struct UpsertFeishuBotRequest {
     pub app_secret: Option<String>,
     #[serde(default = "default_feishu_api_base")]
     pub api_base: String,
+    /// 可选：主动任务通知接收 ID（open_id 如 ou_xxx 或 chat_id 如 oc_xxx）
+    #[serde(default)]
+    pub notify_receive_id: Option<String>,
+    /// 可选：接收 ID 类型（open_id / chat_id / user_id / email），留空自动按前缀推断
+    #[serde(default)]
+    pub notify_receive_id_type: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+fn default_notify_receive_id_type() -> String {
+    "open_id".to_string()
+}
+
+fn normalize_notify_target(
+    raw_id: Option<&str>,
+    raw_type: Option<&str>,
+) -> (Option<String>, String) {
+    let cleaned_id = raw_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let normalized_type = match raw_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("chat_id") => "chat_id".to_string(),
+        Some("open_id") => "open_id".to_string(),
+        Some("user_id") => "user_id".to_string(),
+        Some("email") => "email".to_string(),
+        _ => {
+            if let Some(ref id) = cleaned_id {
+                if id.starts_with("oc_") {
+                    "chat_id".to_string()
+                } else if id.contains('@') {
+                    "email".to_string()
+                } else {
+                    "open_id".to_string()
+                }
+            } else {
+                "open_id".to_string()
+            }
+        }
+    };
+    (cleaned_id, normalized_type)
 }
 
 fn default_feishu_api_base() -> String {
@@ -130,6 +175,8 @@ struct BotJoinRow {
     api_base: String,
     bot_name: Option<String>,
     bot_open_id: Option<String>,
+    notify_receive_id: Option<String>,
+    notify_receive_id_type: String,
     enabled: i64,
     bound_agent_id: Option<String>,
     bound_agent_name: Option<String>,
@@ -178,7 +225,8 @@ impl FeishuBotService {
     pub async fn list_bots(&self) -> EngineResult<Vec<FeishuBotDto>> {
         let rows: Vec<BotJoinRow> = sqlx::query_as(
             "SELECT fb.id, fb.name, fb.description, fb.app_id, fb.app_secret_enc, fb.api_base,
-                    fb.bot_name, fb.bot_open_id, fb.enabled,
+                    fb.bot_name, fb.bot_open_id, fb.notify_receive_id, fb.notify_receive_id_type,
+                    fb.enabled,
                     a.id AS bound_agent_id, a.name AS bound_agent_name, a.category AS bound_agent_category,
                     fb.created_at, fb.updated_at
              FROM feishu_bots fb
@@ -205,6 +253,8 @@ impl FeishuBotService {
                     api_base: r.api_base,
                     bot_name: r.bot_name,
                     bot_open_id: r.bot_open_id,
+                    notify_receive_id: r.notify_receive_id,
+                    notify_receive_id_type: r.notify_receive_id_type,
                     enabled: r.enabled != 0,
                     bound_agent_id: r.bound_agent_id,
                     bound_agent_name: r.bound_agent_name,
@@ -240,11 +290,16 @@ impl FeishuBotService {
         let id = format!("fbot_{}", ulid::Ulid::generate());
         let now = Utc::now().to_rfc3339();
         let api_base = normalize_api_base(&req.api_base)?;
+        let (notify_receive_id, notify_receive_id_type) = normalize_notify_target(
+            req.notify_receive_id.as_deref(),
+            req.notify_receive_id_type.as_deref(),
+        );
 
         sqlx::query(
             "INSERT INTO feishu_bots
-             (id, name, description, app_id, app_secret_enc, api_base, bot_name, bot_open_id, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
+             (id, name, description, app_id, app_secret_enc, api_base, bot_name, bot_open_id,
+              notify_receive_id, notify_receive_id_type, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(req.name.trim())
@@ -252,6 +307,8 @@ impl FeishuBotService {
         .bind(req.app_id.trim())
         .bind(&secret_enc)
         .bind(&api_base)
+        .bind(&notify_receive_id)
+        .bind(&notify_receive_id_type)
         .bind(if req.enabled { 1 } else { 0 })
         .bind(&now)
         .bind(&now)
@@ -289,10 +346,15 @@ impl FeishuBotService {
         };
         let api_base = normalize_api_base(&req.api_base)?;
         let now = Utc::now().to_rfc3339();
+        let (notify_receive_id, notify_receive_id_type) = normalize_notify_target(
+            req.notify_receive_id.as_deref(),
+            req.notify_receive_id_type.as_deref(),
+        );
 
         sqlx::query(
             "UPDATE feishu_bots
-             SET name = ?, description = ?, app_id = ?, app_secret_enc = ?, api_base = ?, enabled = ?, updated_at = ?
+             SET name = ?, description = ?, app_id = ?, app_secret_enc = ?, api_base = ?,
+                 notify_receive_id = ?, notify_receive_id_type = ?, enabled = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(req.name.trim())
@@ -300,6 +362,8 @@ impl FeishuBotService {
         .bind(req.app_id.trim())
         .bind(&next_enc)
         .bind(&api_base)
+        .bind(&notify_receive_id)
+        .bind(&notify_receive_id_type)
         .bind(if req.enabled { 1 } else { 0 })
         .bind(&now)
         .bind(id)
@@ -767,6 +831,40 @@ impl FeishuBotService {
             return;
         }
 
+        // 若该机器人尚未设置默认主动通知接收对象，自动记住当前对话用户（优先个人 open_id，群聊可后续手动调整）
+        if let Some((auto_id, auto_type)) = sender_open_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|oid| (oid.to_string(), "open_id".to_string()))
+            .or_else(|| {
+                (!chat_id.trim().is_empty()).then(|| (chat_id.clone(), "chat_id".to_string()))
+            })
+        {
+            if let Ok(res) = sqlx::query(
+                "UPDATE feishu_bots
+                 SET notify_receive_id = ?, notify_receive_id_type = ?, updated_at = ?
+                 WHERE id = ? AND (notify_receive_id IS NULL OR TRIM(notify_receive_id) = '')",
+            )
+            .bind(&auto_id)
+            .bind(&auto_type)
+            .bind(Utc::now().to_rfc3339())
+            .bind(&creds.bot_id)
+            .execute(&self.pool)
+            .await
+            {
+                if res.rows_affected() > 0 {
+                    info!(
+                        bot_id = %creds.bot_id,
+                        receive_id_type = %auto_type,
+                        "captured default feishu notification target from incoming user message"
+                    );
+                    let _ = self.events.send(EngineEvent::DataChanged {
+                        domain: "feishu_bots".to_string(),
+                    });
+                }
+            }
+        }
+
         let reply_text = if let Some(dispatcher) = self.dispatcher.get() {
             dispatcher
                 .handle_feishu_message(FeishuIncomingMessage {
@@ -923,6 +1021,233 @@ impl FeishuBotService {
             ));
         }
         Ok(())
+    }
+
+    /// 主动通过飞书应用机器人向指定 `receive_id`（open_id / chat_id / user_id / email）推送文本消息。
+    pub async fn send_proactive_text_to_target(
+        &self,
+        creds: &ResolvedFeishuCredentials,
+        receive_id: &str,
+        receive_id_type: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let target = receive_id.trim();
+        if target.is_empty() {
+            return Err("未配置通知接收对象 ID（open_id 或 chat_id）".to_string());
+        }
+        let token = self.fetch_tenant_access_token(creds).await?;
+        let mut url = url::Url::parse(&format!(
+            "{}/open-apis/im/v1/messages",
+            creds.api_base.trim_end_matches('/')
+        ))
+        .map_err(|_| "飞书 API Base 无效".to_string())?;
+        let id_type = match receive_id_type.trim() {
+            "chat_id" | "open_id" | "user_id" | "email" => receive_id_type.trim(),
+            _ => {
+                if target.starts_with("oc_") {
+                    "chat_id"
+                } else {
+                    "open_id"
+                }
+            }
+        };
+        url.query_pairs_mut().append_pair("receive_id_type", id_type);
+
+        let clipped: String = text.chars().take(3800).collect();
+        let content = json!({ "text": clipped }).to_string();
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "receive_id": target,
+                "msg_type": "text",
+                "content": content,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("飞书主动通知网络请求失败: {e}"))?;
+        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 {
+            return Err(format!(
+                "飞书主动推送失败 (code {code}): {}",
+                body.get("msg").and_then(Value::as_str).unwrap_or("")
+            ));
+        }
+        Ok(())
+    }
+
+    /// 手动向机器人配置的默认通知目标发送一条测试消息，用于验证主动通知链路。
+    pub async fn send_test_notification(&self, bot_id: &str) -> EngineResult<String> {
+        let bot = self.get_bot(bot_id).await?;
+        let Some(target) = bot
+            .notify_receive_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(EngineError::BadRequest(
+                "该机器人尚未配置默认通知接收目标：请先在飞书里给机器人发一条消息（将自动捕获你的 open_id），或点击「编辑」手动填入 open_id / 群 chat_id".to_string(),
+            ));
+        };
+        let creds = self.resolve_credentials(bot_id).await?;
+        let agent_info = bot
+            .bound_agent_name
+            .as_deref()
+            .unwrap_or("尚未绑定 Agent");
+        let text = format!(
+            "[AI Workbench · 通知测试]\n机器人：{}\n绑定 Agent：{}\n状态：主动任务通知链路正常，后续对应 Agent 任务完成或失败时将自动推送结果到这里。",
+            bot.name, agent_info
+        );
+        self.send_proactive_text_to_target(&creds, target, &bot.notify_receive_id_type, &text)
+            .await
+            .map_err(EngineError::Unavailable)?;
+        Ok(format!(
+            "已向 {} ({}) 成功发送测试通知消息。",
+            target, bot.notify_receive_id_type
+        ))
+    }
+
+    /// 在 Agent 关联任务到达终态（完成/失败/中止）时，异步非阻塞地通过其绑定的飞书机器人推送通知。
+    /// 若 Agent 未绑定机器人、机器人已停用或尚未捕获通知接收对象，则静默跳过并记录日志，绝不阻塞主流程。
+    pub fn notify_agent_task_outcome(
+        &self,
+        agent_id: Option<&str>,
+        fallback_category: &str,
+        task_title: impl Into<String>,
+        succeeded: bool,
+        summary: impl Into<String>,
+    ) {
+        let svc = self.clone();
+        let agent_id_owned = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let category_owned = fallback_category.trim().to_string();
+        let title = task_title.into();
+        let summary_text = summary.into();
+
+        tokio::spawn(async move {
+            svc.dispatch_agent_task_notification(
+                agent_id_owned.as_deref(),
+                &category_owned,
+                &title,
+                succeeded,
+                &summary_text,
+            )
+            .await;
+        });
+    }
+
+    pub async fn dispatch_agent_task_notification(
+        &self,
+        agent_id: Option<&str>,
+        fallback_category: &str,
+        task_title: &str,
+        succeeded: bool,
+        summary: &str,
+    ) -> bool {
+        // 1. 解析任务所属 Agent 及其唯一绑定的飞书机器人
+        let agent_row: Option<(String, String, Option<String>)> = if let Some(aid) = agent_id {
+            sqlx::query_as("SELECT id, name, feishu_bot_id FROM agents WHERE id = ?")
+                .bind(aid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            sqlx::query_as(
+                "SELECT id, name, feishu_bot_id
+                 FROM agents
+                 WHERE category = ? AND enabled = 1 AND feishu_bot_id IS NOT NULL
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+            )
+            .bind(fallback_category)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+        };
+
+        let Some((resolved_agent_id, agent_name, Some(bot_id))) = agent_row else {
+            debug!(
+                agent_id = ?agent_id,
+                fallback_category,
+                "skip feishu task notification: agent has no bound feishu bot"
+            );
+            return false;
+        };
+
+        // 2. 读取机器人配置与默认通知接收对象
+        let bot_row: Option<(String, i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT name, enabled, notify_receive_id, notify_receive_id_type
+             FROM feishu_bots WHERE id = ?",
+        )
+        .bind(&bot_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let Some((bot_name, enabled, notify_receive_id, notify_receive_id_type)) = bot_row else {
+            return false;
+        };
+        if enabled == 0 {
+            debug!(bot_id = %bot_id, "skip feishu task notification: bound bot is disabled");
+            return false;
+        }
+        let Some(target_id) = notify_receive_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            warn!(
+                bot_id = %bot_id,
+                bot_name = %bot_name,
+                agent_id = %resolved_agent_id,
+                "bound feishu bot has no notify_receive_id yet; send one message to the bot in Feishu or configure receive_id in Bot settings"
+            );
+            return false;
+        };
+
+        let creds = match self.resolve_credentials(&bot_id).await {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(bot_id = %bot_id, error = %err, "failed to resolve credentials for feishu notification");
+                return false;
+            }
+        };
+
+        let status_badge = if succeeded { "任务已完成" } else { "任务执行失败" };
+        let clean_summary: String = summary.trim().chars().take(1200).collect();
+        let message = format!(
+            "[AI Workbench · {status_badge}]\n任务：{task_title}\nAgent：{agent_name}\n结果：{status_badge}\n详情：{clean_summary}"
+        );
+
+        match self
+            .send_proactive_text_to_target(&creds, target_id, &notify_receive_id_type, &message)
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    bot_id = %bot_id,
+                    agent_id = %resolved_agent_id,
+                    succeeded,
+                    "sent proactive feishu task outcome notification"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    bot_id = %bot_id,
+                    agent_id = %resolved_agent_id,
+                    error = %err,
+                    "failed to send proactive feishu task outcome notification"
+                );
+                false
+            }
+        }
     }
 
     /// 使用指定或任一已配置飞书机器人凭据读取飞书 Docx / Wiki / 思维笔记（Mindnote）正文，供需求拆分与测试账号导入使用；

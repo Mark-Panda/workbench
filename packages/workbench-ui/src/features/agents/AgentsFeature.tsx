@@ -1,19 +1,14 @@
 import { useMemo, useState, type FormEvent } from "react";
 import {
-  Plus,
   RefreshCw,
-  Copy,
-  Trash2,
   Sliders,
   ArrowLeft,
   Search,
   Bot,
   MessageSquare,
   Power,
-  AlertTriangle,
 } from "lucide-react";
 import { CategoryAvatar } from "../../components/CategoryAvatar";
-import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useToast } from "../../components/ToastContext";
 import {
   agentCategoryLabels,
@@ -41,13 +36,14 @@ interface AgentsFeatureProps {
   onOpenAgentChat: (agentId: string) => void;
 }
 
-function emptyAgentForm(): UpsertAgentPayload {
+const CATEGORY_ORDER = ["prd", "data_prep", "test", "device", "dev", "ops", "general"];
+
+function emptyEditForm(): UpsertAgentPayload {
   return {
     name: "",
     category: "general",
     description: "",
-    system_prompt:
-      "你是本地桌面工作台智能体。请严格基于真实工具返回结果给出清晰、可执行的中文结论。",
+    system_prompt: "",
     model_id: null,
     temperature: 0.2,
     max_steps: 16,
@@ -73,11 +69,10 @@ export function AgentsFeature({
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [catFilter, setCatFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
-  const [confirmDeleteAgent, setConfirmDeleteAgent] = useState<AgentItem | null>(null);
 
   const [studioOpen, setStudioOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState<UpsertAgentPayload>(emptyAgentForm);
+  const [form, setForm] = useState<UpsertAgentPayload>(emptyEditForm);
 
   const activeByCategory = useMemo(() => {
     const map = new Map<string, AgentItem>();
@@ -89,31 +84,24 @@ export function AgentsFeature({
     return map;
   }, [agents]);
 
-  const conflictingActiveInCategory = useMemo(() => {
-    const active = activeByCategory.get(form.category);
-    if (!active || active.id === editingId) return null;
-    return active;
-  }, [activeByCategory, form.category, editingId]);
-
   const filteredAgents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return agents.filter((a) => {
-      if (catFilter !== "all" && a.category !== catFilter) return false;
-      if (!q) return true;
-      return (
-        a.name.toLowerCase().includes(q) ||
-        a.description.toLowerCase().includes(q) ||
-        (a.feishu_bot_name ?? "").toLowerCase().includes(q)
-      );
-    });
+    return [...agents]
+      .sort((a, b) => {
+        const ia = CATEGORY_ORDER.indexOf(a.category);
+        const ib = CATEGORY_ORDER.indexOf(b.category);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      })
+      .filter((a) => {
+        if (catFilter !== "all" && a.category !== catFilter) return false;
+        if (!q) return true;
+        return (
+          a.name.toLowerCase().includes(q) ||
+          a.description.toLowerCase().includes(q) ||
+          (a.feishu_bot_name ?? "").toLowerCase().includes(q)
+        );
+      });
   }, [agents, catFilter, searchQuery]);
-
-  function openNew() {
-    setEditingId(null);
-    setForm(emptyAgentForm());
-    setFeedback(null);
-    setStudioOpen(true);
-  }
 
   function openEdit(ag: AgentItem) {
     setEditingId(ag.id);
@@ -140,6 +128,7 @@ export function AgentsFeature({
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
+    if (!editingId) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -150,18 +139,11 @@ export function AgentsFeature({
         model_id: form.model_id || null,
         feishu_bot_id: form.feishu_bot_id || null,
       };
-      const replacedAgent = payload.enabled ? conflictingActiveInCategory : null;
-      const saved = editingId
-        ? await adapter.agents.update(editingId, payload)
-        : await adapter.agents.create(payload);
-      setEditingId(saved.id);
-      const replacedNote = replacedAgent
-        ? `，已自动停用同类型原生效的「${replacedAgent.name}」`
-        : "";
+      const saved = await adapter.agents.update(editingId, payload);
       const botNote = saved.feishu_bot_name
-        ? `，并绑定飞书机器人「${saved.feishu_bot_name}」`
+        ? `，已绑定飞书机器人「${saved.feishu_bot_name}」`
         : "";
-      const msg = `已保存 Agent「${saved.name}」${botNote}${replacedNote}。`;
+      const msg = `已保存 Agent「${saved.name}」${botNote}。`;
       setFeedback({ kind: "ok", text: msg });
       pushToast("success", msg);
       await onRefreshGlobal();
@@ -179,17 +161,12 @@ export function AgentsFeature({
     setBusy(true);
     setFeedback(null);
     const nextEnabled = !ag.enabled;
-    const prevActive = nextEnabled
-      ? agents.find((a) => a.enabled && a.category === ag.category && a.id !== ag.id) ?? null
-      : null;
     try {
       await adapter.agents.setEnabled(ag.id, nextEnabled);
       const catLabel = agentCategoryLabels[ag.category] ?? ag.category;
       const msg = nextEnabled
-        ? prevActive
-          ? `已将「${ag.name}」设为「${catLabel}」唯一生效 Agent，并自动停用「${prevActive.name}」。`
-          : `已启用「${ag.name}」（当前为「${catLabel}」唯一生效 Agent）。`
-        : `已停用 Agent「${ag.name}」。`;
+        ? `已启用「${ag.name}」（${catLabel}）。`
+        : `已停用「${ag.name}」（${catLabel}）。`;
       setFeedback({ kind: "ok", text: msg });
       pushToast("success", msg);
       await onRefreshGlobal();
@@ -202,44 +179,7 @@ export function AgentsFeature({
     }
   }
 
-  async function handleClone(ag: AgentItem) {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const cloned = await adapter.agents.clone(ag.id);
-      const msg = `已克隆生成「${cloned.name}」（默认已停用且未继承飞书绑定，可修改后点击“设为生效”）。`;
-      setFeedback({ kind: "ok", text: msg });
-      pushToast("success", msg);
-      await onRefreshGlobal();
-    } catch (err) {
-      const msg = formatError(err, "克隆 Agent 失败");
-      setFeedback({ kind: "err", text: msg });
-      pushToast("error", msg);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDelete(ag: AgentItem) {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      await adapter.agents.delete(ag.id);
-      const msg = `已删除 Agent「${ag.name}」。`;
-      setFeedback({ kind: "ok", text: msg });
-      pushToast("success", msg);
-      setConfirmDeleteAgent(null);
-      await onRefreshGlobal();
-    } catch (err) {
-      const msg = formatError(err, "删除 Agent 失败");
-      setFeedback({ kind: "err", text: msg });
-      pushToast("error", msg);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (studioOpen) {
+  if (studioOpen && editingId) {
     return (
       <div className="space-y-5 max-w-4xl">
         <div className="flex items-center justify-between">
@@ -251,9 +191,7 @@ export function AgentsFeature({
             <ArrowLeft className="w-4 h-4" />
             返回 Agent 列表
           </button>
-          <h2 className="text-lg font-semibold text-slate-900">
-            {editingId ? "编辑 Agent 配置" : "新建功能 Agent"}
-          </h2>
+          <h2 className="text-lg font-semibold text-slate-900">编辑 Agent 配置</h2>
         </div>
 
         {feedback && (
@@ -284,20 +222,14 @@ export function AgentsFeature({
               />
             </label>
 
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">功能角色分类 *</span>
-              <select
-                value={form.category}
-                onChange={(e) => setForm({ ...form, category: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm bg-white"
-              >
-                {Object.entries(agentCategoryLabels).map(([val, label]) => (
-                  <option key={val} value={val}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="block space-y-1">
+              <span className="text-xs font-medium text-slate-700">
+                功能角色分类（内置固定，每种类型唯一）
+              </span>
+              <div className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">
+                {agentCategoryLabels[form.category] ?? form.category}
+              </div>
+            </div>
 
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700">绑定大模型</span>
@@ -457,21 +389,9 @@ export function AgentsFeature({
                 checked={form.enabled}
                 onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
               />
-              设为该类型生效 Agent
+              启用该 Agent
             </label>
           </div>
-
-          {form.enabled && conflictingActiveInCategory && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <span>
-                每种类型的 Agent 只能有 1 个处于生效状态。「
-                {agentCategoryLabels[form.category] ?? form.category}」类型当前生效的是「
-                <strong>{conflictingActiveInCategory.name}</strong>
-                」，保存启用后将自动停用它；如需保留原生效项，请取消勾选“设为该类型生效 Agent”。
-              </span>
-            </div>
-          )}
 
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
             <button
@@ -500,7 +420,7 @@ export function AgentsFeature({
         <div>
           <h2 className="text-xl font-semibold text-slate-900">Agent 管理</h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            每种功能类型同一时刻仅允许 1 个 Agent 生效，切换启用同类型 Agent 时将自动停用原生效项。
+            系统已按功能类型内置全部 7 类 Agent（每种类型唯一），支持自定义提示词、模型、SKILL、MCP、飞书机器人绑定与启停，不支持新增、复制或删除。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -511,14 +431,6 @@ export function AgentsFeature({
           >
             <RefreshCw className="w-4 h-4" />
             刷新
-          </button>
-          <button
-            type="button"
-            onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
-          >
-            <Plus className="w-4 h-4" />
-            新建 Agent
           </button>
         </div>
       </div>
@@ -683,40 +595,13 @@ export function AgentsFeature({
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
                 >
                   <Sliders className="w-3.5 h-3.5" />
-                  配置
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleClone(ag)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  克隆
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setConfirmDeleteAgent(ag)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs text-rose-600 hover:bg-rose-50"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  删除
+                  编辑配置
                 </button>
               </div>
             </div>
           </div>
         ))}
       </div>
-
-      <ConfirmDialog
-        open={confirmDeleteAgent !== null}
-        title={`删除 Agent「${confirmDeleteAgent?.name ?? ""}」？`}
-        description="删除后将同时清理该 Agent 的本地聊天记录，已绑定的飞书机器人会自动释放为空闲状态。"
-        busy={busy}
-        onCancel={() => setConfirmDeleteAgent(null)}
-        onConfirm={() => confirmDeleteAgent && void handleDelete(confirmDeleteAgent)}
-      />
     </div>
   );
 }

@@ -37,6 +37,7 @@ use crate::agent_runtime::{
 };
 use crate::decision::DecisionService;
 use crate::error::{EngineError, EngineResult};
+use crate::feishu_bots::FeishuBotService;
 use crate::mcp::McpService;
 use crate::models::ModelService;
 use crate::requirements::{RequirementService, TestCaseDto};
@@ -442,6 +443,7 @@ pub struct TestRunService {
     mcps: McpService,
     credentials: TestCredentialService,
     test_data: TestDataService,
+    feishu_bots: FeishuBotService,
     events: broadcast::Sender<EngineEvent>,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     active_batch_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -460,6 +462,7 @@ impl TestRunService {
         mcps: McpService,
         credentials: TestCredentialService,
         test_data: TestDataService,
+        feishu_bots: FeishuBotService,
         events: broadcast::Sender<EngineEvent>,
     ) -> Self {
         let _ = sync_builtin_playwright_script(&storage);
@@ -475,6 +478,7 @@ impl TestRunService {
             mcps,
             credentials,
             test_data,
+            feishu_bots,
             events,
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             active_batch_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -993,7 +997,17 @@ impl TestRunService {
         .await?;
         self.emit_changed();
 
-        self.get_run_detail(&run_id).await
+        let detail = self.get_run_detail(&run_id).await?;
+        if batch_id.is_none() {
+            self.feishu_bots.notify_agent_task_outcome(
+                req.agent_id.as_deref(),
+                "test",
+                format!("Web 自动化测试「{}」", detail.run.name),
+                final_status == "passed",
+                verdict,
+            );
+        }
+        Ok(detail)
     }
 
     /// 异步非阻塞启动多平台 / 多设备批量自动化测试队列：
@@ -1625,6 +1639,24 @@ impl TestRunService {
         .execute(&self.pool)
         .await;
         self.emit_changed();
+
+        let batch_name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("多端批量自动化测试");
+        let summary = format!(
+            "批次状态：{final_status}；完成 {} 项，通过 {} 项，失败 {} 项，跳过 {} 项。{}",
+            snap.0, snap.1, snap.2, snap.3, final_label
+        );
+        self.feishu_bots.notify_agent_task_outcome(
+            req.agent_id.as_deref(),
+            "test",
+            format!("批量自动化测试「{batch_name}」"),
+            final_status == "passed",
+            summary,
+        );
     }
 
     /// 多平台 / 多设备批量编排执行（支持同时多选 Web + HarmonyOS + Android + Desktop 平台与设备、
@@ -2118,20 +2150,46 @@ impl TestRunService {
                 .execute(&self.pool)
                 .await?;
                 self.emit_changed();
-                self.get_run_detail(&run_id).await
+                let detail = self.get_run_detail(&run_id).await?;
+                if batch_id.is_none() {
+                    self.feishu_bots.notify_agent_task_outcome(
+                        req.agent_id.as_deref(),
+                        "test",
+                        format!("真机自动化测试「{}」", detail.run.name),
+                        status == "passed",
+                        verdict,
+                    );
+                }
+                Ok(detail)
             }
             Err(err) => {
+                let err_text = err.to_string();
                 let _ = sqlx::query(
                     "UPDATE test_runs
                      SET status = 'failed', verdict = ?, failed_cases = 1, finished_at = ?
                      WHERE id = ?",
                 )
-                .bind(err.to_string())
+                .bind(&err_text)
                 .bind(Utc::now().to_rfc3339())
                 .bind(&run_id)
                 .execute(&self.pool)
                 .await;
                 self.emit_changed();
+                if batch_id.is_none() {
+                    let run_title = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("真机自动化测试");
+                    self.feishu_bots.notify_agent_task_outcome(
+                        req.agent_id.as_deref(),
+                        "test",
+                        format!("真机自动化测试「{run_title}」"),
+                        false,
+                        format!("执行异常：{err_text}"),
+                    );
+                }
                 Err(err)
             }
         }

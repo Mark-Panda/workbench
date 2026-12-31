@@ -16,6 +16,8 @@ import {
   HelpCircle,
   ChevronDown,
   ChevronRight,
+  Bell,
+  Send,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useToast } from "../../components/ToastContext";
@@ -48,6 +50,8 @@ function emptyBotForm(): UpsertFeishuBotPayload {
     app_id: "",
     app_secret: "",
     api_base: "https://open.feishu.cn",
+    notify_receive_id: "",
+    notify_receive_id_type: "open_id",
     enabled: true,
   };
 }
@@ -100,6 +104,8 @@ export function FeishuBotsFeature({
       app_id: bot.app_id,
       app_secret: "",
       api_base: bot.api_base,
+      notify_receive_id: bot.notify_receive_id ?? "",
+      notify_receive_id_type: bot.notify_receive_id_type ?? "open_id",
       enabled: bot.enabled,
     });
     setEditorOpen(true);
@@ -118,6 +124,8 @@ export function FeishuBotsFeature({
         app_id: form.app_id.trim(),
         api_base: form.api_base.trim() || "https://open.feishu.cn",
         app_secret: form.app_secret?.trim() ? form.app_secret.trim() : undefined,
+        notify_receive_id: form.notify_receive_id?.trim() ? form.notify_receive_id.trim() : null,
+        notify_receive_id_type: form.notify_receive_id_type || "open_id",
       };
       if (editingId) {
         await adapter.feishuBots.update(editingId, payload);
@@ -211,6 +219,22 @@ export function FeishuBotsFeature({
       await onRefreshGlobal();
     } catch (err) {
       setFeedback({ kind: "err", text: formatError(err, "切换长连接状态失败") });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSendTestNotification(bot: FeishuBotItem) {
+    setBusyId(bot.id);
+    setFeedback(null);
+    try {
+      const msg = await adapter.feishuBots.sendTestNotification(bot.id);
+      setFeedback({ kind: "ok", text: msg });
+      pushToast("success", msg);
+    } catch (err) {
+      const msg = formatError(err, "发送测试通知失败");
+      setFeedback({ kind: "err", text: msg });
+      pushToast("error", msg);
     } finally {
       setBusyId(null);
     }
@@ -369,6 +393,45 @@ export function FeishuBotsFeature({
                 placeholder="https://open.feishu.cn"
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono"
               />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-700">
+                任务结果通知接收 ID（可选，给机器人发一条消息可自动捕获）
+              </span>
+              <input
+                value={form.notify_receive_id ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const trimmed = val.trim();
+                  const inferredType = trimmed.startsWith("oc_")
+                    ? "chat_id"
+                    : trimmed.includes("@")
+                      ? "email"
+                      : trimmed.startsWith("ou_")
+                        ? "open_id"
+                        : form.notify_receive_id_type || "open_id";
+                  setForm({
+                    ...form,
+                    notify_receive_id: val,
+                    notify_receive_id_type: inferredType,
+                  });
+                }}
+                placeholder="个人 ou_xxx / 群聊 oc_xxx / 邮箱"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-700">通知接收 ID 类型</span>
+              <select
+                value={form.notify_receive_id_type ?? "open_id"}
+                onChange={(e) => setForm({ ...form, notify_receive_id_type: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+              >
+                <option value="open_id">个人 open_id（ou_...）</option>
+                <option value="chat_id">群聊 / 会话 chat_id（oc_...）</option>
+                <option value="user_id">用户 user_id</option>
+                <option value="email">飞书绑定邮箱 email</option>
+              </select>
             </label>
           </div>
 
@@ -577,6 +640,35 @@ export function FeishuBotsFeature({
                       </button>
                     </div>
                   )}
+                </div>
+
+                {/* 主动任务结果通知配置状态 */}
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <Bell className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span className="text-slate-600 shrink-0">任务通知目标：</span>
+                    {bot.notify_receive_id ? (
+                      <span className="font-mono text-slate-800 truncate">
+                        {bot.notify_receive_id}{" "}
+                        <span className="text-slate-400">
+                          ({bot.notify_receive_id_type || "open_id"})
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="text-amber-700">
+                        未设置（在飞书给机器人发条消息即可自动捕获，或点右上角编辑手填）
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleSendTestNotification(bot)}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 shrink-0"
+                  >
+                    <Send className="w-3 h-3 text-blue-600" />
+                    发测试通知
+                  </button>
                 </div>
 
                 {/* 长连接实时状态与操作 */}
