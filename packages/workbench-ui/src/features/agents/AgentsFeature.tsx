@@ -181,7 +181,7 @@ export function AgentsFeature({
 
   if (studioOpen && editingId) {
     return (
-      <div className="space-y-5 max-w-4xl">
+      <div className="space-y-5 max-w-4xl mx-auto">
         <div className="flex items-center justify-between">
           <button
             type="button"
@@ -415,35 +415,33 @@ export function AgentsFeature({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-6xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">Agent 管理</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            系统已按功能类型内置全部 7 类 Agent（每种类型唯一），支持自定义提示词、模型、SKILL、MCP、飞书机器人绑定与启停，不支持新增、复制或删除。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-slate-500">
+          系统已按功能类型内置全部 7 类 Agent（每种类型唯一），支持自定义提示词、模型、SKILL、MCP、飞书机器人绑定与启停。
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void onRefreshGlobal()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </button>
         </div>
       </div>
 
-      {feedback && (
-        <div
-          className={`rounded-lg border px-4 py-3 text-sm ${
-            feedback.kind === "ok"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-rose-200 bg-rose-50 text-rose-700"
-          }`}
-        >
-          {feedback.text}
+      {feedback?.kind === "err" && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 flex items-center justify-between gap-2">
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-xs opacity-70 hover:opacity-100 shrink-0"
+          >
+            关闭
+          </button>
         </div>
       )}
 

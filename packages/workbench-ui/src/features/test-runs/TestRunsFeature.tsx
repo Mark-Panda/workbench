@@ -927,47 +927,43 @@ export function TestRunsFeature({
   }
 
   return (
-    <div className="space-y-5">
-      {/* 顶部标题与双视图切换 */}
+    <div className="space-y-4">
+      {/* 紧凑双视图切换与工具条 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">测试用例自动化测试与报告中心</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            基于 <code className="font-mono text-xs">adk-rust 3.1</code> 驱动，支持{" "}
-            <strong>Skydive 混合实时流</strong> 与 <strong>屏幕截图 + 原生控件树</strong> 双感知模式、多平台多设备并发/串行编排、三级报告钻取、三路失败会诊与 WASM 断言沙箱。
-          </p>
+        <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setTopView("hierarchy")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
+              topView === "hierarchy"
+                ? "bg-blue-600 text-white"
+                : "text-slate-600 hover:bg-slate-50"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            需求 → 用例 → 报告
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopView("console")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
+              topView === "console"
+                ? "bg-blue-600 text-white"
+                : "text-slate-600 hover:bg-slate-50"
+            }`}
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            多平台执行控制台
+          </button>
         </div>
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setTopView("hierarchy")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
-                topView === "hierarchy"
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5" />
-              需求 → 用例 → 报告
-            </button>
-            <button
-              type="button"
-              onClick={() => setTopView("console")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
-                topView === "console"
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              <FlaskConical className="w-3.5 h-3.5" />
-              多平台执行控制台
-            </button>
-          </div>
+          <span className="hidden lg:inline text-[11px] text-slate-400">
+            Skydive 混合实时流 · 屏幕截图 + 控件树 · 三路失败会诊 · WASM 断言
+          </span>
           <button
             type="button"
             onClick={() => void loadRunsAndDevices()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             刷新

@@ -202,6 +202,7 @@ export interface PlatformAdapter {
     queueImportJob(payload: QueueImportJobPayload): Promise<RequirementImportJob>;
     listImportJobs(): Promise<RequirementImportJob[]>;
     deleteImportJob(jobId: string): Promise<void>;
+    clearFailedImportJobs(): Promise<number>;
     retryImportJob(jobId: string, payload: QueueImportJobPayload): Promise<RequirementImportJob>;
     approveBaseline(payload: ApproveBaselinePayload): Promise<ApproveBaselineResult>;
     listBaselines(requirementId?: string | null): Promise<RequirementBaselineItem[]>;
@@ -290,5 +291,6 @@ export interface PlatformAdapter {
 
   system: {
     openExternalUrl(url: string): Promise<void>;
+    openLocalPath(path?: string): Promise<void>;
   };
 }

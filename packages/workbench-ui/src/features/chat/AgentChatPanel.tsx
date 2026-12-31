@@ -386,16 +386,23 @@ export function AgentChatPanel({
                         {ag.description || "自定义智能体"}
                       </p>
                       {bot && (
-                        <div className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded-full px-2 py-0.2 max-w-full">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              bot.connection.state === "connected"
-                                ? "bg-emerald-500"
-                                : "bg-slate-400"
-                            }`}
-                          />
-                          <Bot className="w-3 h-3 shrink-0" />
-                          <span className="truncate">{bot.name}</span>
+                        <div className="mt-1.5 flex items-center gap-1 flex-wrap">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded-full px-2 py-0.2 max-w-full">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                bot.connection.state === "connected"
+                                  ? "bg-emerald-500"
+                                  : "bg-slate-400"
+                              }`}
+                            />
+                            <Bot className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{bot.name}</span>
+                          </span>
+                          {bot.notify_receive_id && (
+                            <span className="rounded-full bg-blue-50 border border-blue-200/80 text-blue-700 px-1.5 py-0.2 text-[9px] font-medium">
+                              通知就绪
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>
@@ -640,6 +647,40 @@ export function AgentChatPanel({
                     ) : (
                       <MarkdownContent content={msg.content} />
                     )}
+
+                    {!isUser &&
+                      onNavigate &&
+                      (msg.content.includes("HTTP 401") ||
+                        msg.content.includes("Invalid token") ||
+                        msg.content.includes("调用模型「") ||
+                        msg.content.includes("模型配置")) && (
+                        <div className="mt-3 pt-2.5 border-t border-rose-100 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onNavigate("models")}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 transition"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            前往「模型配置」检查 API 密钥
+                          </button>
+                        </div>
+                      )}
+
+                    {!isUser &&
+                      onNavigate &&
+                      (msg.content.includes("飞书机器人") || msg.content.includes("99991672")) &&
+                      !msg.content.includes("调用模型「") && (
+                        <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onNavigate("feishu-bots")}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 transition"
+                          >
+                            <Bot className="w-3 h-3" />
+                            前往「飞书机器人管理」
+                          </button>
+                        </div>
+                      )}
 
                     {!isUser && msg.tool_calls.length > 0 && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-2">

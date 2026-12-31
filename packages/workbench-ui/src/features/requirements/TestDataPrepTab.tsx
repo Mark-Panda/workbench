@@ -25,7 +25,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { CardSkeletonList } from "../../components/Skeleton";
+import { SlideOverDrawer } from "../../components/SlideOverDrawer";
 import { useToast } from "../../components/ToastContext";
+import { useBackgroundTasks } from "../../shell/BackgroundTasksContext";
 import { badgeClass, formatDateTime, formatError, platformLabels } from "../../lib/labels";
 import type {
   AgentItem,
@@ -85,31 +88,6 @@ const PLAN_STAGE_META: Record<
   failed: { label: "规划失败", tone: "rose" },
 };
 
-interface PlanProgressLogEntry {
-  time: string;
-  stage: string;
-  percent: number;
-  message: string;
-  detail?: string | null;
-}
-
-interface PlanProgressState {
-  active: boolean;
-  stage: string;
-  percent: number;
-  message: string;
-  startedAt: number;
-  logs: PlanProgressLogEntry[];
-}
-
-function formatTimeShort(ts: number): string {
-  const d = new Date(ts);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  return `${hh}:${mm}:${ss}`;
-}
-
 function emptyItemForm(nextOrder: number): UpsertTestDataItemPayload {
   return {
     id: null,
@@ -139,6 +117,13 @@ export function TestDataPrepTab({
 }: TestDataPrepTabProps) {
   const adapter = usePlatformAdapter();
   const { pushToast } = useToast();
+  const {
+    planProgressByReq,
+    startPlanProgress,
+    finishPlanProgress,
+    clearPlanProgress,
+  } = useBackgroundTasks();
+  const planProgress = planProgressByReq[requirement.id] ?? null;
 
   const dataPrepAgents = useMemo(
     () =>
@@ -171,7 +156,7 @@ export function TestDataPrepTab({
   const [importBotId, setImportBotId] = useState("");
   const [lastImportResult, setLastImportResult] = useState<ImportFeishuAccountsResult | null>(null);
 
-  // AI 生成造数计划表单与实时规划进度
+  // AI 生成造数计划表单与实时规划进度（进度由全局 BackgroundTasksContext 跨页保活）
   const [genOpen, setGenOpen] = useState(false);
   const [genPlanName, setGenPlanName] = useState("");
   const [genEnv, setGenEnv] = useState("test");
@@ -179,7 +164,6 @@ export function TestDataPrepTab({
   const [genPassword, setGenPassword] = useState("");
   const [genAgentId, setGenAgentId] = useState(activeDataPrepAgent?.id ?? "");
   const [genExtraInstructions, setGenExtraInstructions] = useState("");
-  const [planProgress, setPlanProgress] = useState<PlanProgressState | null>(null);
   const [planClockMs, setPlanClockMs] = useState(() => Date.now());
 
   // 执行选项（支持跨端 UI 自动化造数：Web Playwright 备授课入口 + 移动端真机 Skydive+Jev）
@@ -267,7 +251,6 @@ export function TestDataPrepTab({
     setSelectedPlanId(null);
     setDetail(null);
     setLastPublishResult(null);
-    setPlanProgress(null);
     void loadPlansAndDetail(null);
     void refreshMobileDevices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -285,36 +268,6 @@ export function TestDataPrepTab({
       .subscribe((evt) => {
         if (evt.type === "data_changed" && evt.domain === "test_data") {
           void loadPlansAndDetail();
-        } else if (
-          evt.type === "test_data_plan_progress" &&
-          evt.requirement_id === requirement.id
-        ) {
-          const now = Date.now();
-          setPlanClockMs(now);
-          setPlanProgress((prev) => {
-            const startedAt = prev?.startedAt ?? now;
-            const entry: PlanProgressLogEntry = {
-              time: formatTimeShort(now),
-              stage: evt.stage,
-              percent: evt.percent,
-              message: evt.message,
-              detail: evt.detail ?? null,
-            };
-            const prevLogs = prev?.logs ?? [];
-            const last = prevLogs[prevLogs.length - 1];
-            const logs =
-              last && last.message === entry.message && last.percent === entry.percent
-                ? prevLogs
-                : [...prevLogs.slice(-24), entry];
-            return {
-              active: evt.stage !== "done" && evt.stage !== "failed",
-              stage: evt.stage,
-              percent: evt.percent,
-              message: evt.message,
-              startedAt,
-              logs,
-            };
-          });
         }
       })
       .then((fn) => {
@@ -323,7 +276,7 @@ export function TestDataPrepTab({
     return () => {
       dispose?.();
     };
-  }, [adapter, loadPlansAndDetail, requirement.id]);
+  }, [adapter, loadPlansAndDetail]);
 
   async function handleSelectPlan(planId: string) {
     setSelectedPlanId(planId);
@@ -369,23 +322,9 @@ export function TestDataPrepTab({
     e.preventDefault();
     setBusyAction("generate");
     setFeedback(null);
-    const startedAt = Date.now();
-    setPlanClockMs(startedAt);
-    setPlanProgress({
-      active: true,
-      stage: "loading_context",
-      percent: 3,
-      message: "正在初始化 AI 造数规划任务...",
-      startedAt,
-      logs: [
-        {
-          time: formatTimeShort(startedAt),
-          stage: "loading_context",
-          percent: 3,
-          message: "正在初始化 AI 造数规划任务...",
-        },
-      ],
-    });
+    setGenOpen(false);
+    setPlanClockMs(Date.now());
+    startPlanProgress(requirement.id, "正在初始化 AI 造数规划任务...");
     try {
       const created = await adapter.testData.generatePlan({
         requirement_id: requirement.id,
@@ -397,17 +336,10 @@ export function TestDataPrepTab({
         extra_instructions: genExtraInstructions.trim() || null,
       });
       setGenPassword("");
-      setGenOpen(false);
-      setPlanProgress((prev) =>
-        prev
-          ? {
-              ...prev,
-              active: false,
-              stage: "done",
-              percent: 100,
-              message: `规划完成：已生成 ${created.items.length} 项有序造数任务与 ${created.plan.account_bindings.length} 个账号槽位`,
-            }
-          : null,
+      finishPlanProgress(
+        requirement.id,
+        true,
+        `规划完成：已生成 ${created.items.length} 项有序造数任务与 ${created.plan.account_bindings.length} 个账号槽位`,
       );
       setDetail(created);
       setSelectedPlanId(created.plan.id);
@@ -418,25 +350,7 @@ export function TestDataPrepTab({
       pushToast("success", msg);
     } catch (err) {
       const msg = formatError(err, "AI 生成测试数据准备计划失败");
-      setPlanProgress((prev) =>
-        prev
-          ? {
-              ...prev,
-              active: false,
-              stage: "failed",
-              message: msg,
-              logs: [
-                ...prev.logs.slice(-24),
-                {
-                  time: formatTimeShort(Date.now()),
-                  stage: "failed",
-                  percent: prev.percent,
-                  message: msg,
-                },
-              ],
-            }
-          : null,
-      );
+      finishPlanProgress(requirement.id, false, msg);
       setFeedback({ kind: "err", text: msg });
       pushToast("error", msg);
     } finally {
@@ -842,42 +756,63 @@ export function TestDataPrepTab({
         </div>
       )}
 
-      {/* 折叠面板 A：从飞书文档批量加密导入测试账号 */}
-      {importOpen && (
-        <form
-          onSubmit={(e) => void handleImportFeishuAccounts(e)}
-          className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-semibold text-amber-950 flex items-center gap-1.5">
-              <KeyRound className="w-4 h-4 text-amber-600" />
-              从飞书账号文档批量解析并 AES-256-GCM 加密入库（自动区分「测试环境 / 线上环境」章节）
-            </div>
+      {/* 抽屉 A：从飞书文档批量加密导入测试账号 */}
+      <SlideOverDrawer
+        open={importOpen}
+        title={
+          <>
+            <KeyRound className="w-4 h-4 text-amber-600" />
+            导入飞书测试账号文档
+          </>
+        }
+        subtitle="自动区分「测试环境 / 线上环境」章节，采用 AES-256-GCM 加密入库，绝不明文落盘。"
+        widthClass="max-w-xl"
+        onClose={() => setImportOpen(false)}
+        footer={
+          <>
             <button
               type="button"
               onClick={() => setImportOpen(false)}
-              className="text-xs text-slate-500 hover:text-slate-800"
+              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              收起
+              取消
             </button>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-            <label className="block space-y-1 md:col-span-2">
-              <span className="font-medium text-slate-700">飞书账号文档链接或 Token *</span>
-              <input
-                required
-                value={importDocUrl}
-                onChange={(e) => setImportDocUrl(e.target.value)}
-                placeholder="https://xxx.feishu.cn/docx/SPhwddWliomsNoxYWA5clZIMnwg"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
-              />
-            </label>
+            <button
+              type="submit"
+              form="feishu-accounts-import-form"
+              disabled={busyAction !== null}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              {busyAction === "import_accounts" && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              )}
+              解析并加密导入账号
+            </button>
+          </>
+        }
+      >
+        <form
+          id="feishu-accounts-import-form"
+          onSubmit={(e) => void handleImportFeishuAccounts(e)}
+          className="space-y-4 text-xs"
+        >
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">飞书账号文档链接或 Token *</span>
+            <input
+              required
+              value={importDocUrl}
+              onChange={(e) => setImportDocUrl(e.target.value)}
+              placeholder="https://xxx.feishu.cn/docx/SPhwddWliomsNoxYWA5clZIMnwg"
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs"
+            />
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">目标环境章节 *</span>
               <select
                 value={importEnv}
                 onChange={(e) => setImportEnv(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
               >
                 <option value="test">仅导入「测试环境」(推荐)</option>
                 <option value="staging">仅导入「预发环境」</option>
@@ -893,54 +828,42 @@ export function TestDataPrepTab({
                 value={importPassword}
                 onChange={(e) => setImportPassword(e.target.value)}
                 placeholder="输入后立即加密，绝不明文落盘"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
               />
             </label>
-            <label className="block space-y-1 md:col-span-2">
-              <span className="font-medium text-slate-700">作用域前缀（便于区分项目）</span>
-              <input
-                value={importScopePrefix}
-                onChange={(e) => setImportScopePrefix(e.target.value)}
-                placeholder="如：智课成长页"
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">读取文档凭据</span>
-              <select
-                value={importBotId}
-                onChange={(e) => setImportBotId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-              >
-                <option value="">自动（优先机器人，无权限时降级本机飞书登录态）</option>
-                {feishuBots.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="flex items-end justify-end">
-              <button
-                type="submit"
-                disabled={busyAction !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
-              >
-                {busyAction === "import_accounts" && (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                )}
-                解析并加密导入账号
-              </button>
-            </div>
           </div>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">作用域前缀（便于区分项目）</span>
+            <input
+              value={importScopePrefix}
+              onChange={(e) => setImportScopePrefix(e.target.value)}
+              placeholder="如：智课成长页"
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">读取文档凭据</span>
+            <select
+              value={importBotId}
+              onChange={(e) => setImportBotId(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+            >
+              <option value="">自动（优先机器人，无权限时降级本机飞书登录态）</option>
+              {feishuBots.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </label>
 
           {lastImportResult && (
-            <div className="rounded-lg border border-amber-200 bg-white p-3 text-xs space-y-1.5">
+            <div className="rounded-lg border border-amber-200 bg-amber-50/50 p-3 text-xs space-y-1.5">
               <div className="font-medium text-slate-800">
                 最近导入：「{lastImportResult.doc_title}」（{lastImportResult.environment}，共{" "}
                 {lastImportResult.parsed_count} 个账号）
               </div>
-              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
                 {lastImportResult.accounts.map((acc) => (
                   <span
                     key={acc.credential_id}
@@ -955,105 +878,34 @@ export function TestDataPrepTab({
             </div>
           )}
         </form>
-      )}
+      </SlideOverDrawer>
 
-      {/* 折叠面板 B：AI 智能规划跨系统造数方案 */}
-      {genOpen && (
-        <form
-          onSubmit={(e) => void handleGeneratePlan(e)}
-          className="rounded-xl border border-cyan-200 bg-white p-4 space-y-3 shadow-2xs"
-        >
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-cyan-600" />
-              AI 分析需求用例与已挂载 MCP/SKILL，生成有序跨系统造数计划
-            </div>
+      {/* 抽屉 B：AI 智能规划跨系统造数方案 */}
+      <SlideOverDrawer
+        open={genOpen}
+        title={
+          <>
+            <Sparkles className="w-4 h-4 text-cyan-600" />
+            AI 规划跨系统造数方案
+          </>
+        }
+        subtitle={`规划阶段会安全只读探测 Agent 绑定的 MCP 并结合本地 ${credentials.length} 条已加密测试账号，提交后在主视图实时展示执行进度。`}
+        widthClass="max-w-xl"
+        onClose={() => setGenOpen(false)}
+        footer={
+          <>
             <button
               type="button"
               onClick={() => setGenOpen(false)}
-              className="text-xs text-slate-500 hover:text-slate-800"
+              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              收起
+              取消
             </button>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">计划名称（可选）</span>
-              <input
-                value={genPlanName}
-                onChange={(e) => setGenPlanName(e.target.value)}
-                placeholder={`${requirement.title} · 测试环境造数`}
-                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">目标环境</span>
-              <select
-                value={genEnv}
-                onChange={(e) => setGenEnv(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-              >
-                <option value="test">test（测试环境）</option>
-                <option value="staging">staging（预发环境）</option>
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">造数规划 Agent</span>
-              <select
-                value={genAgentId}
-                onChange={(e) => setGenAgentId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-              >
-                <option value="">自动选用生效的「测试数据构造」Agent</option>
-                {dataPrepAgents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}（{a.bound_skill_ids.length} SKILL / {a.bound_mcp_ids.length} MCP）
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block space-y-1 md:col-span-2">
-              <span className="font-medium text-slate-700">
-                飞书账号文档链接（可选，填写且输入密码将在规划前自动导入账号）
-              </span>
-              <input
-                value={genDocUrl}
-                onChange={(e) => setGenDocUrl(e.target.value)}
-                placeholder="https://xxx.feishu.cn/docx/..."
-                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">账号默认密码（可选）</span>
-              <input
-                type="password"
-                autoComplete="off"
-                value={genPassword}
-                onChange={(e) => setGenPassword(e.target.value)}
-                placeholder="随文档自动加密入库"
-                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
-              />
-            </label>
-          </div>
-          <label className="block space-y-1 text-xs">
-            <span className="font-medium text-slate-700">补充业务造数要求（可选）</span>
-            <textarea
-              rows={3}
-              value={genExtraInstructions}
-              onChange={(e) => setGenExtraInstructions(e.target.value)}
-              placeholder="例如：需要在备授课系统先给测试班级1布置含视频+题目的课时与练习；学生A完成全部且高正确率，学生B留1节未完成+1份未提交+收录2道错题并在学习Tab自学1个视频；二班学生用于切换账号验证隔离。"
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-            />
-          </label>
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-500">
-              规划阶段会安全只读探测 Agent 绑定的 MCP（如 CodeWiki/DB 元数据）并结合本地{" "}
-              {credentials.length} 条已加密测试账号。
-            </span>
             <button
               type="submit"
+              form="generate-data-plan-form"
               disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-700 px-4 py-1.5 text-xs font-medium text-white hover:bg-cyan-800 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-700 px-4 py-2 text-xs font-medium text-white hover:bg-cyan-800 disabled:opacity-50"
             >
               {busyAction === "generate" ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1064,9 +916,85 @@ export function TestDataPrepTab({
                 ? `AI 规划中 ${planProgress?.percent ?? 0}%...`
                 : "立即生成造数计划"}
             </button>
+          </>
+        }
+      >
+        <form
+          id="generate-data-plan-form"
+          onSubmit={(e) => void handleGeneratePlan(e)}
+          className="space-y-4 text-xs"
+        >
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">计划名称（可选）</span>
+            <input
+              value={genPlanName}
+              onChange={(e) => setGenPlanName(e.target.value)}
+              placeholder={`${requirement.title} · 测试环境造数`}
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+            />
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">目标环境</span>
+              <select
+                value={genEnv}
+                onChange={(e) => setGenEnv(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+              >
+                <option value="test">test（测试环境）</option>
+                <option value="staging">staging（预发环境）</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">造数规划 Agent</span>
+              <select
+                value={genAgentId}
+                onChange={(e) => setGenAgentId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+              >
+                <option value="">自动选用生效的「测试数据构造」Agent</option>
+                {dataPrepAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}（{a.bound_skill_ids.length} SKILL / {a.bound_mcp_ids.length} MCP）
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">
+              飞书账号文档链接（可选，填写且输入密码将在规划前自动导入账号）
+            </span>
+            <input
+              value={genDocUrl}
+              onChange={(e) => setGenDocUrl(e.target.value)}
+              placeholder="https://xxx.feishu.cn/docx/..."
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">账号默认密码（可选）</span>
+            <input
+              type="password"
+              autoComplete="off"
+              value={genPassword}
+              onChange={(e) => setGenPassword(e.target.value)}
+              placeholder="随文档自动加密入库"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">补充业务造数要求（可选）</span>
+            <textarea
+              rows={4}
+              value={genExtraInstructions}
+              onChange={(e) => setGenExtraInstructions(e.target.value)}
+              placeholder="例如：需要在备授课系统先给测试班级1布置含视频+题目的课时与练习；学生A完成全部且高正确率，学生B留1节未完成+1份未提交+收录2道错题并在学习Tab自学1个视频；二班学生用于切换账号验证隔离。"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+            />
+          </label>
         </form>
-      )}
+      </SlideOverDrawer>
 
       {/* AI 规划实时执行进度与 MCP 探测轨迹 */}
       {planProgress && (
@@ -1115,7 +1043,7 @@ export function TestDataPrepTab({
               {!planProgress.active && (
                 <button
                   type="button"
-                  onClick={() => setPlanProgress(null)}
+                  onClick={() => clearPlanProgress(requirement.id)}
                   className="text-slate-400 hover:text-slate-700"
                 >
                   关闭
@@ -1174,9 +1102,7 @@ export function TestDataPrepTab({
 
       {/* 主体内容 */}
       {loading ? (
-        <div className="py-12 text-center text-xs text-slate-400">
-          正在加载该需求的测试数据准备计划...
-        </div>
+        <CardSkeletonList count={3} />
       ) : !detail ? (
         <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-10 text-center space-y-3">
           <Database className="w-8 h-8 text-slate-300 mx-auto" />

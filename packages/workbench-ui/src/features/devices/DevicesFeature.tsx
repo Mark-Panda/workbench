@@ -372,43 +372,40 @@ export function DevicesFeature() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">设备发现管理</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            纯本地自动发现 Android (ADB)、HarmonyOS (HDC)、iOS、宿主机桌面与本地浏览器设备，支持实时截屏操控与环境诊断。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-slate-500">
+          自动发现本机 Android (ADB)、HarmonyOS (HDC)、iOS、宿主机桌面与本地浏览器设备，支持实时截屏操控与一键环境诊断。
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={busy}
             onClick={() => void handleToggleSleep()}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-sm ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
               status?.prevent_sleep
                 ? "border-amber-300 bg-amber-50 text-amber-800"
                 : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
             }`}
           >
-            <Moon className="w-4 h-4" />
+            <Moon className="w-3.5 h-3.5" />
             {status?.prevent_sleep ? "防休眠已开启" : "开启防休眠"}
           </button>
           <button
             type="button"
             disabled={busy}
             onClick={() => void handleRunDoctor()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <Stethoscope className="w-4 h-4" />
+            <Stethoscope className="w-3.5 h-3.5" />
             环境诊断
           </button>
           <button
             type="button"
             onClick={() => void loadAll()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 shadow-2xs"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             重新扫描设备
           </button>
         </div>

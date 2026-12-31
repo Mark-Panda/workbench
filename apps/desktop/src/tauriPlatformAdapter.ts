@@ -218,6 +218,8 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
       listImportJobs: () => invoke<RequirementImportJob[]>("requirements_list_import_jobs"),
       deleteImportJob: (jobId) =>
         invoke<void>("requirements_delete_import_job", { jobId }),
+      clearFailedImportJobs: () =>
+        invoke<number>("requirements_clear_failed_import_jobs"),
       retryImportJob: (jobId, payload) =>
         invoke<RequirementImportJob>("requirements_retry_import_job", { jobId, payload }),
       approveBaseline: (payload) =>
@@ -349,6 +351,11 @@ export function createTauriPlatformAdapter(): PlatformAdapter {
           await invoke("system_open_external_url", { url });
         } else {
           window.open(url, "_blank", "noopener,noreferrer");
+        }
+      },
+      async openLocalPath(path?: string) {
+        if (isTauriRuntime()) {
+          await invoke("system_open_local_path", { path: path ?? "" });
         }
       },
     },

@@ -36,6 +36,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { SlideOverDrawer } from "../../components/SlideOverDrawer";
 import { useToast } from "../../components/ToastContext";
 import { badgeClass, formatDateTime, formatError, platformLabels } from "../../lib/labels";
 import type {
@@ -58,6 +59,7 @@ import {
 } from "./CaseDetailDrawers";
 import { CaseEditDrawer } from "./CaseEditDrawer";
 import { CredentialsTab } from "./CredentialsTab";
+import { ImportJobsTab } from "./ImportJobsTab";
 import { TestDataPrepTab } from "./TestDataPrepTab";
 
 interface RequirementsFeatureProps {
@@ -293,6 +295,7 @@ export function RequirementsFeature({
     | { kind: "case"; item: TestCaseItem }
     | { kind: "archive"; item: TestCaseItem; archived: boolean }
     | { kind: "import_job"; item: RequirementImportJob }
+    | { kind: "clear_failed_jobs" }
     | null
   >(null);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
@@ -974,6 +977,11 @@ export function RequirementsFeature({
           setRetryingJobId(null);
         }
         pushToast("success", "已删除该拆分/导入任务记录。");
+      } else if (confirmTarget.kind === "clear_failed_jobs") {
+        const removed = await adapter.requirements.clearFailedImportJobs();
+        setImportJobs((prev) => prev.filter((j) => j.state !== "failed"));
+        setRetryingJobId(null);
+        pushToast("success", `已清理 ${removed} 条失败的拆分/导入任务记录。`);
       }
       setConfirmTarget(null);
       await refreshEverything();
@@ -1014,95 +1022,95 @@ export function RequirementsFeature({
   }, [activeMindmap]);
 
   return (
-    <div className="space-y-5">
-      {/* 顶栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">需求拆分为测试用例</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            支持长文档分段全量覆盖拆分、飞书文档/Wiki/思维笔记异步导入、白板导图与多维表格基线同步、对话式修改用例及本地加密测试账号库。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refreshEverything()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
-          >
-            <RefreshCw className="w-4 h-4" />
-            刷新
-          </button>
-          <button
-            type="button"
-            onClick={() => setSplitOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
-          >
-            <Sparkles className="w-4 h-4" />
-            拆分 / 导入需求
-          </button>
-        </div>
-      </div>
-
-      {feedback && (
-        <div
-          className={`rounded-lg border px-4 py-3 text-sm flex items-center justify-between gap-2 ${
-            feedback.kind === "ok"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-rose-200 bg-rose-50 text-rose-700"
-          }`}
-        >
+    <div className="space-y-4">
+      {/* 仅错误反馈保留页内可关闭红条，成功轻反馈走全局 Toast 减少视觉冗余 */}
+      {feedback?.kind === "err" && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 flex items-center justify-between gap-2">
           <span>{feedback.text}</span>
           <button
             type="button"
             onClick={() => setFeedback(null)}
-            className="text-xs opacity-60 hover:opacity-100"
+            className="text-xs opacity-70 hover:opacity-100 shrink-0"
           >
             关闭
           </button>
         </div>
       )}
 
-      {/* 拆分 / 导入需求面板 */}
-      {splitOpen && (
-        <form
-          onSubmit={(e) => void handleSplitSubmit(e)}
-          className="rounded-xl border border-blue-200 bg-white p-5 space-y-4 shadow-xs"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setSplitMode("manual")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  splitMode === "manual"
-                    ? "bg-blue-600 text-white"
-                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                }`}
-              >
-                粘贴需求正文 / 长文档 Markdown
-              </button>
-              <button
-                type="button"
-                onClick={() => setSplitMode("feishu")}
-                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  splitMode === "feishu"
-                    ? "bg-blue-600 text-white"
-                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                }`}
-              >
-                <Bot className="w-3.5 h-3.5" />
-                飞书文档 / Wiki / 思维笔记导入
-              </button>
-            </div>
+      {/* 拆分 / 导入需求右侧滑出抽屉（不再推挤页面列表） */}
+      <SlideOverDrawer
+        open={splitOpen}
+        title={
+          <>
+            <Sparkles className="w-4 h-4 text-blue-600" />
+            {splitMode === "feishu" && retryingJobId
+              ? "编辑失败任务并二次重试"
+              : "拆分 / 导入需求"}
+          </>
+        }
+        subtitle="支持手动粘贴 Markdown PRD 或飞书 Docx / Wiki / 思维笔记异步分段拆解，自动生成思维导图与多端测试用例。"
+        onClose={() => {
+          setSplitOpen(false);
+          setRetryingJobId(null);
+        }}
+        footer={
+          <>
             <button
               type="button"
               onClick={() => {
                 setSplitOpen(false);
                 setRetryingJobId(null);
               }}
-              className="text-xs text-slate-500 hover:text-slate-800"
+              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
-              收起
+              取消
+            </button>
+            <button
+              type="submit"
+              form="requirement-split-form"
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              {busy
+                ? "处理中..."
+                : splitMode === "feishu" && retryingJobId
+                  ? "保存修改并二次重试"
+                  : splitMode === "feishu" && feishuAsyncMode
+                    ? "提交飞书后台导入任务"
+                    : "立即拆分为思维导图与用例"}
+            </button>
+          </>
+        }
+      >
+        <form id="requirement-split-form" onSubmit={(e) => void handleSplitSubmit(e)} className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSplitMode("manual");
+                setRetryingJobId(null);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border transition ${
+                splitMode === "manual"
+                  ? "border-blue-600 bg-blue-50 text-blue-700"
+                  : "border-slate-200 text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              粘贴需求正文 / Markdown
+            </button>
+            <button
+              type="button"
+              onClick={() => setSplitMode("feishu")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium border transition ${
+                splitMode === "feishu"
+                  ? "border-blue-600 bg-blue-50 text-blue-700"
+                  : "border-slate-200 text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              <Bot className="w-3.5 h-3.5" />
+              飞书文档 / Wiki / 思维笔记导入
             </button>
           </div>
 
@@ -1138,11 +1146,11 @@ export function RequirementsFeature({
               </label>
               <label className="block space-y-1">
                 <span className="text-xs font-medium text-slate-700">
-                  需求正文 / PRD Markdown *（超过 6000 字自动触发分段规划 → 遗漏复审 → 并发批量生成全覆盖管线）
+                  需求正文 / PRD Markdown *（长文档自动启用分段规划 → 遗漏复审 → 并发批量生成）
                 </span>
                 <textarea
                   required
-                  rows={6}
+                  rows={8}
                   value={reqContent}
                   onChange={(e) => setReqContent(e.target.value)}
                   placeholder={"## 下单模块\n- AC-01: 用户选择规格并加入购物车\n- AC-02: 库存不足时禁止下单并给出提示"}
@@ -1175,7 +1183,7 @@ export function RequirementsFeature({
                   />
                 </label>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+              <div className="space-y-2.5">
                 <label className="block space-y-1">
                   <span className="text-xs font-medium text-slate-700">使用的飞书应用凭据</span>
                   <select
@@ -1191,14 +1199,14 @@ export function RequirementsFeature({
                     ))}
                   </select>
                 </label>
-                <div className="flex flex-wrap items-center gap-4 pt-4 text-xs text-slate-700">
+                <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700">
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={feishuAsyncMode}
                       onChange={(e) => setFeishuAsyncMode(e.target.checked)}
                     />
-                    提交后台异步导入任务（推荐，可追踪 4 阶段进度）
+                    提交后台异步导入任务（推荐）
                   </label>
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input
@@ -1213,10 +1221,10 @@ export function RequirementsFeature({
             </div>
           )}
 
-          <div className="space-y-3">
+          <div className="space-y-3 pt-1">
             <div className="space-y-1.5">
               <span className="text-xs font-medium text-slate-700">
-                目标测试平台（支持多选，已选 {selectedPlatforms.length} 个 — 多选时将为每个平台生成对应可执行用例）
+                目标测试平台（已选 {selectedPlatforms.length} 个）
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {Object.entries(platformLabels).map(([k, v]) => {
@@ -1239,9 +1247,9 @@ export function RequirementsFeature({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">默认待测 URL（Web / 桌面可选）</span>
+                <span className="text-xs font-medium text-slate-700">默认待测 URL（可选）</span>
                 <input
                   value={defaultTargetUrl}
                   onChange={(e) => setDefaultTargetUrl(e.target.value)}
@@ -1250,7 +1258,7 @@ export function RequirementsFeature({
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-slate-700">执行拆分 Agent（ADK-Rust）</span>
+                <span className="text-xs font-medium text-slate-700">执行拆分 Agent</span>
                 <select
                   value={selectedAgentId}
                   onChange={(e) => setSelectedAgentId(e.target.value)}
@@ -1266,35 +1274,8 @@ export function RequirementsFeature({
               </label>
             </div>
           </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                setSplitOpen(false);
-                setRetryingJobId(null);
-              }}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-              {busy
-                ? "处理中..."
-                : splitMode === "feishu" && retryingJobId
-                  ? "保存修改并二次重试"
-                  : splitMode === "feishu" && feishuAsyncMode
-                    ? "提交飞书后台导入任务"
-                    : "立即拆分为思维导图与用例"}
-            </button>
-          </div>
         </form>
-      )}
+      </SlideOverDrawer>
 
       {/* ==================================================================== */}
       {/* Level-2：单个需求详情钻取视图 */}
@@ -1435,6 +1416,80 @@ export function RequirementsFeature({
                   快捷 Web 回归
                 </button>
               </div>
+            </div>
+
+            {/* 三阶段闭环进度条：需求用例 -> 测试造数 -> 自动化测试 */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setDetailTab("cases")}
+                className={`rounded-lg border px-3 py-2 text-left flex items-center justify-between gap-2 transition ${
+                  detailTab === "cases" || detailTab === "mindmap"
+                    ? "border-blue-300 bg-blue-50/70 text-blue-900"
+                    : "border-slate-200 bg-slate-50/60 text-slate-700 hover:bg-slate-100/80"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+                    1
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">阶段一 · 用例拆解</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {activeReq.cases.filter((c) => !c.archived).length} 条活跃用例 ·{" "}
+                      {activeReq.status === "approved" ? "已确认基线" : "草稿待审"}
+                    </div>
+                  </div>
+                </div>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDetailTab("data_prep")}
+                className={`rounded-lg border px-3 py-2 text-left flex items-center justify-between gap-2 transition ${
+                  detailTab === "data_prep"
+                    ? "border-cyan-300 bg-cyan-50/80 text-cyan-950"
+                    : "border-slate-200 bg-slate-50/60 text-slate-700 hover:bg-slate-100/80"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-5 h-5 rounded-full bg-cyan-700 text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+                    2
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">阶段二 · 账号与跨系统造数</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      凭据库 {credentials.length} 条 · 点击规划/执行造数
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setBatchModal({
+                    requirementId: activeReq.id,
+                    cases: activeReq.cases.filter((c) => !c.archived),
+                  })
+                }
+                className="rounded-lg border border-slate-200 bg-slate-50/60 hover:border-emerald-300 hover:bg-emerald-50/70 px-3 py-2 text-left flex items-center justify-between gap-2 transition text-slate-700"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+                    3
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">阶段三 · 自动化测试执行</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      带造数账本一键发起多端并发测试
+                    </div>
+                  </div>
+                </div>
+                <Play className="w-4 h-4 text-blue-600 shrink-0" />
+              </button>
             </div>
 
             {/* 用 Agent 重新拆分控制条 */}
@@ -2595,36 +2650,59 @@ export function RequirementsFeature({
         /* Level-1：四标签顶层工作台（需求列表 / 导入任务 / 跨端用例库 / 加密账号库） */
         /* ================================================================== */
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2 border-b border-slate-200">
-            {(
-              [
-                ["prds", `需求列表 (${requirements.length})`, FileText],
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200">
+            <div className="flex flex-wrap items-center gap-1">
+              {(
                 [
-                  "imports",
-                  `拆分与导入任务 (${importJobs.length})${activeImportCount > 0 ? ` · ${activeImportCount} 进行中` : ""}`,
-                  Clock,
-                ],
-                ["cases", `跨端自动化用例库 (${allCases.length})`, ListChecks],
-                ["credentials", `加密测试账号库 (${credentials.length})`, KeyRound],
-              ] as const
-            ).map(([key, label, Icon]) => {
-              const active = topTab === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setTopTab(key)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm font-medium border-b-2 transition ${
-                    active
-                      ? "border-blue-600 text-blue-700"
-                      : "border-transparent text-slate-500 hover:text-slate-800"
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  {label}
-                </button>
-              );
-            })}
+                  ["prds", `需求列表 (${requirements.length})`, FileText],
+                  [
+                    "imports",
+                    `拆分与导入任务 (${importJobs.length})${activeImportCount > 0 ? ` · ${activeImportCount} 进行中` : ""}`,
+                    Clock,
+                  ],
+                  ["cases", `跨端自动化用例库 (${allCases.length})`, ListChecks],
+                  ["credentials", `加密测试账号库 (${credentials.length})`, KeyRound],
+                ] as const
+              ).map(([key, label, Icon]) => {
+                const active = topTab === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setTopTab(key)}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm font-medium border-b-2 transition ${
+                      active
+                        ? "border-blue-600 text-blue-700"
+                        : "border-transparent text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2 pb-1.5">
+              <button
+                type="button"
+                onClick={() => void refreshEverything()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                刷新
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRetryingJobId(null);
+                  setSplitOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 shadow-2xs"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                拆分 / 导入需求
+              </button>
+            </div>
           </div>
 
           {/* Tab 1: 需求列表 */}
@@ -2833,156 +2911,32 @@ export function RequirementsFeature({
 
           {/* Tab 2: 后台拆分与飞书导入任务队列 */}
           {topTab === "imports" && (
-            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
-                <span className="text-sm font-semibold text-slate-900">
-                  需求重新拆分与飞书文档异步导入任务
-                </span>
-                <span className="text-xs text-slate-400">
-                  {activeImportCount > 0
-                    ? `有 ${activeImportCount} 项进行中（实时推送 + 1.5 秒自动同步）`
-                    : `共 ${importJobs.length} 条记录`}
-                </span>
-              </div>
-              {importJobs.length === 0 ? (
-                <div className="p-10 text-center text-xs text-slate-400 space-y-2">
-                  <Clock className="w-7 h-7 text-slate-300 mx-auto" />
-                  <div>
-                    暂无后台拆分或导入任务。可在需求详情页点击「执行重新拆分」，或点击「拆分 / 导入需求」提交飞书异步导入任务。
-                  </div>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-100">
-                  {importJobs.map((job) => {
-                    const sm = importStateMeta[job.state] ?? {
-                      label: job.state,
-                      tone: "neutral" as const,
-                    };
-                    const kindMeta = jobSourceMeta(job.source_type);
-                    const active = isImportActive(job);
-                    return (
-                      <div
-                        key={job.id}
-                        className="p-4 flex flex-wrap items-center justify-between gap-3"
-                      >
-                        <div className="space-y-1.5 min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${badgeClass(sm.tone)}`}
-                            >
-                              {active && <Loader2 className="w-3 h-3 animate-spin" />}
-                              {sm.label}
-                            </span>
-                            <span
-                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${badgeClass(kindMeta.tone)}`}
-                            >
-                              {kindMeta.label}
-                            </span>
-                            <span className="text-xs font-medium text-slate-800">
-                              {importStageLabels[job.stage] ?? job.stage}
-                            </span>
-                            <span className="text-[11px] font-mono text-slate-400">
-                              {job.revision}
-                            </span>
-                            <span className="text-[11px] font-mono font-semibold text-blue-700">
-                              {job.progress_percent}%
-                            </span>
-                            {job.progress_total > 0 && (
-                              <span className="text-[11px] font-mono text-slate-500">
-                                ({job.progress_current}/{job.progress_total})
-                              </span>
-                            )}
-                            {job.platforms.map((p) => (
-                              <span
-                                key={p}
-                                className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600"
-                              >
-                                {platformLabels[p] ?? p}
-                              </span>
-                            ))}
-                          </div>
-                          <div className="text-xs font-medium text-slate-700 truncate">
-                            {job.source_ref}
-                          </div>
-                          {/* 进度条 */}
-                          <div className="w-full max-w-xl h-1.5 rounded-full bg-slate-100 overflow-hidden">
-                            <div
-                              className={`h-full rounded-full transition-all duration-300 ${
-                                job.state === "failed"
-                                  ? "bg-rose-500"
-                                  : job.state === "succeeded"
-                                    ? "bg-emerald-500"
-                                    : "bg-blue-600"
-                              }`}
-                              style={{
-                                width: `${Math.max(job.progress_percent, active ? 4 : 0)}%`,
-                              }}
-                            />
-                          </div>
-                          {job.progress_message && (
-                            <div className="text-xs text-slate-600">{job.progress_message}</div>
-                          )}
-                          {job.error_message && job.error_message !== job.progress_message && (
-                            <div className="text-xs text-rose-600">{job.error_message}</div>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[11px] text-slate-400">
-                            {active
-                              ? `已耗时 ${formatElapsedSec(job.created_at, clockMs)}`
-                              : formatDateTime(job.updated_at)}
-                          </span>
-                          {job.requirement_id ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleOpenImportJobResult(job.requirement_id!)}
-                              className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-                            >
-                              {active ? "查看实时进度" : "打开需求与用例"}
-                            </button>
-                          ) : null}
-                          {job.state === "failed" && job.source_type !== "resplit" && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSplitMode("feishu");
-                                setFeishuAsyncMode(true);
-                                setFeishuDocUrl(job.source_ref);
-                                setFeishuRevision(job.revision || "rev-1");
-                                setSelectedPlatforms(
-                                  job.platforms.length > 0 ? job.platforms : ["web"],
-                                );
-                                setDefaultTargetUrl(job.default_target_url ?? "");
-                                setSelectedBotId(job.feishu_bot_id ?? "");
-                                setSelectedAgentId(job.agent_id ?? "");
-                                setRetryingJobId(job.id);
-                                setSplitOpen(true);
-                                window.scrollTo({ top: 0, behavior: "smooth" });
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              编辑并重试
-                            </button>
-                          )}
-                          {!active && job.state === "failed" && (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmTarget({ kind: "import_job", item: job })}
-                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
-                              title="删除失败的任务记录"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              删除
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            <ImportJobsTab
+              importJobs={importJobs}
+              activeImportCount={activeImportCount}
+              clockMs={clockMs}
+              busy={busy}
+              importStageLabels={importStageLabels}
+              importStateMeta={importStateMeta}
+              formatElapsedSec={formatElapsedSec}
+              jobSourceMeta={jobSourceMeta}
+              isImportActive={isImportActive}
+              onOpenRequirement={(reqId) => void handleOpenImportJobResult(reqId)}
+              onEditAndRetry={(job) => {
+                setSplitMode("feishu");
+                setFeishuAsyncMode(true);
+                setFeishuDocUrl(job.source_ref);
+                setFeishuRevision(job.revision || "rev-1");
+                setSelectedPlatforms(job.platforms.length > 0 ? job.platforms : ["web"]);
+                setDefaultTargetUrl(job.default_target_url ?? "");
+                setSelectedBotId(job.feishu_bot_id ?? "");
+                setSelectedAgentId(job.agent_id ?? "");
+                setRetryingJobId(job.id);
+                setSplitOpen(true);
+              }}
+              onRequestDeleteJob={(job) => setConfirmTarget({ kind: "import_job", item: job })}
+              onRequestClearFailed={() => setConfirmTarget({ kind: "clear_failed_jobs" })}
+            />
           )}
 
           {/* Tab 3: 跨端自动化用例库 */}
@@ -3335,7 +3289,9 @@ export function RequirementsFeature({
                   : `恢复测试用例「${confirmTarget.item.title}」？`
                 : confirmTarget?.kind === "import_job"
                   ? "删除失败的拆分/导入任务记录？"
-                  : ""
+                  : confirmTarget?.kind === "clear_failed_jobs"
+                    ? "一键清理全部失败任务记录？"
+                    : ""
         }
         description={
           confirmTarget?.kind === "req"
@@ -3348,7 +3304,9 @@ export function RequirementsFeature({
                   : "取消归档后该用例将重新参与自动化测试执行与基线同步。"
                 : confirmTarget?.kind === "import_job"
                   ? `将移除任务记录「${confirmTarget.item.source_ref}」（不影响已导入成功的其他需求）。`
-                  : ""
+                  : confirmTarget?.kind === "clear_failed_jobs"
+                    ? "将删除列表中全部状态为「失败」的历史任务记录，不影响进行中与已完成记录。"
+                    : ""
         }
         busy={busy}
         onCancel={() => setConfirmTarget(null)}

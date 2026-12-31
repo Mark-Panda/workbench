@@ -15,9 +15,16 @@ import {
   PanelLeftOpen,
   FolderOpen,
   AlertCircle,
+  Activity,
+  Loader2,
+  ExternalLink,
+  Square,
+  CheckCircle2,
+  XCircle,
 } from "lucide-react";
 import appIconUrl from "../assets/app-icon.png";
 import { ToastProvider, useToast } from "../components/ToastContext";
+import { BackgroundTasksProvider, useBackgroundTasks } from "./BackgroundTasksContext";
 import { agentCategoryLabels, formatError } from "../lib/labels";
 import type {
   AgentItem,
@@ -132,9 +139,25 @@ type PaletteEntry =
 function WorkbenchShell() {
   const adapter = usePlatformAdapter();
   const { pushToast } = useToast();
+  const {
+    importJobs,
+    runningPlans,
+    runningBatches,
+    planProgressByReq,
+    activeCount: activeTasksCount,
+    refreshTasks,
+  } = useBackgroundTasks();
 
   const [section, setSection] = useState<NavSection>("chat");
+  const [visitedSections, setVisitedSections] = useState<Record<string, boolean>>({ chat: true });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [taskPopoverOpen, setTaskPopoverOpen] = useState(false);
+  const taskPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const navigateTo = useCallback((next: NavSection) => {
+    setSection(next);
+    setVisitedSections((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+  }, []);
 
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
@@ -254,11 +277,23 @@ function WorkbenchShell() {
         setSidebarCollapsed((v) => !v);
       } else if (e.key === "Escape") {
         setPaletteOpen(false);
+        setTaskPopoverOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  useEffect(() => {
+    if (!taskPopoverOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (taskPopoverRef.current && !taskPopoverRef.current.contains(e.target as Node)) {
+        setTaskPopoverOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [taskPopoverOpen]);
 
   useEffect(() => {
     if (paletteOpen) {
@@ -308,15 +343,18 @@ function WorkbenchShell() {
     return all.filter((e) => e.keywords.includes(q));
   }, [agents, paletteQuery]);
 
-  const executePaletteEntry = useCallback((entry: PaletteEntry) => {
-    if (entry.kind === "nav") {
-      setSection(entry.section);
-    } else {
-      setSelectedAgentId(entry.agentId);
-      setChatDrawerOpen(true);
-    }
-    setPaletteOpen(false);
-  }, []);
+  const executePaletteEntry = useCallback(
+    (entry: PaletteEntry) => {
+      if (entry.kind === "nav") {
+        navigateTo(entry.section);
+      } else {
+        setSelectedAgentId(entry.agentId);
+        setChatDrawerOpen(true);
+      }
+      setPaletteOpen(false);
+    },
+    [navigateTo],
+  );
 
   const handleOpenAgentChat = useCallback((agentId: string) => {
     setSelectedAgentId(agentId);
@@ -333,7 +371,7 @@ function WorkbenchShell() {
           test_case_ids: opts.testCaseIds ?? [],
         });
         setFocusedRunId(detail.run.id);
-        setSection("test-runs");
+        navigateTo("test-runs");
         pushToast(
           detail.run.status === "passed" ? "success" : "error",
           detail.run.verdict || "测试执行已完成",
@@ -342,8 +380,29 @@ function WorkbenchShell() {
         pushToast("error", formatError(err, "启动 Web 自动化测试失败"));
       }
     },
-    [adapter, pushToast],
+    [adapter, navigateTo, pushToast],
   );
+
+  const activeImportsCount = useMemo(
+    () => importJobs.filter((j) => j.state === "queued" || j.state === "running").length,
+    [importJobs],
+  );
+  const failedImportsCount = useMemo(
+    () => importJobs.filter((j) => j.state === "failed").length,
+    [importJobs],
+  );
+  const activePlanGens = useMemo(
+    () => Object.values(planProgressByReq).filter((p) => p.active),
+    [planProgressByReq],
+  );
+
+  async function handleOpenStorageDir() {
+    try {
+      await adapter.system.openLocalPath(storageInfo?.root_dir);
+    } catch (err) {
+      pushToast("error", formatError(err, "打开受控存储目录失败"));
+    }
+  }
 
   function navBtnClass(target: NavSection): string {
     const active = section === target;
@@ -443,7 +502,7 @@ function WorkbenchShell() {
                       key={item.section}
                       type="button"
                       title={sidebarCollapsed ? item.label : undefined}
-                      onClick={() => setSection(item.section)}
+                      onClick={() => navigateTo(item.section)}
                       className={navBtnClass(item.section)}
                     >
                       <span className="inline-flex items-center gap-2.5 min-w-0">
@@ -456,9 +515,22 @@ function WorkbenchShell() {
                           {onlineBotsCount}
                         </span>
                       )}
-                      {!sidebarCollapsed && item.section === "requirements" && requirements.length > 0 && (
-                        <span className="rounded-full bg-slate-100 text-slate-500 px-1.5 py-0.2 text-[10px] font-medium shrink-0">
-                          {requirements.length}
+                      {!sidebarCollapsed && item.section === "requirements" && (
+                        activeImportsCount > 0 ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 border border-blue-200 text-blue-700 px-1.5 py-0.2 text-[10px] font-semibold shrink-0">
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            {activeImportsCount}
+                          </span>
+                        ) : requirements.length > 0 ? (
+                          <span className="rounded-full bg-slate-100 text-slate-500 px-1.5 py-0.2 text-[10px] font-medium shrink-0">
+                            {requirements.length}
+                          </span>
+                        ) : null
+                      )}
+                      {!sidebarCollapsed && item.section === "test-runs" && runningBatches.length > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 border border-blue-200 text-blue-700 px-1.5 py-0.2 text-[10px] font-semibold shrink-0">
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          {runningBatches.length}
                         </span>
                       )}
                     </button>
@@ -471,16 +543,22 @@ function WorkbenchShell() {
 
         {!sidebarCollapsed && (
           <div className="p-3 border-t border-slate-100 bg-slate-50/50 text-[11px] text-slate-500 space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
-              <FolderOpen className="w-3 h-3 shrink-0" />
-              <span>受控存储目录</span>
+            <div className="flex items-center justify-between text-[10px] text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <FolderOpen className="w-3 h-3 shrink-0" />
+                <span>受控存储目录</span>
+              </span>
+              <span className="text-[9px] text-slate-400">点击打开</span>
             </div>
-            <div
-              title={storageInfo?.root_dir ?? "~/ai-workbench"}
-              className="rounded-lg bg-white border border-slate-200/80 px-2 py-1 font-mono text-[10px] text-slate-600 truncate"
+            <button
+              type="button"
+              onClick={() => void handleOpenStorageDir()}
+              title={`在文件管理器中打开 ${storageInfo?.root_dir ?? "~/ai-workbench"}`}
+              className="w-full text-left flex items-center justify-between gap-1.5 rounded-lg bg-white border border-slate-200/80 px-2 py-1 font-mono text-[10px] text-slate-600 hover:border-blue-300 hover:text-blue-700 transition"
             >
-              {storageInfo?.root_dir ?? "~/ai-workbench"}
-            </div>
+              <span className="truncate">{storageInfo?.root_dir ?? "~/ai-workbench"}</span>
+              <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
+            </button>
           </div>
         )}
       </aside>
@@ -501,10 +579,225 @@ function WorkbenchShell() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {/* 全局后台任务中心胶囊 */}
+            <div className="relative" ref={taskPopoverRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setTaskPopoverOpen((v) => !v);
+                  void refreshTasks();
+                }}
+                title="查看全局后台任务（需求导入、造数规划/执行、批量测试）"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                  activeTasksCount > 0
+                    ? "border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100"
+                    : failedImportsCount > 0
+                      ? "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {activeTasksCount > 0 ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                    <span>{activeTasksCount} 项运行中</span>
+                  </>
+                ) : (
+                  <>
+                    <Activity className="w-3 h-3" />
+                    <span className="hidden sm:inline">
+                      {failedImportsCount > 0 ? `任务 (${failedImportsCount} 失败)` : "后台任务"}
+                    </span>
+                  </>
+                )}
+              </button>
+
+              {taskPopoverOpen && (
+                <div className="absolute right-0 mt-2 w-96 max-w-[90vw] rounded-2xl border border-slate-200 bg-white shadow-2xl z-50 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between">
+                    <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-blue-600" />
+                      全局后台任务中心
+                    </div>
+                    <span className="text-[11px] text-slate-500">
+                      {activeTasksCount > 0 ? `${activeTasksCount} 项进行中` : "当前空闲"}
+                    </span>
+                  </div>
+                  <div className="max-h-96 overflow-y-auto divide-y divide-slate-100 text-xs">
+                    {activePlanGens.map((pg) => (
+                      <div key={pg.requirementId} className="p-3 space-y-1.5 bg-cyan-50/40">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 font-medium text-cyan-900">
+                            <Loader2 className="w-3 h-3 animate-spin text-cyan-600" />
+                            AI 规划造数方案
+                          </span>
+                          <span className="font-mono font-semibold text-cyan-700">
+                            {pg.percent}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                          <div
+                            className="h-full bg-cyan-600 rounded-full transition-all"
+                            style={{ width: `${Math.max(pg.percent, 5)}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-slate-600 truncate">{pg.message}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigateTo("requirements");
+                              setTaskPopoverOpen(false);
+                            }}
+                            className="text-[11px] text-blue-600 hover:underline shrink-0"
+                          >
+                            查看
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {runningPlans.map((plan) => (
+                      <div key={plan.id} className="p-3 space-y-1.5 bg-blue-50/30">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 font-medium text-slate-900 truncate">
+                            <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+                            <span className="truncate">造数执行：{plan.name}</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-blue-700 shrink-0">
+                            {plan.ready_items}/{plan.total_items}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigateTo("requirements");
+                              setTaskPopoverOpen(false);
+                            }}
+                            className="text-[11px] text-blue-600 hover:underline"
+                          >
+                            前往查看轨迹
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void adapter.testData.cancelPlan(plan.id).then(() => {
+                                pushToast("info", `已中止造数任务「${plan.name}」`);
+                                void refreshTasks();
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100"
+                          >
+                            <Square className="w-2.5 h-2.5 fill-current" />
+                            中止
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {runningBatches.map((b) => {
+                      const pct =
+                        b.total_items > 0
+                          ? Math.round((b.completed_items / b.total_items) * 100)
+                          : 0;
+                      return (
+                        <div key={b.id} className="p-3 space-y-1.5 bg-blue-50/30">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1 font-medium text-slate-900 truncate">
+                              <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+                              <span className="truncate">批量测试：{b.name}</span>
+                            </span>
+                            <span className="font-mono text-[11px] text-blue-700 shrink-0">
+                              {b.completed_items}/{b.total_items} ({pct}%)
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className="h-full bg-blue-600 rounded-full transition-all"
+                              style={{ width: `${Math.max(pct, 4)}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigateTo("test-runs");
+                                setTaskPopoverOpen(false);
+                              }}
+                              className="text-[11px] text-blue-600 hover:underline"
+                            >
+                              前往测试控制台
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void adapter.testRuns.cancelBatch(b.id).then(() => {
+                                  pushToast("info", `已中止批量测试「${b.name}」`);
+                                  void refreshTasks();
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100"
+                            >
+                              <Square className="w-2.5 h-2.5 fill-current" />
+                              中止
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {importJobs.slice(0, 5).map((job) => {
+                      const running = job.state === "queued" || job.state === "running";
+                      return (
+                        <div key={job.id} className="p-3 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 min-w-0 font-medium text-slate-800">
+                              {running ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+                              ) : job.state === "succeeded" ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                              ) : (
+                                <XCircle className="w-3 h-3 text-rose-500 shrink-0" />
+                              )}
+                              <span className="truncate">{job.source_ref}</span>
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                              {job.progress_percent}%
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-500 truncate">
+                              {job.progress_message || job.error_message || job.stage}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigateTo("requirements");
+                                setTaskPopoverOpen(false);
+                              }}
+                              className="text-[11px] text-blue-600 hover:underline shrink-0"
+                            >
+                              打开
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {activeTasksCount === 0 && importJobs.length === 0 && (
+                      <div className="py-8 text-center text-slate-400">
+                        暂无后台异步任务记录
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* 模型状态胶囊 */}
             <button
               type="button"
-              onClick={() => setSection("models")}
+              onClick={() => navigateTo("models")}
               title="查看或切换默认大模型"
               className={`hidden md:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
                 defaultModel
@@ -528,7 +821,7 @@ function WorkbenchShell() {
             {/* 飞书机器人在线胶囊 */}
             <button
               type="button"
-              onClick={() => setSection("feishu-bots")}
+              onClick={() => navigateTo("feishu-bots")}
               title="管理飞书机器人与长连接"
               className={`hidden lg:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
                 onlineBotsCount > 0
@@ -571,59 +864,83 @@ function WorkbenchShell() {
         </header>
 
         <main className="flex-1 min-h-0 overflow-y-auto p-5 lg:p-6">
-          {section === "chat" ? (
-            <div className="h-full min-h-[520px]">
+          {visitedSections.chat && (
+            <div className={section === "chat" ? "h-full min-h-[520px]" : "hidden"}>
               <AgentChatPanel
                 agents={agents}
                 feishuBots={feishuBots}
                 selectedAgentId={selectedAgentId}
                 onSelectAgent={setSelectedAgentId}
-                onNavigate={setSection}
+                onNavigate={navigateTo}
               />
             </div>
-          ) : section === "devices" ? (
-            <DevicesFeature />
-          ) : section === "requirements" ? (
-            <RequirementsFeature
-              requirements={requirements}
-              agents={agents}
-              feishuBots={feishuBots}
-              onRefreshGlobal={refreshGlobal}
-              onRunWebCases={handleRunWebCases}
-              onOpenTestRun={(runId) => {
-                setFocusedRunId(runId || null);
-                setSection("test-runs");
-              }}
-            />
-          ) : section === "test-runs" ? (
-            <TestRunsFeature
-              requirements={requirements}
-              agents={agents}
-              initialRunId={focusedRunId}
-            />
-          ) : section === "agents" ? (
-            <AgentsFeature
-              agents={agents}
-              skills={skills}
-              mcps={mcps}
-              models={models}
-              feishuBots={feishuBots}
-              onRefreshGlobal={refreshGlobal}
-              onOpenAgentChat={handleOpenAgentChat}
-            />
-          ) : section === "skills" ? (
-            <SkillsFeature skills={skills} onRefreshGlobal={refreshGlobal} />
-          ) : section === "mcp-servers" ? (
-            <McpServersFeature servers={mcps} onRefreshGlobal={refreshGlobal} />
-          ) : section === "feishu-bots" ? (
-            <FeishuBotsFeature
-              agents={agents}
-              bots={feishuBots}
-              onRefreshGlobal={refreshGlobal}
-              onOpenAgentChat={handleOpenAgentChat}
-            />
-          ) : (
-            <ModelsFeature models={models} onRefreshGlobal={refreshGlobal} />
+          )}
+          {visitedSections.devices && (
+            <div className={section === "devices" ? "" : "hidden"}>
+              <DevicesFeature />
+            </div>
+          )}
+          {visitedSections.requirements && (
+            <div className={section === "requirements" ? "" : "hidden"}>
+              <RequirementsFeature
+                requirements={requirements}
+                agents={agents}
+                feishuBots={feishuBots}
+                onRefreshGlobal={refreshGlobal}
+                onRunWebCases={handleRunWebCases}
+                onOpenTestRun={(runId) => {
+                  setFocusedRunId(runId || null);
+                  navigateTo("test-runs");
+                }}
+              />
+            </div>
+          )}
+          {visitedSections["test-runs"] && (
+            <div className={section === "test-runs" ? "" : "hidden"}>
+              <TestRunsFeature
+                requirements={requirements}
+                agents={agents}
+                initialRunId={focusedRunId}
+              />
+            </div>
+          )}
+          {visitedSections.agents && (
+            <div className={section === "agents" ? "" : "hidden"}>
+              <AgentsFeature
+                agents={agents}
+                skills={skills}
+                mcps={mcps}
+                models={models}
+                feishuBots={feishuBots}
+                onRefreshGlobal={refreshGlobal}
+                onOpenAgentChat={handleOpenAgentChat}
+              />
+            </div>
+          )}
+          {visitedSections.skills && (
+            <div className={section === "skills" ? "" : "hidden"}>
+              <SkillsFeature skills={skills} onRefreshGlobal={refreshGlobal} />
+            </div>
+          )}
+          {visitedSections["mcp-servers"] && (
+            <div className={section === "mcp-servers" ? "" : "hidden"}>
+              <McpServersFeature servers={mcps} onRefreshGlobal={refreshGlobal} />
+            </div>
+          )}
+          {visitedSections["feishu-bots"] && (
+            <div className={section === "feishu-bots" ? "" : "hidden"}>
+              <FeishuBotsFeature
+                agents={agents}
+                bots={feishuBots}
+                onRefreshGlobal={refreshGlobal}
+                onOpenAgentChat={handleOpenAgentChat}
+              />
+            </div>
+          )}
+          {visitedSections.models && (
+            <div className={section === "models" ? "" : "hidden"}>
+              <ModelsFeature models={models} onRefreshGlobal={refreshGlobal} />
+            </div>
           )}
         </main>
       </div>
@@ -636,7 +953,7 @@ function WorkbenchShell() {
         feishuBots={feishuBots}
         selectedAgentId={selectedAgentId}
         onSelectAgent={setSelectedAgentId}
-        onNavigate={setSection}
+        onNavigate={navigateTo}
       />
 
       {/* Cmd/Ctrl+K 命令面板（支持键盘上下选择，同时支持搜索模块与直达任意 Agent 对话） */}
@@ -718,7 +1035,9 @@ function WorkbenchShell() {
 export function WorkbenchApp() {
   return (
     <ToastProvider>
-      <WorkbenchShell />
+      <BackgroundTasksProvider>
+        <WorkbenchShell />
+      </BackgroundTasksProvider>
     </ToastProvider>
   );
 }

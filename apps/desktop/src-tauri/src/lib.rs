@@ -315,6 +315,33 @@ fn system_open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn system_open_local_path(
+    engine: State<'_, LocalEngine>,
+    app: AppHandle,
+    path: String,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    let root = engine
+        .storage
+        .root_dir()
+        .canonicalize()
+        .map_err(|e| format!("无法定位受控工作目录：{e}"))?;
+    let target = if trimmed.is_empty() {
+        root.clone()
+    } else {
+        PathBuf::from(trimmed)
+            .canonicalize()
+            .map_err(|e| format!("路径不存在或无法访问：{e}"))?
+    };
+    if !target.starts_with(&root) {
+        return Err("安全限制：仅允许在系统文件管理器中打开受控存储目录及其子目录".to_string());
+    }
+    app.opener()
+        .open_path(target.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("打开系统目录失败：{e}"))
+}
+
 // ============================================================================
 // 模型配置 IPC
 // ============================================================================
@@ -839,6 +866,17 @@ async fn requirements_delete_import_job(
     engine
         .requirements
         .delete_import_job(&job_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn requirements_clear_failed_import_jobs(
+    engine: State<'_, LocalEngine>,
+) -> Result<i64, String> {
+    engine
+        .requirements
+        .clear_failed_import_jobs()
         .await
         .map_err(map_err)
 }
@@ -1625,6 +1663,7 @@ pub fn run() {
             edge_discover_coding_clis,
             edge_set_sleep_inhibitor,
             system_open_external_url,
+            system_open_local_path,
             models_list,
             models_create,
             models_update,
@@ -1670,6 +1709,7 @@ pub fn run() {
             requirements_queue_import_job,
             requirements_list_import_jobs,
             requirements_delete_import_job,
+            requirements_clear_failed_import_jobs,
             requirements_retry_import_job,
             requirements_approve_baseline,
             requirements_list_baselines,

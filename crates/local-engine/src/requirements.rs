@@ -2185,6 +2185,20 @@ impl RequirementService {
         Ok(())
     }
 
+    /// 批量清理全部失败状态的拆分与导入任务记录（不影响进行中与已完成记录）。
+    pub async fn clear_failed_import_jobs(&self) -> EngineResult<i64> {
+        let res = sqlx::query("DELETE FROM requirement_import_jobs WHERE state = 'failed'")
+            .execute(&self.pool)
+            .await?;
+        let deleted = res.rows_affected() as i64;
+        if deleted > 0 {
+            let _ = self.events.send(EngineEvent::DataChanged {
+                domain: "requirement_jobs".to_string(),
+            });
+        }
+        Ok(deleted)
+    }
+
     /// 编辑失败的飞书导入任务参数后原地重置状态并二次重试。
     pub async fn retry_import_job(
         &self,
@@ -2393,9 +2407,14 @@ impl RequirementService {
         } else {
             Some(progress_percent.clamp(0, 100))
         };
+        let preserve_stage = state == "failed" && stage == "drafting";
         let _ = sqlx::query(
             "UPDATE requirement_import_jobs
-             SET state = ?, stage = ?,
+             SET state = ?,
+                 stage = CASE
+                     WHEN ? = 1 AND stage NOT IN ('', 'queued') THEN stage
+                     ELSE ?
+                 END,
                  progress_percent = COALESCE(?, progress_percent),
                  progress_current = CASE WHEN ? > 0 THEN ? ELSE progress_current END,
                  progress_total = CASE WHEN ? > 0 THEN ? ELSE progress_total END,
@@ -2406,6 +2425,7 @@ impl RequirementService {
              WHERE id = ?",
         )
         .bind(state)
+        .bind(if preserve_stage { 1i64 } else { 0i64 })
         .bind(stage)
         .bind(clamped_pct)
         .bind(progress_current)

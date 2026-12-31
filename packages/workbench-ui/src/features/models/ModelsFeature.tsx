@@ -17,6 +17,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { SlideOverDrawer } from "../../components/SlideOverDrawer";
 import { useToast } from "../../components/ToastContext";
 import {
   badgeClass,
@@ -336,56 +337,84 @@ export function ModelsFeature({ models, onRefreshGlobal }: ModelsFeatureProps) {
   const benchmarkModel = models.find((m) => m.id === benchmarkModelId) ?? null;
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-6xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">模型配置</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            支持自动拉取远端模型列表并智能识别模型能力（对话 / 视觉 / 实时多模态 / 代码 / 向量），底层基于{" "}
-            <code className="font-mono text-xs">adk-rust 3.1</code> 统一驱动与合成基准评测，API Key 经本地 AES-256-GCM 加密保存。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-slate-500">
+          支持自动拉取远端模型与能力识别，底层基于{" "}
+          <code className="font-mono">adk-rust 3.1</code> 驱动，API Key 经 AES-256-GCM 加密保存。
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void onRefreshGlobal()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </button>
           <button
             type="button"
             onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 shadow-2xs"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             添加模型
           </button>
         </div>
       </div>
 
-      {feedback && (
-        <div
-          className={`rounded-lg border px-4 py-3 text-sm ${
-            feedback.kind === "ok"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-rose-200 bg-rose-50 text-rose-700"
-          }`}
-        >
-          {feedback.text}
+      {feedback?.kind === "err" && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 flex items-center justify-between gap-2">
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-xs opacity-70 hover:opacity-100 shrink-0"
+          >
+            关闭
+          </button>
         </div>
       )}
 
-      {editorOpen && (
+      <SlideOverDrawer
+        open={editorOpen}
+        title={
+          <>
+            <Cpu className="w-4 h-4 text-blue-600" />
+            {editingId ? "编辑模型配置" : "添加模型配置"}
+          </>
+        }
+        subtitle="支持 OpenAI 兼容、DeepSeek、Anthropic、Gemini、Ollama、TypeSafe Jev 等多供应商协议。"
+        onClose={() => setEditorOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setEditorOpen(false)}
+              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              form="llm-model-editor-form"
+              disabled={busy}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {busy ? "保存中..." : "保存模型"}
+            </button>
+          </>
+        }
+      >
         <form
+          id="llm-model-editor-form"
           onSubmit={(e) => void handleSave(e)}
-          className="rounded-xl border border-blue-200 bg-white p-5 space-y-4 shadow-xs"
+          className="space-y-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-base font-semibold text-slate-900">
-              {editingId ? "编辑模型配置" : "添加模型配置"}
-            </h3>
+            <span className="text-xs text-slate-500">
+              填写 Base URL 和 API Key 后可直接从远端接口拉取可用模型清单
+            </span>
             <button
               type="button"
               disabled={discovering || !form.base_url.trim()}
@@ -639,25 +668,8 @@ export function ModelsFeature({ models, onRefreshGlobal }: ModelsFeatureProps) {
               启用
             </label>
           </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setEditorOpen(false)}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              保存模型
-            </button>
-          </div>
         </form>
-      )}
+      </SlideOverDrawer>
 
       {/* 基准评测抽屉面板 */}
       {benchmarkModel && (

@@ -164,29 +164,26 @@ export function McpServersFeature({ servers, onRefreshGlobal }: McpServersFeatur
   }
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-6xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">MCP 管理</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            接入本地或远端 MCP Streamable HTTP 服务，通过官方 rmcp 协议自动发现工具并绑定给 Agent 在对话中真实调用。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-slate-500">
+          接入本地或远端 MCP Streamable HTTP 服务，通过官方 rmcp 协议自动发现工具并绑定给 Agent 真实调用。
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void onRefreshGlobal()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </button>
           <button
             type="button"
             onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 shadow-2xs"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             新增 MCP 服务
           </button>
         </div>

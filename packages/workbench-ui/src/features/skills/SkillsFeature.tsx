@@ -273,21 +273,19 @@ export function SkillsFeature({ skills, onRefreshGlobal }: SkillsFeatureProps) {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-6xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">SKILL 管理</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            沉淀或批量导入标准 SKILL 压缩包（含 SKILL.md 与附带脚本/参考文档），受控存放于 ~/ai-workbench/skills/。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-slate-500">
+          沉淀或批量导入标准 SKILL 压缩包（含 SKILL.md 与附带脚本/参考文档），受控存放于{" "}
+          <code className="font-mono">~/ai-workbench/skills/</code>。
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void onRefreshGlobal()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </button>
           <button
@@ -297,21 +295,21 @@ export function SkillsFeature({ skills, onRefreshGlobal }: SkillsFeatureProps) {
               setEditorOpen(false);
               setFeedback(null);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-sm font-medium transition ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
               importOpen
                 ? "border-blue-300 bg-blue-50 text-blue-700"
                 : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
             }`}
           >
-            <Upload className="w-4 h-4" />
+            <Upload className="w-3.5 h-3.5" />
             导入压缩包
           </button>
           <button
             type="button"
             onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 shadow-2xs"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             新建 SKILL
           </button>
         </div>

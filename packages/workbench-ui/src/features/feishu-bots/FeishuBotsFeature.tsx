@@ -20,6 +20,7 @@ import {
   Send,
 } from "lucide-react";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { SlideOverDrawer } from "../../components/SlideOverDrawer";
 import { useToast } from "../../components/ToastContext";
 import {
   agentCategoryLabels,
@@ -241,45 +242,43 @@ export function FeishuBotsFeature({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-6xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold text-slate-900">飞书机器人管理</h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            管理多个本地直连飞书应用机器人（官方 WebSocket 长连接，无需公网域名）。严格遵守
-            <strong className="text-slate-700 font-medium"> 1 对 1 绑定约束</strong>
-            ：每个 Agent 最多绑定一个飞书机器人，且每个飞书机器人只能被一个 Agent 绑定。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-slate-500">
+          官方 WebSocket 长连接直连，严格遵守
+          <strong className="text-slate-700 font-medium"> 1 对 1 Agent 绑定</strong>
+          ，任务完成或失败自动推送飞书通知。
+        </p>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void refresh()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             刷新状态
           </button>
           <button
             type="button"
             onClick={openNew}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 shadow-2xs"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-3.5 h-3.5" />
             新增飞书机器人
           </button>
         </div>
       </div>
 
-      {feedback && (
-        <div
-          className={`rounded-lg border px-4 py-3 text-sm ${
-            feedback.kind === "ok"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-rose-200 bg-rose-50 text-rose-700"
-          }`}
-        >
-          {feedback.text}
+      {feedback?.kind === "err" && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 flex items-center justify-between gap-2">
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-xs opacity-70 hover:opacity-100 shrink-0"
+          >
+            关闭
+          </button>
         </div>
       )}
 
@@ -332,26 +331,44 @@ export function FeishuBotsFeature({
         )}
       </div>
 
-      {/* 新增 / 编辑表单 */}
-      {editorOpen && (
-        <form
-          onSubmit={(e) => void handleSave(e)}
-          className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 shadow-xs"
-        >
-          <div className="flex items-center justify-between">
-            <h3 className="text-base font-semibold text-slate-900">
-              {editingId ? "编辑飞书机器人" : "新增飞书机器人"}
-            </h3>
+      {/* 新增 / 编辑右侧抽屉 */}
+      <SlideOverDrawer
+        open={editorOpen}
+        title={
+          <>
+            <Bot className="w-4 h-4 text-blue-600" />
+            {editingId ? "编辑飞书机器人" : "新增飞书机器人"}
+          </>
+        }
+        subtitle="App Secret 采用本地 AES-256-GCM 加密保存；配置通知接收 ID 后可接收对应 Agent 任务完成/失败推送。"
+        widthClass="max-w-xl"
+        onClose={() => setEditorOpen(false)}
+        footer={
+          <>
             <button
               type="button"
               onClick={() => setEditorOpen(false)}
-              className="text-xs text-slate-500 hover:text-slate-800"
+              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               取消
             </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <button
+              type="submit"
+              form="feishu-bot-editor-form"
+              disabled={busyId === "save"}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {busyId === "save" ? "保存中..." : "保存飞书机器人"}
+            </button>
+          </>
+        }
+      >
+        <form
+          id="feishu-bot-editor-form"
+          onSubmit={(e) => void handleSave(e)}
+          className="space-y-4"
+        >
+          <div className="grid grid-cols-1 gap-4">
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700">机器人名称 *</span>
               <input
@@ -394,45 +411,47 @@ export function FeishuBotsFeature({
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono"
               />
             </label>
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">
-                任务结果通知接收 ID（可选，给机器人发一条消息可自动捕获）
-              </span>
-              <input
-                value={form.notify_receive_id ?? ""}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const trimmed = val.trim();
-                  const inferredType = trimmed.startsWith("oc_")
-                    ? "chat_id"
-                    : trimmed.includes("@")
-                      ? "email"
-                      : trimmed.startsWith("ou_")
-                        ? "open_id"
-                        : form.notify_receive_id_type || "open_id";
-                  setForm({
-                    ...form,
-                    notify_receive_id: val,
-                    notify_receive_id_type: inferredType,
-                  });
-                }}
-                placeholder="个人 ou_xxx / 群聊 oc_xxx / 邮箱"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700">通知接收 ID 类型</span>
-              <select
-                value={form.notify_receive_id_type ?? "open_id"}
-                onChange={(e) => setForm({ ...form, notify_receive_id_type: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
-              >
-                <option value="open_id">个人 open_id（ou_...）</option>
-                <option value="chat_id">群聊 / 会话 chat_id（oc_...）</option>
-                <option value="user_id">用户 user_id</option>
-                <option value="email">飞书绑定邮箱 email</option>
-              </select>
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-slate-700">
+                  任务通知接收 ID（可选）
+                </span>
+                <input
+                  value={form.notify_receive_id ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const trimmed = val.trim();
+                    const inferredType = trimmed.startsWith("oc_")
+                      ? "chat_id"
+                      : trimmed.includes("@")
+                        ? "email"
+                        : trimmed.startsWith("ou_")
+                          ? "open_id"
+                          : form.notify_receive_id_type || "open_id";
+                    setForm({
+                      ...form,
+                      notify_receive_id: val,
+                      notify_receive_id_type: inferredType,
+                    });
+                  }}
+                  placeholder="个人 ou_xxx / 群聊 oc_xxx"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-slate-700">通知接收 ID 类型</span>
+                <select
+                  value={form.notify_receive_id_type ?? "open_id"}
+                  onChange={(e) => setForm({ ...form, notify_receive_id_type: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="open_id">个人 open_id（ou_...）</option>
+                  <option value="chat_id">群聊 / 会话 chat_id（oc_...）</option>
+                  <option value="user_id">用户 user_id</option>
+                  <option value="email">飞书绑定邮箱 email</option>
+                </select>
+              </label>
+            </div>
           </div>
 
           <label className="block space-y-1">
@@ -454,25 +473,8 @@ export function FeishuBotsFeature({
             />
             启用该机器人（启动后自动建立官方 WebSocket 长连接）
           </label>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setEditorOpen(false)}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={busyId === "save"}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {busyId === "save" ? "保存中..." : "保存飞书机器人"}
-            </button>
-          </div>
         </form>
-      )}
+      </SlideOverDrawer>
 
       {/* 机器人卡片列表 */}
       {bots.length === 0 ? (
